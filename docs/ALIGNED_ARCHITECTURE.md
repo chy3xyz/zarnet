@@ -1,0 +1,1205 @@
+# Zarnet 全对齐架构方案
+
+> **对齐对象**：[Microsoft Garnet](https://github.com/microsoft/garnet)（main 分支架构基线）
+> **实现语言**：Zig 0.17.1
+> **文档定位**：目标架构与演进方案（设计基线，非现状实现说明；0.1.0 现状见 `docs/ARCHITECTURE.md`）
+> **参考快照**：Garnet `website/docs/dev/*`、`website/docs/cluster/*`、`website/docs/commands/api-compatibility.md` 与 `libs/server/AOF/*`、`libs/common/HashSlotUtils.cs` 源码
+
+## 0. 阅读指引
+
+本文回答三个问题：
+
+1. **Garnet 的真实技术架构是什么**：按层列出网络、会话/处理、API、存储引擎、AOF/Checkpoint、事务、Pub/Sub、多 DB、集群、复制、迁移、安全与扩展机制，并标注其真实源码模块与关键数据布局。
+2. **Zarnet 在 Zig 0.17.1 下应当长成什么样**：给出对齐后的目标分层、模块目录、接口、数据结构、并发模型、持久化与集群设计，并逐条说明如何用 Zig 最佳实践实现。
+3. **从 0.1.0 怎么走到目标**：给出差距矩阵、现有 `src/*.zig` 到目标模块的迁移映射、M1–M6 里程碑与可验证的验收标准，以及风险与架构决策记录（ADR）。
+
+“全对齐”指 **架构层、语义层、工程层** 三个维度的对齐，不要求对 Garnet C# 源码做逐行移植，也不要求磁盘格式与 Garnet 二进制互通（详见 §1）。
+
+## 1. 对齐原则与范围
+
+### 1.1 三条对齐主线
+
+| 维度 | 对齐含义 | 验证方式 |
+| --- | --- | --- |
+| 架构对齐 | 分层、职责边界、模块命名与 Garnet 一一对应：网络层、处理/会话层、API 层、存储引擎、AOF/Checkpoint、集群层、扩展层 | 每个 Garnet 子系统在 `3 有唯一归属模块；`5 差距矩阵无空缺 |
+| 语义对齐 | RESP2/RESP3、命令语义、过期、事务/WATCH、Pub/Sub、AOF/恢复、多 DB、集群重定向、迁移与复制语义与 Garnet 一致 | 集成测试 + redis-py + 对拍 Garnet 支持的 `api-compatibility.md` 命令集 + 集群/故障注入测试 |
+| 工程对齐 | Zig 0.17.1 最佳实践：显式 allocator、errdefer 链、窄错误集、std.Io 贯穿、comptime 元数据、显式序列化、无隐藏分配 | §4 规则表逐条落到模块；DebugAllocator 零泄漏；ReleaseSafe 测试；交叉编译矩阵 |
+
+### 1.2 非目标与边界
+
+1. **不逐行复制 C# 源码**：Zarnet 是独立 Zig 实现，参考 Garnet 的架构、语义、数据布局与算法选择。
+2. **磁盘/线格式“语义与布局对齐”，不做二进制互通**：AOF、迁移/复制记录的字段、大小、标志位、分块规则与 Garnet 对齐，并保留 version 字段；Zarnet 不承诺直接加载 Garnet 的 AOF/Checkpoint 文件（见 ADR-001）。
+3. **集群控制面保持“被动式”**：Garnet 不实现 leader 选举或 quorum 故障转移，所有权衡与 failover 串行化由外部控制面负责；Zarnet 保持一致，只提供服务端原语（`CLUSTER FAILOVER` 等），不宣称自动故障转移（见 ADR-005）。
+4. **命令覆盖以 Garnet 支持集为基线**：Garnet 的 `api-compatibility.md` 中标记为不支持的类别（如 STREAM、FUNCTIONS、MODULE、CLIENT TRACKING 等），不列为 Zarnet 目标；Garnet 支持的类别（含 GEO、HyperLogLog、ACL、Lua 等）才是补齐目标。
+5. **依赖最小化**：运行时不引入第三方 Zig 包；Lua 与 TLS 服务端是仅有的两个受控依赖决策点（见 `3.14、`3.15 与 ADR-006）。
+6. **不以牺牲正确性换取性能**：先锁正确、后细化为 epoch/原子；任何优化必须有基准与回归测试支撑。
+
+### 1.3 对齐维度总览
+
+| 维度 | Garnet 基线 | Zarnet 目标 | 里程碑 |
+| --- | --- | --- | --- |
+| 网络 | 可插拔 NetworkHandler + LimitedFixedBufferPool + GarnetTcpNetworkSender（throttle） | `net/` + `common/buffer_pool.zig` + `common/memory_budget.zig` | M1 / M4 |
+| 协议与处理 | RespServerSession：TryConsumeMessages → ProcessMessages → Basic/Array/Other/Admin；FastParse + hash 查表 | `protocol/` + `session/resp_session.zig` + `cmd/` | M1 |
+| 命令元数据 | RespCommand 枚举 + RespCommandsInfo.json + KeySpecs | `protocol/command_table.zig`（comptime 校验 + key_spec） | M1 |
+| 存储 | Tsavorite 统一 KV：混合日志、哈希索引桶锁、LightEpoch、对象日志、ReadCache、状态机驱动的 Checkpoint | `storage/tsavorite/*`（分阶段实现） | M2 |
+| 过期 | 记录元数据 + 惰性/主动清理 | 记录头 expire_at + 惰性 + 采样主动清理 | M2 |
+| 事务 | TransactionManager + 键规格 2PL + WatchVersionMap + AOF 标记 | `session/transaction.zig` + `common/watch_version_map.zig` + AOF 标记 | M4 |
+| Pub/Sub 与阻塞 | SubscribeBroker + CollectionItemBroker（事件循环/观察者） | `server/pubsub.zig` + `server/collection_broker.zig` | M4 |
+| AOF | TsavoriteLog：16B 起头家族、EntryType、fast commit、chunked record、背压 | `aof/*` | M3 |
+| Checkpoint/恢复 | 状态机 phase 图 + manager + 多 DB 目录 | `storage/tsavorite/{state_machine,checkpoint,recovery}.zig` | M2 |
+| 集群 | 16384 slot、CRC16 槽哈希、gossip、MOVED/ASK、被动控制面 | `cluster/*` | M5 |
+| 迁移 | MIGRATE（单键/KEYS/SLOTS/SLOTSRANGE）+ 分块记录 + 后台任务 | `cluster/migrate*.zig` | M5 |
+| 复制 | AOF log shipping、全量/部分同步、FAT/ODC、磁盘化全量同步 | `cluster/replication.zig` | M5 |
+| 安全 | AUTH 策略 + ACL 用户/解析器 + TLS | `security/*` + `net/tls.zig` | M6 |
+| 扩展 | Lua（LuaRunner）、自定义命令/服务器端事务（C# 动态） | `scripting/*`、`extensions/*`（静态编译期注册） | M6 |
+| 可观测 | Metrics、INFO、SLOWLOG、LATENCY、CONFIG | `server/metrics.zig`、`cmd/admin_commands.zig` | M1 / M6 |
+
+## 2. Garnet 真实技术架构基线
+
+### 2.1 工程与库拆分
+
+| Garnet 目录/项目 | 职责 | Zarnet 对应 |
+| --- | --- | --- |
+| libs/storage/Tsavorite | 存储引擎：混合日志 KV、对象存储、ReadCache、Checkpoint/Recovery、TsavoriteLog | `src/storage/tsavorite/` |
+| libs/common | 网络/内存/同步/解析/工具：NetworkHandler、LimitedFixedBufferPool、Resp* 工具、SequenceNumberGenerator、Crc64、HashSlotUtils | `src/common/`、`src/net/`、`src/sync/` |
+| libs/server | 核心服务：RespServerSession、AOF、GarnetApi、Transaction、PubSub、ACL、Auth、Lua、Objects、Databases、Metrics、Config、Storage Session、Custom | `src/server/`、`src/session/`、`src/api/`、`src/storage/session/`、`src/objects/`、`src/aof/`、`src/cmd/` |
+| libs/cluster | 集群实现：ClusterManager、ClusterConfig、ClusterProvider、HashSlot、Session 命令（Migrate/ReplicaOf/Failover/Sync） | `src/cluster/` |
+| libs/host | 宿主装配：GarnetServer.cs、Options.cs、ServerSettingsManager、defaults.conf | `src/host.zig`、`src/config/` |
+| libs/client | GarnetClient（轻客户端） | 非服务端必需；测试辅助可放 `tests/` |
+| main/GarnetServer | 可执行入口 `Program.cs` | `src/main.zig` |
+| playground/ | 样例扩展与基准（GarnetJSON、SampleModule、MigrateBench、CommandInfoUpdater） | 后续 `examples/`、`tools/` |
+| test/ | Garnet.test、Garnet.test.cluster、testcerts | `tests/`（Python 集成）+ `zig build test` + 后续集群测试脚本 |
+
+### 2.2 分层处理链路
+
+```mermaid
+flowchart TD
+    C[Clients RESP2/RESP3] --> N[Network Layer: NetworkHandler / TcpHandler / TLS / LimitedFixedBufferPool / GarnetTcpNetworkSender]
+    N --> AN[Abstract Network Interface]
+    AN --> S[Processing Layer: RespServerSession<br/>TryConsumeMessages -> ProcessMessages -> Basic / Array / Other / Admin]
+    S --> T[TransactionManager / WatchVersionMap / TxnKeyManager]
+    S --> P[PubSub / CollectionItemBroker]
+    S --> A[API Layer: IGarnetApi <- IGarnetReadApi + IGarnetAdvancedApi]
+    A --> SS[StorageSession: MainStore / ObjectStore / UnifiedStore / Vector]
+    SS --> KV[TsavoriteKV 统一存储<br/>HashIndex + HybridLog + ObjectLog + ReadCache + Ephemeral/Checkpoint]
+    KV --> DEV[IDevice: Local / Native / Azure / Null]
+    S --> AOF[AOF: GarnetLog / TsavoriteLog / AofProcessor / AofBackpressure]
+    AOF --> DEV
+    KV --> CP[Checkpoint / Recovery: StateMachineDriver + GarnetCheckpointManager]
+    S --> CL[ClusterSession: ClusterManager / ClusterProvider / HashSlot]
+    CL --> MIG[MIGRATE / MigrationChunkWriterAccumulator]
+    CL --> REP[Replication: AOF log shipping / full-partial sync / failover]
+    S --> EXT[Lua / ACL / Auth / Custom / Metrics]
+    EXT --> A
+```
+
+### 2.3 各层职责与源码锚点
+
+| 层 | Garnet 关键类型/文件 | 核心职责 |
+| --- | --- | --- |
+| 网络 | `libs/common/Networking/NetworkHandler.cs`、`GarnetTcpNetworkSender`、`LimitedFixedBufferPool`、`NativeReceiveBuffer`、`libs/server/Servers/GarnetServerTcp` | 监听与接入；固定大小类内存池分配接收缓冲；TLS 握手；接收完成回调；发送缓冲栈与并发发送 throttle；大消息 native 缓冲增长与归还 |
+| 处理/会话 | `libs/server/Resp/RespServerSession`、`RespConnection`、`ArrayCommands`、`BasicCommands`、`AdminCommands`、`GarnetDatabaseSession`、`LocalServerSession` | 解析与分派；会话级指标；异常兜底；事务排队与执行；数据库上下文切换；命令特定 `Network[Command]` 方法（解析参数 → 调 API → 写 RESP） |
+| 命令元数据 | `libs/server/Resp/Parser/RespCommand.cs`、`RespCommandFastParse`、`RespCommandHashLookup*`、`libs/resources/RespCommandsInfo.json` | 命令枚举、快速解析路径、哈希查表、arity 与 key specs；`COMMAND` 自省 |
+| API | `libs/server/API/IGarnetApi`、`IGarnetReadApi`、`IGarnetAdvancedApi`、`GarnetApi`、`GarnetWatchApi` | 统一 Read/Upsert/RMW/Delete 抽象；对存储与集群的对外操作接口 |
+| 存储 | `libs/server/Storage/Session/*`、`Storage/Functions/{MainStore,ObjectStore,UnifiedStore}`、`libs/storage/Tsavorite/*` | 字符串/对象/统一三类上下文操作；Tsavorite 读写与回调（初始化、就地更新、复制更新、删除、读后 CopyToTail） |
+| 事务 | `libs/server/Transaction/{TransactionManager,WatchVersionMap,TxnKeyManager}`、`WatchedKeyContainer` | MULTI/EXEC 状态机、2PL 键锁、WATCH 版本校验、AOF 事务标记、与 checkpoint 阶段协调 |
+| 持久化 | `libs/server/AOF/{GarnetLog,AofProcessor,AofHeader,AofEntryType,AofBackpressure,AofChunkedRecordReader}`、`libs/storage/Tsavorite/cs/src/core/TsavoriteLog/*`、`GarnetCheckpointManager.cs`、`StoreWrapper.cs` | AOF 记录编码/回放/分块/fast commit/背压；Checkpoint 文件与恢复；多 DB 管理 |
+| Pub/Sub 与阻塞 | `libs/server/PubSub/SubscribeBroker`、`CollectionItemBroker`、`libs/server/Resp/*` | 频道/模式订阅广播；BLPOP 等阻塞命令的观察者事件循环 |
+| 多 DB | `libs/server/Databases/{DatabaseManagerBase,SingleDatabaseManager,MultiDatabaseManager}`、`GarnetDatabase.cs` | 默认 DB 0；`SELECT` 后升级多库；每 DB 独立 Store/AOF/目录 |
+| 集群 | `libs/server/Cluster/*`、`libs/cluster/Server/{ClusterManager,ClusterConfig,ClusterProvider,HashSlot}`、`libs/cluster/Session/*` | 16384 槽位、节点配置与 gossip、客户端重定向、迁移与复制会话命令、故障转移原语 |
+| 安全 | `libs/server/ACL/{AccessControlList,User,ACLParser}`、`libs/server/Auth/*`、`TLS/*` | 多用户 ACL 规则与认证策略；TLS 传输 |
+| 扩展 | `libs/server/Lua/*`、`libs/server/Custom/*`、`libs/server/Module/*` | Lua 脚本；自定义命令/事务；模块（Garnet 未提供 MODULE 命令） |
+| 度量 | `libs/server/Metrics/*`、`libs/common/Metrics/*` | 进程内可查询指标、延迟直方图、INFO 输出 |
+
+### 2.4 关键机制事实清单（Zarnet 对齐依据）
+
+以下事实均来自 Garnet 官方 dev 文档或源码，作为 Zarnet 设计的对齐约束。
+
+**(1) 网络与内存**
+
+- 接收缓冲由 `LimitedFixedBufferPool` 提供：按 2 的幂大小类（最小分配大小以上）组织的并发队列；线程安全；`Get`/`Return` 管理段复用。
+- 超出池最大尺寸类的单条大消息使用 native 内存的 `NativeReceiveBuffer`，而非托管数组；处理完归还 OS。缓冲区按待处理消息声明的 RESP 长度增长，单次最多 8 倍，直至 128 MB，此后每多到数据翻倍；消息处理期间不缩小，但也不会保留超过已接收数据增长可达的大小。
+- `GarnetTcpNetworkSender` 维护发送缓冲栈（来自池），并以信号量对并发发送数做 throttle。
+
+**(2) 处理层与命令注册**
+
+- `TryConsumeMessages` 度量并跟踪处理延迟、消费字节数与操作数；用兜底异常处理保证会话/资源正确释放后服务继续运行。
+- `ProcessMessages` 快速识别命令类别，分派到 `ProcessBasicCommands`、`ProcessArrayCommands`、`ProcessOtherCommands`（含 `ProcessAdminCommands`、自定义命令/事务）。
+- 解析：`FastParseCommand` 为常用命令提供 SIMD 快速路径；未命中走 `ArrayParseCommand` + 哈希查表（`RespCommandHashLookup.PopulatePrimaryTable`）。
+- 命令元数据（名称、arity、flags、key specs）集中在 `RespCommandsInfo.json` 与 `RespCommand` 枚举；事务锁键由 key-spec 驱动（`TxnKeyManager.LockKeys`）。
+
+**(3) 存储（Tsavorite）**
+
+- Garnet 使用**单一统一 Tsavorite store**，通过三种上下文访问，各自拥有输入/输出类型与会话回调：
+  - **String 上下文**（`MainSessionFunctions`）：raw string 命令；
+  - **Object 上下文**（`ObjectSessionFunctions`）：数据结构对象命令；
+  - **Unified 上下文**（`UnifiedSessionFunctions`）：类型无关命令，记录中的 `ValueIsObject` 位区分内联字符串字节与堆对象引用；
+  - 另有 Vector Sets 预览用的 `VectorSessionFunctions` 共用同一 store。
+- 混合日志：内存原地更新 + 只读区 + 不可变（磁盘）区；支持大于内存、分层存储（本地 SSD/HDD、云设备）、自动日志压缩（compaction）。
+- 哈希索引桶锁，两种模式：
+  - **Transient**：单次操作期间对单键加锁；
+  - **Manual 2PL**：事务通过 `TransactionalContext` 传入有序键数组，一次锁定、结束时解锁；手工加锁必须按确定性顺序、逆序释放；锁自旋有上限并在失败时重试。
+- `LightEpoch` 保护并发回收；`ReadCache` 用于不可变区读取缓存；对象存于 ObjectLog（`ObjectAllocator` + `ObjectIdMap`），支持大对象分块序列化。
+- **Revivification**：复用 tombstone 与 RCU 旧记录（in-chain 与 freelist 两种形式，按 2 的幂尺寸分箱）减少删除/更新型负载的日志膨胀；Retry 复用始终启用。
+- **状态机驱动（StateMachineDriver）**：`SystemState` 用一个 64 位字保存 `Phase`（高 8 位）与 `Version`；driver 初始 `REST, version 1`；三层次：`IStateMachine` 定义 phase 图、`IStateMachineTask` 提供 before/after 转换工作、`StateMachineDriver` 发布状态并等待 phase 工作。
+  - 基础版本变更图：`REST(v) -> PREPARE(v) -> IN_PROGRESS(v+1) -> REST(v+1)`；
+  - `HybridLogCheckpointSM`：`REST -> PREPARE -> IN_PROGRESS -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST`；
+  - `FullCheckpointSM`：`REST -> PREPARE -> IN_PROGRESS -> WAIT_INDEX_CHECKPOINT -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST`；
+  - `IndexCheckpointSM`：`REST -> PREPARE -> WAIT_INDEX_CHECKPOINT -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST`；
+  - `StreamingSnapshotCheckpointSM`：`REST -> PREPARE -> IN_PROGRESS -> WAIT_FLUSH -> REST`；
+  - `IndexResizeSM`：`REST -> PREPARE_GROW -> IN_PROGRESS_GROW -> REST`。
+- 设备抽象 `IDevice`（本地 native、托管 FileStream、Azure、Null、Sharded、Tiered 等），Checkpoint 命名由 `ICheckpointNamingScheme` 管理。
+
+**(4) 事务与 WATCH**
+
+- `TransactionManager` 状态：`Started`（MULTI 后排队）、`Running`（EXEC 执行）、`Aborted`。
+- 排队时命令**留在网络缓冲**中，用 `TrySkip` + `RespCommandsInfo.Arity` 跳过 token 并检测语法错误；同时按 key specs 用 `TxnKeyManager.LockKeys` 记录 `TxnKeyEntry`（`PinnedSpanByte` + Shared/Exclusive 锁类型）。
+- `EXEC`（`TransactionManager.Run`）顺序：获取 `TransactionalContext` → 按 `TxnKeyEntry` 锁定全部键 → `WatchedKeyContainer.ValidateWatchVersion()`（失败则 `Reset(true)` 解锁退出）→ 写 AOF 事务开始标记 → 置 `Running` 并从 MULTI 后首命令重放；到 EXEC 时 `Commit()`：解锁、重置、追加 AOF 提交标记。
+- Checkpoint 一致性：`Prepare` 阶段不让事务开始；运行中的事务期间不允许版本切换（`session.IsInPreparePhase` 与两个等待循环）。
+- WATCH：基于 `VersionMap`（哈希索引）与记录的 `Modified` 位。内存记录仅在**被 watch 的键**修改时递增版本；磁盘记录的 copy-update RMW/Upsert 总是递增版本（有意接受的开销）。`WATCH` 时 `ResetModified` 并记录版本；`UNWATCH`/`DISCARD`/`EXEC` 后清空 `WatchedKeyContainer`。
+
+**(5) AOF / TsavoriteLog 记录布局**
+
+- Garnet 的 AOF 是一个 `TsavoriteLog`；每条变更（SET、HSET、对象 Upsert/RMW、DELETE、事务标记等）追加为一个或多个 AOF entry。
+- 每条 entry 以 TsavoriteLog 的 **entry-length prefix** 开头（框架字段，不属于 AOF header）；commit record 的长度前缀为负，payload 为序列化的 `TsavoriteLogRecoveryInfo`。
+- **AOF Header 家族**（`AofHeader.cs`）：
+  - `AofHeader`：16 B，字段：`version`(u8) + `flags`(u8) + `opType`(u8) + `proc/db id`(u8) + `storeVersion`(i64) + `sessionID`(i32)；
+  - `AofShardedHeader`：24 B = AofHeader + `sequenceNumber`(i64)，多物理日志（sharded）每键条目用，支持跨子日志排序；
+  - `AofSingleLogTransactionHeader`：50 B = AofHeader + `participantCount`(i16) + `replayTaskAccessVector`(32 B)，单物理日志多回放任务的协调操作（事务/checkpoint/flush）；
+  - `AofShardedLogTransactionHeader`：58 B = AofShardedHeader + `participantCount`(i16) + `replayTaskAccessVector`(32 B)。
+- **flags 位域**：`AofHeaderTypeMask = 0b0111`，基类型低两位：`Basic=0`、`Sharded=1`、`SingleLogTxn=2`、`ShardedLogTxn=3`；`ChunkedRecordFlag = 0b0100`（chunk 条目置位，得 `BasicChunkHeader=4`、`ShardedChunkHeader=5`）；`UnsafeTruncateLogFlag = 0b1000`（FLUSH）。
+- 拓扑选择：单日志（1 物理、1 回放）→ Basic；单物理多回放 → 每键 Basic、广播协调 SingleLogTransactionHeader；多物理多回放 → 每键 ShardedHeader、广播 ShardedLogTransactionHeader。
+- **AofEntryType**（u8）：`StoreUpsert=0x00`、`StoreRMW=0x01`、`StoreDelete=0x02`；`ObjectStoreUpsert=0x10`、`ObjectStoreRMW=0x11`、`ObjectStoreDelete=0x12`；`TxnStart=0x20`、`TxnCommit=0x21`、`TxnAbort=0x22`；`CheckpointStartCommit=0x30`、`CheckpointEndCommit=0x32`；流式 checkpoint 标记 `0x40–0x43`；`StoredProcedure=0x50`；`FlushAll=0x60`、`FlushDb=0x61`；统一存储 `UnifiedStoreStringUpsert=0x70`、`UnifiedStoreObjectUpsert=0x71`、`UnifiedStoreRMW=0x72`、`UnifiedStoreDelete=0x73`；`RangeIndexStreamChunk=0x80`。另有 `AofStoreType`：Main=0x0、Object=0x1、Txn=0x2、Replication=0x3、Checkpoint=0x4、FlushDb=0x5。
+- **非分块 body**：header + key + value（按 op 形状可选）+ input（RMW / Upsert-with-input，原始序列化字节，无独立长度前缀）。key 与 value 使用 SpanByte 框架：**4 字节小端长度前缀 + 字节**。
+- **分块记录**：当 `key.TotalSize + value.TotalSize + inputSerializedLength > TsavoriteLog.MinPartialAllocSize` 时写为 chunk entry 序列（`EnqueueSpanChunked` / `EnqueueObjectChunked`），用 continuation 标志标识；对象值经 4 MB ring（`ChunkedObjectRingBufferSize`）流式写出；回放端 `ChunkedAccumulator` 按 chunk header 预分配并重组（对象值进 `PooledChunkList` 后按 `ReadOnlySequence` 反序列化）。导入的纯字符串（RENAME、迁移、diskless sync）以单独 `StoreUpsert` 记录，值携带 `StringInput`（命令 SET，`arg1` 为绝对过期时间，`HasEtag` 位指示显式 ETag）。
+- **Fast commit 模式**：commit 向日志追加一条 commit record 并 flush 到该记录即完成；commit-metadata 文件（`log-commits/commit.<CommitNum>`）按 `fastCommitThrottleFreq` 节流写入（Garnet `--fast-commit-throttle` 默认 1000），begin address 移动时强制写。Garnet AOF 始终用 fast-commit 模式。`TsavoriteLogRecoveryInfo` 字段：`BeginAddress`、`UntilAddress`、`CommitNum`、`Cookie`。
+- **恢复**：加载最新可读 commit-metadata → 从 `UntilAddress` 向后扫描到日志末尾 → 跳过页尾 padding（非页首的零长度字段，余页必须为零）→ 遇到无效记录（如撕裂写）停止 → 到已写日志末尾或损坏点为止；读错误按失败处理（除非配置容忍设备故障）。
+
+**(6) 多数据库**
+
+- `MaxDatabases` 默认 **16**，仅集群关闭时可用；新连接在 DB 0，`SELECT` 切换。
+- `StoreWrapper` 创建 `IDatabaseManager`（默认 `SingleDatabaseManager`，首次非零 `SELECT` 升级为 `MultiDatabaseManager`）；每个 DB 是 `GarnetDatabase` 实例，持有 store、AOF device 等；`RespServerSession` 为每个用到的 DB 维护 `GarnetDatabaseSession`（`StorageSession` + `GarnetApi` + `TransactionManager`）。
+- 目录布局：CheckpointDir 未指定时默认 LogDir；DB 0 用 `Store/checkpoints`，DB i 用 `Store/checkpoints_i`；对象日志 `Store/hlog_objs`；AOF 对应 `AOF`、`AOF_i`。恢复时按目录名后缀识别 DB 索引。
+
+**(7) 集群**
+
+- 键空间分 **16384** 个 slot；slot 由唯一 primary 拥有，key 映射唯一 slot；多键命令要求所有键同槽（可用 `{...}` hashtag 强制同槽）。
+- 槽哈希（`HashSlotUtils.cs`）：基于 **CRC-16-CCITT 多项式 0x1021** 的查表算法，结果 `& 16383`；支持 `{...}` hashtag（取首个 `{` 到其后首个 `}` 之间的子串参与哈希）。
+- 客户端重定向：
+  - slot 本节点拥有且稳定 → 正常执行；
+  - slot 归其他节点 → `-MOVED <slot> <address> <port>`；
+  - 本节点是副本 → 只服务其 primary 拥有槽位的读请求，写请求 `-MOVED` 到 primary；
+  - 本节点拥有且处于 migrating：key 存在时读正常、写返回 `-MIGRATING`；key 不存在时读写都返回 `-ASK <slot> <address> <port>`；
+  - 本节点是迁入目标（importing）：只有先发送 `ASKING` 才服务读写，且此时不保证写安全，客户端需谨慎。
+- 节点配置持久化在本地（`--checkpointdir` 下），通过 `CLUSTER` 命令或 **gossip** 传播；相关参数：`--cluster`、`--cluster-timeout`、`--gossip-delay`、`--gossip-sp`（每轮 gossip 的节点百分比）。
+- **被动控制面**：无 leader 选举/quorum 投票；`CLUSTER FAILOVER` 等语义由部署方控制面编排；同一复制组同一时刻只允许一个在途 failover；强制提升还需对旧 primary 做 fencing。
+- 支持命令集合（`api-compatibility.md` 快照）：CLUSTER 类 27 条支持/5 条不支持。迁移编排用 `CLUSTER SETSLOT`/`SETSLOTRANGE`（IMPORTING | MIGRATING | NODE | STABLE）、`CLUSTER COUNTKEYSINSLOT`、`GETKEYSINSLOT`、`DELKEYSINSLOT`/`DELKEYSINSLOTRANGE`、`MTASKS`、`SLOTSTATE`。
+
+**(8) 键迁移与复制记录布局**
+
+- 迁移与复制都以“发送缓冲区中的序列化 `DiskLogRecord` 镜像”传送记录。
+- 发送缓冲帧：单个 RESP bulk string，payload = `recordCount`(i32) + 若干 entry；每个 entry 首字节为 `MigrationRecordSpanType` 标签：
+  - `Invalid=0`；`LogRecord=1`（整条序列化 DiskLogRecord）；`VectorSetElement=2`；`VectorSetIndex=3`；`SerializedRangeIndexStream=4`；`ChunkedLogRecord=5`（一条分块记录的一个 chunk）。
+- 非分块 `LogRecord` payload：inline 部分 + 溢出 key（4 字节小端长度前缀）+ 溢出 value 或 object value；**object value 位于镜像尾部且无长度前缀**，长度按 `recordSpan.Length - objectValueStart` 推导；inline 部分 RDH 的 `KeyLength`/`ValueLength` 原始字段保持原值不改写。
+- 超出 `NetworkBufferSettings.maxSendBufferContentSize` 的记录走 `ChunkedLogRecord` 分块，接收端 `ChunkedRecordReassembler` 重组（对象值经 `PooledChunkList`，可超过 2 GB）。
+- 两条路径的差异：**迁移**按 key 读取（`Read_UnifiedStore`，在 epoch 内把记录片段捕获进 `MigrationChunkWriterAccumulator`，出 epoch 后组装发送）；**复制**通过快照迭代器（`StoreSnapshotIterator`）流式发送整个 store，diskless 复制在 epoch 内同步发往网络（不落累加器），disk-based 复制发送的是 checkpoint **文件字节区间**而非记录 chunk。
+- 迁移是异步发送而复制可同步阻塞等待，因此迁移必须“epoch 内捕获、epoch 外发送”，复制可持 epoch 直接流式发送。
+
+**(9) 复制**
+
+- 异步 leader-follower（primary-replica）复制，机制是 **AOF log shipping**：primary 用 AOF 记录变更，后台任务批量发送日志页；replica 按序重放并生成自己的 AOF。
+- primary 做 checkpoint 时在 AOF 插入 checkpoint 标记；replica 收到后触发自身 checkpoint。因此数据精确版本由三元组 **[replication-id, checkpoint-version, replication-offset]** 标识。
+- 同步判定（primary 决定）：
+  1. replication-id 不同 → 全量同步；
+  2. checkpoint version 不同 → 全量同步；
+  3. 否则 → 部分同步：replica 从本地 checkpoint 恢复，再从 **CCRO（Checkpoint Covered Replication Offset）** 之后重放缺失 AOF。
+- 持久性/性能选项：
+  - **FAT（Fast AOF Truncation）**：激进截断 AOF 避免落盘，可配合 `aof-memory` 限制内存缓冲；配合 ODC 使用以避免丢写。
+  - **ODC（On Demand Checkpoint）**：副本接入时若没有可用 checkpoint 则按需触发；checkpoint 可用且 CCRO 未被截断时锁定其不被截断，直到副本恢复完成。
+- 磁盘化全量同步配置：
+  - `--repl-disk-based-sync-chunk-size`：默认 **16m**；接受 512 B–512 MiB，向下取整到 2 的幂，设备后端的 chunk 必须是扇区大小整数倍；支持 `CONFIG SET`；作用于 main-log、object-log、snapshot、index checkpoint 文件，不改变 diskless 复制、AOF 流、checkpoint 元数据与 RangeIndex 传输；
+  - `--repl-disk-based-sync-pipeline-depth`：默认 **4**（最多 4 个未确认 chunk 在途，1 为停等）；范围 1–64，且 `depth × chunk_size ≤ 512 MiB`；支持 `CONFIG SET`，运行时变更仅影响新传输；副本在把 chunk 复制并接受进有界写队列后即 ACK（不必等落盘）；文件结束标记等待所有写完成并关闭文件；不提供混版本协商。
+- 异步复制的固有边界：primary 在副本未收到最新记录前宕机可能丢写；replica 可提供只读服务并对其 primary 的槽位作写重定向。
+
+**(10) 背压与内存**
+
+- `AofBackpressure`：始终构造，内部 `enabled` 受 `AofSyncMaxLagBytes`（`CONFIG SET aof-sync-max-lag-bytes`）控制；按物理 sublog 将整日志预算均分；每个 sublog 维护 **已发送 watermark**（无副本时 `long.MaxValue`）；追加者在预留空间前用 `tail - watermark > perSublogBudget` 判断并**每 1 ms 轮询**等待。
+- 安全性来自“追加者自行测量自身 tail 与 watermark 的差”：watermark 陈旧/冻结只会让追加更早停，不会漏判；`PublishDeltaBytes = max(1, perSublogBudget / 8)`，watermark 发布频率只影响吞吐不影响安全；每 sublog 的 watermark 按缓存行 64 B 填充避免伪共享。
+- 副本侧对应 `AofReplayMaxLagBytes`。网络侧对应 `NetworkBufferBudget` / `MemoryThrottle` 思想：预算超限时阻塞或断连，而不是无界增长。
+
+**(11) Pub/Sub 与阻塞命令**
+
+- `CollectionItemBroker`：仅在存在等待客户端时运行主循环（专用 Task），事件队列两类：
+  - `NewObserverEvent`：按 key 顺序检查集合是否有可用元素，有则立即返回；否则把观察者挂到各 key 的观察队列；
+  - `CollectionUpdatedEvent`：集合被写入时尝试把元素分配给下一个等待观察者；无观察者则无操作。
+- 阻塞命令处理端等待“semaphore 被主循环唤醒（找到元素）”或“客户端超时”；会话销毁时 `HandleSessionDisposed` 标记 `SessionDisposed` 并唤醒等待者，主循环不再向其分配元素。
+
+**(12) 命令覆盖基线（快照统计）**
+
+按 `website/docs/commands/api-compatibility.md` 现有表格行统计（含子命令拆分与预览模块）：约 **299 条支持 / 101 条不支持**。分类支持/不支持数（支持/不支持）：ACL 10/3、BITMAP 8/0、CLIENT 8/10、CLUSTER 27/5、COMMAND 6/2、CONNECTION 6/0、FUNCTIONS 0/11、GENERIC 13/5、GEO 10/0、HASH 25/0、HYPERLOGLOG 3/2、KEYS 8/2、LATENCY 3/4、LIST 22/0、MEMORY 1/5、MODULE 0/5、OBJECT 5/0、PUB/SUB 8/3、SCRIPTING 5/5、SERVER 17/10、SET 19/1、SLOWLOG 4/0、SORTED SET 44/0、STREAM 0/23、STRING 25/0、TRANSACTIONS 5/0、JSON Module 1/0、RANGE INDEX(Preview) 9/0、VECTOR SET(Preview) 7/5。
+Zarnet 当前 155 条父命令（`specs.zig` 的统计口径不拆子命令），两者不是同一计数口径；对齐全景见 §5 与 M6。
+
+## 3. Zarnet 目标架构（Zig 0.17.1）
+
+### 3.1 设计总纲
+
+1. **一个进程一个 Host**：`Host` 拥有所有长生命周期资源（配置、StoreWrapper、DatabaseManager、AOF、CheckpointManager、集群 Provider、指标、后台任务注册表、网络监听器）；不设全局可变单例。
+2. **三层解耦照搬 Garnet**：`RespSession`（协议与会话）→ `GarnetApi`（操作语义）→ `StorageSession` + `TsavoriteKV`（存储）。命令处理器不直接触碰存储结构体，只调用 API，保证“局部”与“集群/事务/复制”可替换。
+3. **值类型 + 显式所有权**：热路径尽量使用值类型（`ArgSlice`、`LogAddress(u64)`、`Status` 枚举）；堆对象由所有者显式管理；错误通过窄错误集返回，资源释放通过 `errdefer` 与 `defer`。
+4. **锁纪律优先于无锁炫技**：共享状态要么受锁保护，要么只经 `std.atomic.Value` 以明确内存序访问；任何锁不跨越 socket I/O。
+5. **静态元数据、编译期校验**：命令表、AOF 布局常量、错误映射、标志位定义全部 `comptime` 可校验；用 `switch` 穷尽性检查防止新增命令/类型漏处理。
+
+### 3.2 目标模块目录
+
+```
+src/
+  main.zig                      # 唯一入口：main(init: std.process.Init)
+  host.zig                      # Host：装配、生命周期、后台任务、优雅退出
+  config/
+    config.zig                  # Config 类型（对齐 GarnetServerOptions 字段）
+    parse_cli.zig               # CLI 解析（兼容 0.1.0 参数）
+    parse_file.zig              # JSON 配置 + redis.conf 子集
+    validate.zig                # 运行时/启动约束校验（chunk size、depth、max-databases 等）
+  common/
+    arg_slice.zig               # ArgSlice：零拷贝参数（ptr,len）
+    buffer_pool.zig             # LimitedFixedBufferPool 等价：2 的幂大小类 + 大块直通
+    memory_budget.zig           # 网络/日志/对象内存预算 + 背压等待
+    resp_write.zig              # RespWriter：RESP2/RESP3 编码器（溢出行为受控）
+    resp_read.zig               # RESP 辅助解析（长度、整数、行）
+    crc16.zig                   # CRC-16-CCITT(0x1021) 查表 + hashtag 槽哈希
+    crc64.zig                   # Crc64（记录校验/迁移校验用）
+    glob.zig                    # 模式匹配（KEYS/PSUBSCRIBE）
+    number.zig                  # 整数/浮点解析与格式化（Redis 兼容输出）
+    time.zig                    # std.Io.Clock 封装（毫秒时间/单调时间）
+    hash.zig                    # 命令哈希/键哈希辅助
+  sync/
+    epoch.zig                   # LightEpoch 等价：每线程 epoch 登记、drain、安全释放
+    state_machine.zig           # SystemState(u64: phase|version)、StateMachineDriver、任务钩子
+    striped_lock.zig            # 分片锁组（桶锁/分片锁；固定锁序辅助）
+    watch_version_map.zig       # 键版本表（WATCH）
+  net/
+    listener.zig                # std.Io.net.IpAddress.listen / Server.accept
+    handler.zig                 # NetworkHandler：接收缓冲、解析调用、生命周期
+    sender.zig                  # NetworkSender：有界发送队列、批量写、throttle、慢客户端策略
+    tls.zig                     # TLS 传输（M6，见 ADR-006）
+  protocol/
+    request.zig                 # multibulk / inline 解析，输出 ArgSlice
+    command_table.zig           # CommandSpec、KeySpec、comptime 表与查找
+    response.zig                # RESP3 类型构造与协议降级规则
+  server/
+    store_wrapper.zig           # StoreWrapper：协调 DB 管理、Checkpoint、AOF、复制
+    database_manager.zig        # SingleDatabaseManager / MultiDatabaseManager
+    database.zig                # GarnetDatabase：store + aof handle + 目录
+    pubsub.zig                  # SubscribeBroker：频道/模式表 + 异步投递
+    collection_broker.zig       # CollectionItemBroker：阻塞命令事件循环
+    metrics.zig                 # 原子计数器、延迟直方图、INFO 组装
+    expiry.zig                  # 主动过期采样任务
+  session/
+    resp_session.zig            # RespSession：连接态、协议版本、队列、订阅、DB 上下文
+    database_session.zig        # 每 (session, db) 的 StorageSession + Api + TxnManager
+    transaction.zig             # TransactionManager：Started/Running/Aborted
+    dispatch.zig                # 校验→鉴权→订阅限制→事务→分派→统计→AOF
+    auth_session.zig            # 认证状态（含多用户 ACL）
+  api/
+    garnet_api.zig              # GarnetApi：Read/Upsert/RMW/Delete/Watch
+    read_api.zig                # IGarnetReadApi 等价（只读操作）
+    advanced_api.zig            # IGarnetAdvancedApi 等价（高级/运维）
+    cluster_api.zig             # 集群路由与重定向包装
+  storage/
+    tsavorite/
+      kv.zig                    # TsavoriteKV：统一 store 门面与上下文
+      hash_index.zig            # 开放寻址哈希索引 + 桶锁
+      log_allocator.zig         # 混合日志页分配与区域管理
+      log_record.zig            # 记录头/RecordInfo/编解码/记录操作
+      record_meta.zig           # 过期/ETag/版本位
+      state_machine.zig         # 版本/Checkpoint/IndexResize 状态机与任务
+      checkpoint.zig            # CheckpointManager：元数据、文件命名、token
+      recovery.zig              # 索引/日志/对象日志恢复
+      read_cache.zig            # 只读区读缓存（可选）
+      object_allocator.zig      # 对象堆分配器（尺寸类/对象 ID 映射）
+      object_log.zig            # 对象日志与分块序列化
+      compaction.zig            # 日志压缩/ShiftTail
+      revivification.zig        # 记录复用（in-chain / freelist）
+      device.zig                # Device 接口 + Local/Memory/Null/Flaky 实现
+      disk_log_record.zig       # DiskLogRecord 迁移/复制记录镜像编解码
+      chunked_record.zig        # 分块记录常量/编码/重组
+    session/
+      storage_session.zig       # StorageSession：连接 KV 与 API
+      main_store_ops.zig        # String 上下文操作
+      object_store_ops.zig      # Object 上下文操作
+      unified_store_ops.zig     # Unified 上下文操作
+      functions/
+        main_store.zig          # 字符串记录回调：初始化/原地/复制/删除
+        object_store.zig        # 对象记录回调
+        unified_store.zig       # 统一记录回调（读 ValueIsObject 位派发）
+  objects/
+    value.zig                   # Value tagged union + 生命周期/deinit
+    object_serializer.zig       # 版本化对象序列化（对象日志/迁移）
+    list.zig  hash.zig  set.zig  zset.zig
+    geo.zig   hll.zig   bitmap.zig  stream.zig   # 按 M6 计划补齐
+  aof/
+    aof_log.zig                 # TsavoriteLog 等价：分段追加、reserve、commit、scan
+    aof_header.zig              # 4 种 header 编解码 + flags
+    aof_entry_type.zig          # AofEntryType/AofStoreType 枚举
+    aof_processor.zig           # 回放（含 txn/checkpoint/flush 标记）
+    aof_chunk.zig               # chunk 编码/ChunkedAccumulator/池块列
+    commit_manager.zig          # commit metadata 文件 + fast-commit
+    backpressure.zig            # AofBackpressure：watermark/预算/轮询
+    log_scan.zig                # 日志迭代器（页/记录边界、padding）
+  cluster/
+    config.zig                  # ClusterConfig：节点表/槽位/epoch
+    provider.zig                # NoCluster / ClusterProvider
+    hash_slot.zig               # 槽计算（复用 common/crc16.zig）
+    session.zig                 # ClusterSession：路由、重定向、ASKING 状态
+    commands.zig                # CLUSTER 子命令实现
+    gossip.zig                  # gossip 协议（delay/sp/超时）
+    migrate.zig                 # MIGRATE 单键/KEYS/SLOTS/SLOTSRANGE
+    migrate_session.zig         # 后台迁移任务（MTASKS/SLOTSTATE）
+    migration_record.zig        # 发送缓冲帧 + 标签 + DiskLogRecord 收发
+    chunked_record_reassembler.zig
+    replication.zig             # 复制：log shipping、全量/部分同步、FAT/ODC
+    failover.zig                # CLUSTER FAILOVER 原语（外部控制面协调）
+  security/
+    auth.zig                    # Authenticator 抽象（Password 等）
+    acl.zig                     # AccessControlList/User
+    acl_parser.zig              # ACL SETUSER 语法解析
+  scripting/
+    script_engine.zig           # ScriptEngine 接口 + SHA1 脚本缓存
+    lua_runner.zig              # Lua 5.4 沙箱运行器（M6）
+    lua_commands.zig            # EVAL/EVALSHA/SCRIPT
+  extensions/
+    registry.zig                # 编译期自定义命令/事务注册
+    custom_command.zig          # 自定义命令描述与处理器
+  cmd/
+    basic_commands.zig          # BasicCommands 等价：GET/SET/DEL/EXPIRE/INCR/MULTI...
+    array_commands.zig          # ArrayCommands 等价：MGET/MSET/KEYS/SCAN...（多键/对象族）
+    admin_commands.zig          # AUTH/CONFIG/CLIENT/INFO/COMMAND/CLUSTER...
+    other_commands.zig          # 其余：自定义命令、脚本、事务控制
+    objects/
+      list_commands.zig  hash_commands.zig  set_commands.zig  zset_commands.zig
+      geo_commands.zig   hll_commands.zig   bitmap_commands.zig  stream_commands.zig
+      pubsub_commands.zig
+  tests.zig                     # 单测聚合入口（各模块内 pub const tests）
+```
+
+**迁移期兼容层**：M1–M2 保留 `cmd_string.zig` 等现有文件为薄适配器（调用旧 `store.zig` 或新 API），逐命令迁入 `cmd/`；确保每次合并后 155 命令回归不退化。
+
+### 3.3 启动与装配（Host）
+
+```zig
+// src/main.zig
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const area = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(area);
+
+    const cfg = try config.load(gpa, io, args);          // CLI > 文件 > 默认值；校验并规范化
+    defer cfg.deinit(gpa);                                // 字符串字段自有
+
+    var host = try Host.init(gpa, io, cfg);               // errdefer 链在 Host.init 内
+    defer host.deinit();
+    try host.start();                                     // 恢复 AOF/Checkpoint → 启动后台任务 → 监听
+    try host.waitForShutdown();                           // 信号/控制命令触发；join 后台线程
+}
+```
+
+`Host` 生命周期职责：
+
+1. 创建 `StoreWrapper`（拥有 `DatabaseManager`、`CheckpointManager`、`AofBackpressure`、`Metrics`）；
+2. 打开/恢复各 DB 的 store 与 AOF（顺序：checkpoint → AOF tail → 启动 active expiry）；
+3. 创建 `ClusterProvider`（`NoCluster` 或 `Cluster`）；
+4. 启动后台任务：checkpoint/compaction 状态机驱动、主动过期采样、AOF 提交/flush、replication shipper、`CollectionItemBroker` 主循环（按需），全部登记到 `Host.tasks` 以便关闭时确定性 join；
+5. 启动 `net.Listener` 接入循环；
+6. `deinit` 逆序停止：先停止接入与会话 → 停止后台任务 → flush/关闭 AOF 与设备 → 释放 store。
+
+**Zig 约束**：`init.gpa` 只用于长生命周期分配；`init.arena` 仅用于启动期（配置字符串、参数解析），避免把 arena 传入长期对象。
+
+### 3.4 网络层
+
+#### 3.4.1 模块与数据流
+
+```zig
+pub const NetworkHandler = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    recv: *RecvBuffer,                 // 来自 BufferPool
+    sender: *Sender,                   // 有界发送队列 + 批量写
+    session: ?*session.RespSession,
+    tls: ?*tls.Channel,
+
+    pub fn onReceive(self: *NetworkHandler) !usize { ... } // 读入 recv，驱动 session.tryConsumeMessages
+    pub fn close(self: *NetworkHandler) void { ... }       // 注销、释放缓冲、关闭 socket
+};
+```
+
+- **接入**：`listener.accept(io)` 循环建立连接，注册到连接注册表（供 `CLIENT LIST/KILL` 与指标使用），创建 `NetworkHandler` 并交给连接执行体。
+- **缓冲池（对齐 LimitedFixedBufferPool）**：`common/buffer_pool.zig` 提供 2 的幂大小类（如 256 B 起，到池最大类）；每类使用分片空闲链表（`std.Io.Mutex` 保护或原子栈 + 批量回收）；`acquire(size)`/`release(buf)` 显式传递。大于最大类的单条大消息由 `MemoryBudget` 记账后直接向 `std.heap.page_allocator` 申请“大块缓冲”，处理完立即归还 OS（对齐 `NativeReceiveBuffer` 语义），不进入小类池。
+- **接收缓冲增长**：完整 RESP 头声明了待收长度后按需增长，规则对齐 Garnet：单次增长不超过 8 倍、上限 128 MB，之后随已收数据翻倍；消息处理期间不缩小缓存，但任何时候都不保留超过“按已收字节增长可达”的容量；超过 `proto-max-bulk-len`（默认 512 MB，沿用 Redis）直接协议错误并断开。
+- **发送路径（对齐 GarnetTcpNetworkSender）**：每个连接一个 `Sender`，拥有有界缓冲队列与 `std.Io.Semaphore` throttle；命令层只向发送队列追加编码后的字节（或直接复用输出块）并唤醒写者；写者批量 `stream.write`；队列超限（慢客户端）按策略断开并记录 `client-output-buffer-limit` 指标。这样 **任何命令执行都不直接写 socket**，锁内不触碰 I/O。
+- **内存预算与背压**：`MemoryBudget` 统计网络接收/发送缓冲、对象堆、AOF 缓冲；预算不足时请求方阻塞等待（`std.Io.Condition`/`Semaphore`）或按策略拒绝（如 `denyoom` 命令返回 `-OOM`），避免无界增长。
+- **TLS（M6）**：`net/tls.zig` 在 `NetworkHandler` 之下提供同一 `read/write` 接口；Zig 0.17.1 标准库 `std.crypto.tls` 只有客户端实现，服务端 TLS 需评估自研（不现实）或引入受控 C 依赖（OpenSSL/mbedTLS），见 ADR-006。
+- **并发执行体（ADR-004）**：
+  - **M1（过渡）**：沿用每连接线程（`std.Thread.spawn` 后 `detach`），但消除全局存储锁；连接闲置线程阻塞在 `accept/read`；
+  - **目标（M3+）**：对齐 Garnet 的可插拔网络层：`I/O workers`（固定数量线程，运行 `std.Io.Threaded` 并发操作）负责读写与解析准备，`session workers` 或会话内联执行负责命令；连接对象不绑定专属 OS 线程。切换以基准为准，不追求 C# async 模型逐点映射。
+
+### 3.5 协议与处理层
+
+#### 3.5.1 请求解析（零拷贝）
+
+- `protocol/request.zig` 从 `recv` 缓冲解析 `*N\r\n$len\r\n...` 与 inline 命令；每个参数表示为 `ArgSlice{ ptr: [*]const u8, len: u32 }`，**指向接收缓冲，不复制**（与 Garnet 的 ArgSlice/PinnedSpanByte 语义一致）。
+- 解析校验：数组长度上限、单个 bulk 长度上限（默认 512 MB）、`\r\n` 严格匹配、空行/空数组跳过；格式错误返回 `error.ProtocolError`，会话在回复 `-ERR Protocol error` 后关闭。整行读取使用 `std.Io.Reader.takeDelimiterInclusive('\n')` 并手动剥离 `\r\n`（0.1.0 已验证过的 0.17.1 行为）。
+- 参数生命周期规则（写入模块文档注释）：
+  - 仅限本命令执行期间有效；
+  - 跨命令保留（MULTI 队列、WATCH 键、订阅名、ACL 规则）必须**复制**到会话/服务器所有者内存；
+  - 事务队列采用“会话事务 slab”（见 §3.11）：把 MULTI 后收到的整段请求字节拷贝进会话自有缓冲区，`ArgSlice` 指向该 slab，EXEC 后整体重置；等价于 Garnet 的“命令留在缓冲 + PinnedSpanByte”，但所有权更简单、避免 pin 住网络缓冲。
+
+#### 3.5.2 命令元数据与编译期查找表
+
+```zig
+pub const CommandFlags = packed struct(u32) {
+    write: bool = false,
+    readonly: bool = false,
+    denyoom: bool = false,
+    admin: bool = false,
+    pubsub: bool = false,
+    noscript: bool = false,
+    blocking: bool = false,
+    fast: bool = false,
+    _: u24 = 0,
+};
+
+pub const KeySpec = struct {
+    first_key: i16,   // 相对参数表的起始下标（1 表示命令名后的第一个参数）
+    last_key: i16,    // 负数表示倒数第 |last_key| 个参数
+    step: i16 = 1,
+    flags: packed struct(u8) { read: bool = false, write: bool = false, _: u6 = 0 } = .{},
+};
+
+pub const AofMode = enum(u8) { none, auto, manual };
+
+pub const CommandSpec = struct {
+    name: []const u8,
+    arity: i8,        // >0 精确参数数（含命令名）；<0 最少 |arity| 个
+    flags: CommandFlags,
+    key_spec: ?KeySpec = null,
+    aof: AofMode = .none,
+    handler: *const fn (*RespSession, []const ArgSlice, *RespWriter) CmdError!void,
+};
+```
+
+- **编译期校验**：`buildCommandTable(comptime specs: []const CommandSpec)` 在 `comptime` 校验名称唯一、按名称排序、handler 非空、arity/keyspec 合法性，并生成按名称哈希的完美查找表（可基于 `std.StaticStringMap` 或自建开放寻址表；`FastParseCommand` 等价路径对常见命令按首字节+长度做内联比较，例如 `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`PING`）。
+- **静态分派**：`CommandId` 枚举值与 `switch (id)` 分派，编译器强制穷尽；未知命令在 `MULTI` 状态下置 `multi_error` 并返回 `-ERR unknown command`。
+- **元数据来源**：对齐 Garnet `RespCommandsInfo.json` 的字段（名称、arity、flags、key specs、子命令），Zarnet 以编译期表为唯一真源，`COMMAND`/`COMMAND INFO`/`COMMAND DOCS` 由该表生成（0.1.0 的 `specs.zig` 扩展而来）。
+
+#### 3.5.3 处理流水线（对齐 RespServerSession）
+
+`session/dispatch.zig` 保持与 Garnet 处理层一一对应：
+
+```
+tryConsumeMessages(session):
+  loop:
+    parseOneRequest(recv) -> args | NeedMore | ProtocolError
+    if NeedMore: return
+    try processMessages(session, args)
+    if session.closing: return
+processMessages(session, args):
+  parse command name -> CommandId (fast path / table)
+  check arity
+  [auth] 未认证且命令不允许 -> -NOAUTH           (AUTH/HELLO/QUIT/RESET 例外)
+  [acl]  用户权限校验（M6）
+  [pubsub] RESP2 订阅态限制命令集
+  [multi] 排队/语法错误置位/控制命令（MULTI/EXEC/DISCARD/WATCH/UNWATCH/RESET/QUIT）
+  [cluster] 槽路由与重定向（MOVED/ASK/MIGRATING，集群模式）
+  [blocking] 需要阻塞的命令交给 CollectionItemBroker
+  handler(session, args, &writer) 或 子处理器
+  stats: commands_processed/read/write/latency；失败错误来自 handler 的窄错误集
+  AOF: 写命令成功后按 spec.aof（auto）或处理器手工调用（manual）记录
+```
+
+- **异常边界**：对齐 `TryConsumeMessages` 的职责，`dispatch` 中对 `CmdError` 返回回滚本次已写入的部分回复并追加 `-ERR`，会话保持可用；内部不可恢复错误（协议错误、设备故障）关闭连接并记录日志；不会因单命令错误造成进程退出或资源泄漏。
+- **统计与延迟**：每命令记录处理耗时（`std.Io.Clock`）与输入/输出字节，供 `INFO`/`SLOWLOG`/`LATENCY` 使用；热路径仅更新每线程/每分片原子计数，周期性汇总（减少争用）。
+
+### 3.6 会话、多数据库与数据库会话
+
+```zig
+pub const RespSession = struct {
+    id: u64,
+    proto: enum { resp2, resp3 } = .resp2,
+    flags: packed struct { authed: bool = false, in_multi: bool = false, multi_error: bool = false, closing: bool = false } = .{},
+    db_index: u16 = 0,
+    db_sessions: std.AutoHashMapUnmanaged(u16, *DatabaseSession) = .empty, // 按需创建
+    txn: transaction.TransactionManager,
+    watched: std.ArrayListUnmanaged(WatchEntry) = .empty,
+    subscriptions: pubsub.SessionSubscriptions = .empty,
+    txn_slab: std.ArrayListUnmanaged(u8) = .empty,   // MULTI 队列命令字节（所有权在会话）
+    out: *RespWriter,
+    user: ?*security.User = null,
+    name: ?[]u8 = null,
+    last_cmd: ?[]u8 = null,
+};
+```
+
+- **多 DB 管理**：`server/database_manager.zig` 初始为 `SingleDatabaseManager`（仅 DB 0 已创建）；首次 `SELECT idx>0`（且未启用集群）升级为 `MultiDatabaseManager`，按 `max_databases`（默认 16）惰性创建 `GarnetDatabase`；集群模式下 `SELECT` 非 0 返回错误（与 Garnet“仅在集群关闭时提供多 DB”一致）。
+- **DatabaseSession**：`SELECT` 切换当前 `db_index`；每个会话每 DB 一个 `DatabaseSession{ storage: StorageSession, api: GarnetApi, txn: TransactionManager }`，对齐 Garnet `GarnetDatabaseSession`。会话销毁或 `RESET` 时释放所有 DatabaseSession 与事务资源。
+- **目录布局**（对齐 §2.4(6)）：`checkpoint_dir` 默认取 `log_dir`；DB 0 为 `Store/checkpoints` 与 `AOF`，DB i 为 `Store/checkpoints_i` 与 `AOF_i`；对象日志在 `Store/hlog_objs`；commit 元数据在 `log-commits/`。
+
+### 3.7 API 层（IGarnetApi 等价）
+
+Zig 没有接口/虚表惯用法，采用**具体类型 + 编译期多态**（局部存储与集群路由通过泛型或函数指针表注入），避免动态分派成本：
+
+```zig
+pub const GarnetApi = struct {
+    // IGarnetReadApi 等价
+    pub fn read(self: *GarnetApi, sess: *StorageSession, key: ArgSlice, out: *StringOutput) ApiError!Status { ... }
+    pub fn exists(self: *GarnetApi, sess: *StorageSession, key: ArgSlice) ApiError!bool { ... }
+    // IGarnetApi 等价
+    pub fn upsert(self: *GarnetApi, sess: *StorageSession, key: ArgSlice, value: ArgSlice, out: *StringOutput) ApiError!Status { ... }
+    pub fn rmw(self: *GarnetApi, sess: *StorageSession, key: ArgSlice, input: Input, out: *StringOutput) ApiError!Status { ... }
+    pub fn delete(self: *GarnetApi, sess: *StorageSession, key: ArgSlice) ApiError!Status { ... }
+    // 对象操作
+    pub fn object_read(self: *GarnetApi, sess: *StorageSession, key: ArgSlice, op: ObjectOp, out: *ObjectOutput) ApiError!Status { ... }
+    pub fn object_rmw(self: *GarnetApi, sess: *StorageSession, key: ArgSlice, op: ObjectOp, out: *ObjectOutput) ApiError!Status { ... }
+    // WatchApi（M4）
+    pub fn watch(self: *GarnetApi, sess: *StorageSession, keys: []const ArgSlice) ApiError!void { ... }
+};
+```
+
+- `Status` 对齐 Tsavorite 操作结果枚举（`Found`/`NotFound`/`InPlaceUpdated`/`CopyUpdated`/`Deleted`/`Created` 等），命令处理器据此产生 RESP 回复；只有真正的异常（OOM、设备 I/O、类型错误）走窄错误集。
+- 输入/输出为 tagged union：`Input = union(enum) { set: StringInput, list: ListInput, hash: HashInput, ... }`，`StringOutput`/`ObjectOutput`/`UnifiedOutput` 复用会话输出缓冲（零分配或仅临时 arena）。
+- 集群模式通过 `cluster_api.zig` 包装：命令进入前按 key specs 计算槽位、检查所有权、可能重定向；本地执行仍调用同一个 `GarnetApi`（与 Garnet ClusterSession 调本地 API 一致）。
+
+### 3.8 存储引擎：Zig 版 Tsavorite
+
+这是全对齐方案中工程量最大的部分，采用**分阶段替换**（ADR-002）：M1 先把现有内存 `store.zig` 改造为可替换后端并加并发保护；M2 实现目标引擎并切换默认。
+
+#### 3.8.1 统一模型
+
+- **单一 storespace**：每个逻辑 DB 一个 `TsavoriteKV`；键为 `[]const u8`，值为统一记录：
+  - **内联字符串记录**（`ValueIsObject = false`）：值字节直接放在日志记录中（小值内联，大值走溢出/分块），支持 SET/APPEND/INCR 等原地或复制更新；
+  - **对象记录**（`ValueIsObject = true`）：日志记录保存对象类型、对象 ID（u64）与可选内联小型对象；对象本体在 `ObjectLog` 中。命令按对象类型派发到 `ObjectOp`，与 Garnet `ObjectStoreUpsert/RMW/Delete` 对齐。
+- **三种上下文**（对齐 Garnet 的一个 store 三个 SessionFunctions）：
+  - `MainStoreOps`（字符串语义：覆盖写、原地追加/计数、删除、测试并设置）；
+  - `ObjectStoreOps`（对象 RMW：读取对象 → 应用操作 → 写回/删除/保持）；
+  - `UnifiedStoreOps`（类型无关命令如 `DEL/EXPIRE/TTL/TYPE/RENAME/COPY`，先看 `ValueIsObject` 再派发）。
+- **记录元数据**（`RecordMeta`）：`expire_at_ms: i64`（0 表示无过期，绝对毫秒时间）、`etag` 可选、`modified: bool`（WATCH Modified 位等价）、对象标志位。过期时间放在记录元数据随记录一起复制/迁移/写 AOF，读取路径 `now >= expire_at_ms` 即视为不存在并触发删除（惰性，版本递增）。另设主动采样过期后台任务（`server/expiry.zig`）对齐 Redis/Garnet 的主动清理语义。
+
+#### 3.8.2 哈希索引与锁
+
+- `HashIndex`：按哈希桶数组组织、开放寻址/链式桶内查找；桶条目包含标签（tag）、日志地址（`LogAddress(u64)`，页号 + 偏移）与状态位；桶条目通过 `std.atomic.Value(u64)` CAS 发布，支持读路径无锁快照。
+- **锁模型**（对齐 Tsavorite 桶锁）：
+  - **Transient 锁**：单键操作由存储函数在需要写入/RMW 时获取该桶/记录的排他锁（实现为分片 `std.Io.Mutex` 数组：`stripe = hash(key) & (n_stripes-1)`，n_stripes 为 2 的幂且 ≥ CPU 数 × 4）；
+  - **Manual 2PL 锁**：事务与多键命令按排序后的键列表一次性获取；排序键为 `(bucket_index, key_bytes)`，保证全局一致的加锁顺序；释放按逆序；
+  - 锁只在内存操作期间持有，绝不在 I/O 与网络写期间持有（epoch 保护读取期间允许内存内自旋/CAS）。
+- `LogAllocator`：混合日志按“页（page）”管理地址空间；页区分为 **mutable**（可原地更新，受桶锁保护）、**read-only**（已封存，内容不可变；可溢出磁盘）、**immutable**（在磁盘，读取经 Device；可读缓存）。`LogAddress` 为 64 位地址（页索引 + 页内偏移，编码常量集中在 `log_record.zig`）。页大小可配置，按设备扇区对齐。
+- **记录格式**（内存 + 磁盘同构，`log_record.zig`）：
+
+```text
++----------------+-------------------+------------------+-------------+------------------+
+| RecordInfo u64 | RecordMeta (exp..) | keyLen u32       | valLen u32  | key | value/objref |
++----------------+-------------------+------------------+-------------+------------------+
+```
+
+  - `RecordInfo` 用 `packed struct(u64)` 表示 tombstone/invalid/version/record-type 标志（仅内存语义）；落盘与网络序列化由 `disk_log_record.zig` 显式按小端编码，禁止 `@bitCast` 整个结构体；
+  - 字符串记录：`value` 为实际字节（可选溢出区）；对象记录：值区保存对象引用头（类型 u8 + object_id u64 + 可选内联长度），对象本体经 `ObjectLog` 存放。
+
+#### 3.8.3 Epoch 保护与记录生命周期
+
+- `sync/epoch.zig` 实现 LightEpoch 等价物：
+
+```zig
+pub const Epoch = struct {
+    entries: []CacheLinePadded(std.atomic.Value(u64)), // 每线程/每 worker 槽位
+    current: std.atomic.Value(u64),
+
+    pub fn enter(self: *Epoch) Guard { ... }          // 发布当前 epoch 到本线程槽位（acquire/release）
+    pub fn end(self: *Epoch, g: Guard) void { ... }
+    pub fn drain(self: *Epoch) void { ... }            // 等待所有活跃槽位越过旧 epoch
+};
+
+pub fn readKey(kv: *TsavoriteKV, sess: *StorageSession, key: ArgSlice, out: *StringOutput) StoreError!Status {
+    var g = kv.epoch.enter();
+    defer kv.epoch.end(g);
+    // 取哈希桶条目 -> 地址 -> 读取内存/只读/磁盘记录；必要时 copy-to-tail 到 mutable 区
+    ...
+}
+```
+
+- **保护语义**：任何可能读取共享记录/释放旧记录的操作都在 epoch 内（或持锁）完成；checkpoint/compaction 通过 `drain` + 状态机阶段等待旧 epoch 参与者退出后再回收/截断日志页（对齐 Tsavorite 的 LightEpoch 与 StateMachineDriver 协作方式）。
+- **内存序**（Zig 显式）：`std.atomic.Value` 的 `.acquire`/`.release`/`.acq_rel`/`.monotonic` 明确标注；epoch 槽位发布用 release、扫描用 acquire；计数器用 relaxed；只有需跨线程建立 happens-before 的位置使用 acquire/release。缓存行填充结构体（`align(64)`）用于每线程槽位与热点计数器，防止伪共享。
+
+#### 3.8.4 状态机、Checkpoint、恢复与压缩
+
+- `sync/state_machine.zig` 直接对齐 Tsavorite `StateMachineDriver` 的抽象：
+  - `SystemState` 为 `u64`：高 8 位 `Phase`，其余 `Version`；初始 `REST, version 1`；
+  - `StateMachine` 定义 `nextState(current) -> SystemState`；
+  - `Task` 提供 `globalBeforeEnteringState(next, driver)` 与 `globalAfterEnteringState(next, driver)`；
+  - `Driver` 持有当前 `SystemState`（原子发布）、等待 epoch 参与者推进/挂起、执行 phase 钩子。
+  - 任务表（对齐 §2.4(3) 的 phase 图）：
+    - `VersionChangeSM`：`REST -> PREPARE -> IN_PROGRESS -> REST`（版本 +1）；
+    - `HybridLogCheckpointSM`：`REST -> PREPARE -> IN_PROGRESS -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST`；
+    - `FullCheckpointSM`：`REST -> PREPARE -> IN_PROGRESS -> WAIT_INDEX_CHECKPOINT -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST`；
+    - `IndexCheckpointSM`、`StreamingSnapshotCheckpointSM`、`IndexResizeSM` 按需实现（索引扩容在 M2 可选，先固定容量/自动扩容两周期的简单版）。
+- **Checkpoint 流程**（对齐 Garnet 对齐的语义）：
+  1. `PREPARE`：暂停新版本变更/事务开始（事务层用 `isInPreparePhase` 等待，见 §3.11）；
+  2. `IN_PROGRESS`：版本 +1，封存当前只读区并开始将 mutable 区刷到磁盘/快照；
+  3. `WAIT_FLUSH`：等待所有刷盘完成，写 checkpoint 元数据（version、token、覆盖的日志地址），递增 checkpoint version；
+  4. `PERSISTENCE_CALLBACK`：清理旧 checkpoint 文件，释放可回收区域；
+  5. `REST`：恢复服务。
+- **Checkpoint 文件与命名**：`checkpoint.zig` 封装路径与文件名（对齐 multi-db 目录规则）；每个 checkpoint 包含：索引检查点文件、混合日志快照文件、对象日志快照文件、元数据文件（版本/token/verify）；设备扇区对齐写入；写元数据作为提交点（类似 commit record 语义）。
+- **恢复（`recovery.zig`）**：启动时按以下顺序：
+  1. 读取最新有效 checkpoint 元数据（损坏则回退上一个）；
+  2. 恢复索引检查点 → 内存索引；
+  3. 恢复混合日志（内存/只读页）与对象日志；
+  4. 回放 AOF 中位于 checkpoint 覆盖点 / CCRO 之后的记录（含事务原子性、chunk 记录重组）；
+  5. 截断不完整尾部记录；建立新版本与日志 tail。
+- **压缩（`compaction.zig`）**：后台循环合并旧日志区间，回收 tombstone 与过期记录；采用“旧区间扫描 + 存活记录复制到新 tail + 更新索引”的移位压缩（ShiftTail 语义），与 checkpoint 协调避免竞态；支持 `--log-compaction` 类型选择（对齐 Garnet 的 LogCompactionType 概念：None / Shift / ShiftRange 等按实现定义）。
+- **Revivification（`revivification.zig`，M2 可选、M3 优先）**：按 2 的幂尺寸分箱的空闲记录列表（freelist）+ 链内 tombstone 复用；只对 ≥ 最小尺寸的记录启用；记录回收必须经过 epoch drain 或已确认无读者。
+
+#### 3.8.5 ObjectAllocator 与 ObjectLog
+
+- `object_allocator.zig`：基于页的对象堆分配器（尺寸类 + 对象 ID 映射 `ObjectIdMap`，ID 编码到 `ObjectId` 空间），支持分配/释放/按 ID 获取可变引用；所有访问需持有对象锁或 copy-on-write（对象 RMW 在对象存储回调中在锁内完成，新增对象在提交前不发布）。
+- `object_log.zig`：对象序列化落盘格式（版本化 `VersionedObject` 头：格式版本、对象类型、长度、元素数、可选的 CRC64 校验）；**分块序列化**：大对象通过 chunk writer 流式写入/读取（对齐 §2.4(5)(8) 的分块规则与 ring 缓冲思想），接收/回放端用 `PooledChunkList` 等价的分段列表重组，避免整值物化。
+- 对象类型编码（`objects/object_serializer.zig`）：
+  - List：元素个数 + 每个元素长度前缀；目标 M2 引入分块（chunked list）以限制单条大列表的写放大；M1 沿用当前 `ArrayList([]u8)` 语义；
+  - Hash：字段数 + (field, value) 对；Set：成员数 + 成员；ZSet：成员数 + (member, score as IEEE-754 f64 小端位模式)，内存结构替换为 **skiplist + member→score 哈希表**（见 §3.9）；
+  - 所有编解码使用显式小端整数 + 长度上限校验，失败返回 `error.CorruptObject`。
+
+### 3.9 对象层（逐步替换 0.1.0 的 `store.zig`）
+
+| 对象 | 0.1.0 现状 | 目标设计 | 里程碑 |
+| --- | --- | --- | --- |
+| String | `[]u8` 独占切片；完整常用命令 + 位操作子集 | 统一记录内联/溢出 + `MainStoreOps` 原地/复制更新；BITFIELD/BITOP/BITPOS 补齐 | M1/M2/M6 |
+| List | `ArrayList([]u8)` | 支持 L/R 两端 O(1)、索引访问；目标引入分块列表（chunk list）+ 元素压缩编码；`ListOps` 注册到对象回调 | M2 |
+| Hash | `StringHashMap([]u8)` | 保留哈希表实现，加 `HashOps` 与 HSCAN 游标一致性；必要时渐进 rehash（可选） | M2 |
+| Set | `StringHashMap(void)` | 保留 + 整数集合编码优化（可选）；`SetOps`、集合运算复用 | M2 |
+| ZSet | `StringHashMap(f64)` + 查询时收集排序 | **skiplist（按 (score, member) 排序）+ 哈希表（member→score）**：O(log n) 范围/秩/ZRANK；`ZSetOps` | M2 |
+| Geo | 未实现 | 基于 ZSet 的 geohash 编码与距离/半径查询（`geo.zig`）；GEO 10 条命令对齐 | M6 |
+| HyperLogLog | 未实现 | 稀疏/稠密 HLL 编码（`hll.zig`）；PFADD/PFCOUNT/PFMERGE | M6 |
+| Bitmap | 仅 SETBIT/GETBIT/BITCOUNT | 补齐 BITOP/BITPOS/BITFIELD(_RO) | M6 |
+| Stream | 未实现 | Garnet 本身 STREAM 支持 0/23，按“对齐 Garnet 支持集”**不列为目标**（预留 `stream.zig` 占位与 ADR） | — |
+| JSON/RangeIndex/VectorSet | 未实现 | Garnet 侧属模块/预览特性；列为可选扩展，不作为全对齐必须项 | 可选 |
+
+对象操作统一用 `ObjectOp` tagged union（每个命令一个变体，参数用 `ArgSlice`/数值/范围结构体表示），由 `ObjectStoreOps` 在对象锁内完成“读-改-写回”，保证原子性与类型错误一致。
+
+### 3.10 过期语义
+
+- 存储层在读路径统一执行惰性过期：任何 `read`/`rmw`/`exists`/`ttl` 命中记录时若 `expire_at_ms != 0 && now_ms >= expire_at_ms`，视为不存在并删除记录（递增版本/Modified）；`KEYS/SCAN/RANDOMKEY/DBSIZE/INFO keyspace` 遍历时跳过过期项并（被动地）计数。
+- 主动过期：`server/expiry.zig` 后台周期采样各 DB 的过期字典/索引（可在 M2 为带过期记录维护独立索引，避免全表扫描），删除过期键；采样频率、每轮样本数可配置。
+- 时间语义：`EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 支持 `NX/XX/GT/LT`（0.1.0 已实现）；相对时间一律用单调时钟计算差、绝对毫秒用 `std.Io.Clock.real` 与 `nowMs`；写 AOF/复制时规范化为绝对 `PEXPIREAT`（对齐现有实现与 Garnet 导入字符串的 `arg1` 绝对过期语义）。
+- 过期即修改：触发 WATCH 版本失效（对齐 Redis/Garnet 语义，0.1.0 已实现版本保留策略）。
+
+### 3.11 事务与 WATCH（对齐 TransactionManager）
+
+#### 3.11.1 状态与排队
+
+```zig
+pub const TxnState = enum { none, started, running, aborted };
+
+pub const QueuedCommand = struct {
+    args: []const ArgSlice,      // 指向 session.txn_slab，不单独分配
+    spec: *const CommandSpec,    // 排队时已解析（含 key_spec）
+};
+
+pub const TxnKeyEntry = struct {
+    key_hash: u64,
+    lock: enum { shared, exclusive },
+};
+
+pub const TransactionManager = struct {
+    state: TxnState = .none,
+    queued: std.ArrayListUnmanaged(QueuedCommand) = .empty,
+    keys: std.ArrayListUnmanaged(TxnKeyEntry) = .empty,
+    multi_error: bool = false,
+
+    pub fn queue(self: *TransactionManager, sess: *RespSession, args: []const ArgSlice, spec: *const CommandSpec) CmdError!void { ... }
+    pub fn run(self: *TransactionManager, sess: *RespSession) CmdError!void { ... }
+    pub fn commit(self: *TransactionManager, sess: *RespSession) void { ... }
+    pub fn reset(self: *TransactionManager, unlock: bool) void { ... }
+};
+```
+
+- **MULTI**：进入 `started`；后续命令（除 `MULTI/EXEC/DISCARD/WATCH/RESET/QUIT` 等控制命令外）：
+  1. 校验 arity 与已知命令；未知/语法错误置 `multi_error = true`，后续 `EXEC` 返回 `EXECABORT`；
+  2. 把整段请求字节追加进 `sess.txn_slab`（一次复制，避免多份 argv 分配）；
+  3. 记录 `QueuedCommand`（`args` 指向 slab、`spec` 指针）；
+  4. 通过 `spec.key_spec` 解析键并登记 `TxnKeyEntry`（读/写锁类型，按 `(bucket_index, key)` 去重并排序）；
+  5. 回复 `+QUEUED`。
+- **EXEC**（`run`，对齐 Garnet `TransactionManager.Run`）：
+  1. 若 `multi_error` → 清空队列与 WATCH，返回 `-EXECABORT`；
+  2. 等待 checkpoint 退出 `PREPARE`（`isInPreparePhase` 等待循环，与 Garnet 的 checkpoint 一致性策略一致）；
+  3. 按排序后的 `TxnKeyEntry` 获取全部键锁（2PL；与单键 Transient 锁共用分片锁数组）；
+  4. 用当前版本校验 `watched`（`WatchVersionMap`）：任一被 watch 键版本变化 → `reset(true)` 解锁、清空，返回空数组 `*0`（与 Redis/Garnet 语义一致）；
+  5. 写 AOF `TxnStart` 标记；
+  6. 置 `running`，按顺序重放队列命令（`from_exec = true`，错误不打断其他命令，每个命令各自回包写入数组）；期间不允许版本切换（读取路径保持同一 `storeVersion`）；
+  7. `commit`：解锁全部键、清空队列与 WATCH、置 `none`，写 AOF `TxnCommit` 标记。
+- **DISCARD**：清空队列、释放键表、清空 WATCH，置 `none`，返回 `OK`。
+- **错误语义**：排队期错误（arity/未知命令）→ `EXECABORT`；执行期错误（如 WRONGTYPE）写入结果数组但不影响其余命令；`RESET`/断连/`SHUTDOWN` 清理事务所有资源（slab、队列、锁、WATCH）。
+- **并发纪律**：加锁顺序固定为：排队解析（无锁）→ EXEC 时按排序键加锁（WATCH 校验在同一临界区）→ 执行命令（仅内存操作，不写 socket）→ 解锁 → 发送回复；命令 handler 在事务中不得再次获取同层锁，避免重入死锁。
+
+#### 3.11.2 WATCH / WatchVersionMap
+
+- `sync/watch_version_map.zig`：每 DB 一个哈希表 `key → u64 version`，与记录 `modified` 位配合：
+  - `WATCH key`：触发该键记录的 `modified` 清零（对齐 Garnet `ResetModified`）并记录当前版本快照到 `RespSession.watched`（复制键字节到会话所有内存，支持跨命令与多 DB 区分 `(db, key)`）；
+  - 写路径：内存记录的原地写/删除只对**被 watch 的键**递增版本（记录 `modified` 位由写路径自动置位，提交后若发现键在 watch 表中则递增版本并清位）；磁盘 copy-update 的 upsert/RMW 总是递增版本（接受较少见的开销，对齐 Garnet 策略）；
+  - `EXEC` 校验：逐项比较版本，任一不等即中止并整体放弃；`UNWATCH`/`DISCARD`/`EXEC`/`RESET` 清空 watched 集合；
+  - 过期淘汰视为修改（触发版本变化）；键版本条目在键删除后保留（沿用 0.1.0 已验证语义，保证“观察不存在 → 创建后删除”仍能失效）。
+
+### 3.12 Pub/Sub 与阻塞命令
+
+#### 3.12.1 SubscribeBroker
+
+- `server/pubsub.zig`：`channels: HashMap(channel → list of *SubscribeEntry)`、`patterns: HashMap(pattern → list of *SubscribeEntry)`；订阅条目保存会话指针、客户端 ID、协议版本与名称副本。
+- 订阅/退订命令更新表并回复确认（`subscribe/unsubscribe/psubscribe/punsubscribe` 数组；计数规则、无参退订与重复订阅行为保持 0.1.0 已通过 redis-py 的语义）。
+- `PUBLISH`：在锁内收集目标会话并生成消息帧（`message`/`pmessage`，按目标协议版本编码），**只入队到各会话的发送队列并唤醒写者**，不在锁内写 socket（消除当前 `server.mutex → client.out_mu` 直接持锁写路径，降低慢订阅者拖累全局的风险）；队列超限按 `client-output-buffer-limit pubsub` 策略断开慢客户端。
+- 模式匹配复用 `common/glob.zig`（`*`、`?`、字符类、取反、范围、转义）。
+- `PUBSUB CHANNELS/NUMSUB/NUMPAT` 直接读取注册表快照。
+
+#### 3.12.2 CollectionItemBroker（阻塞命令）
+
+- `server/collection_broker.zig` 对齐 Garnet `CollectionItemBroker`：
+  - 数据结构：每个被观察的 key 对应一个 FIFO 观察者队列；观察者 `Observer{ session, keys, deadline, result, state }` 通过 `std.Io.Semaphore` 或 `std.Io.Condition` 等待；
+  - 事件：`NewObserverEvent`（新阻塞命令进入：按 key 顺序尝试立即分配元素；无可用则登记各 key 队列）、`CollectionUpdatedEvent`（写命令完成后若该 key 有观察者，尝试把元素分配给下一个观察者）、`SessionDisposed`；
+  - 主循环：后台任务从事件队列取出事件串行处理（保证“分配”原子且公平）；找到元素时写回观察者结果并唤醒等待线程；等待方按超时（`std.Io.Clock` + `std.Io.sleep` 或条件变量定时等待）返回 `nil`；
+  - 支持命令：`BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP`（按 Redis 语法与返回格式）；`WAIT` 由复制模块处理（等待副本 ACK），不经过集合 broker；
+  - 会话销毁调用 `handleSessionDisposed`，标记并唤醒，主循环不再向其分配元素，避免悬垂指针。
+
+### 3.13 AOF（对齐 TsavoriteLog 与 AOF 记录布局）
+
+#### 3.13.1 模块与职责
+
+| 模块 | 对齐对象 | 职责 |
+| --- | --- | --- |
+| `aof/aof_log.zig` | TsavoriteLog | 分段追加日志：`reserve(len)` 返回 `LogAddress`、`enqueue(header, key, value, input)`、`enqueueChunked(...)`、`commit()`、`truncate/clearAboveTail`、`scan(from, to)`；支持单物理日志（基础）与多物理子日志（sharded）两种拓扑 |
+| `aof/aof_header.zig` | AofHeader.cs | 4 种 header 编解码（16/24/50/58 B）与 flags 位域 |
+| `aof/aof_entry_type.zig` | AofEntryType.cs | `AofEntryType` 与 `AofStoreType` 枚举（数值与 Garnet 一致） |
+| `aof/aof_processor.zig` | AofProcessor | 回放记录到 `GarnetApi`/存储（含事务原子回放、checkpoint/flush 标记、对象记录、类型无关记录） |
+| `aof/aof_chunk.zig` | AofChunkedRecordReader / ChunkedAccumulator / PooledChunkList | 分块编码/解码、续块标志、按 header 预分配重组 |
+| `aof/commit_manager.zig` | ILogCommitManager / DeviceLogCommitCheckpointManager | fast-commit 记录与 `log-commits/commit.<n>` 元数据文件；节流（默认 1000）；begin address 移动时强制写 |
+| `aof/log_scan.zig` | TsavoriteLogScanIterator | 页边界、零长度 padding 识别、尾部截断 |
+| `aof/backpressure.zig` | AofBackpressure | 每 sublog watermark/预算/1 ms 轮询；`aof-sync-max-lag-bytes` 运行时可变 |
+
+#### 3.13.2 记录编码（Zig 显式序列化）
+
+**关键 Zig 实践**：Garnet 用 C# `StructLayout(Explicit)` 固定偏移；Zig 结构体含 `i64/i32` 时 `extern struct` 会因对齐插入 padding（例如 4×u8 + i64 + i32 的 `extern struct` 不是 16 B），且直接 `@bitCast` 还依赖本机端序。因此 Zarnet 用**普通结构体 + 定长字节数组编解码函数**：
+
+```zig
+pub const AOF_HEADER_BASIC_SIZE: usize = 16;
+pub const AOF_HEADER_SHARDED_SIZE: usize = 24;
+pub const AOF_HEADER_SINGLE_LOG_TXN_SIZE: usize = 50;
+pub const AOF_HEADER_SHARDED_LOG_TXN_SIZE: usize = 58;
+
+pub const AofHeader = struct {
+    version: u8,
+    flags: u8,
+    op_type: aof_entry_type.AofEntryType,
+    proc_db: u8,
+    store_version: i64,
+    session_id: i32,
+};
+
+pub fn encodeAofHeader(dst: *[AOF_HEADER_BASIC_SIZE]u8, h: AofHeader) void {
+    dst[0] = h.version;
+    dst[1] = h.flags;
+    dst[2] = @intFromEnum(h.op_type);
+    dst[3] = h.proc_db;
+    std.mem.writeInt(i64, dst[4..12], h.store_version, .little);
+    std.mem.writeInt(i32, dst[12..16], h.session_id, .little);
+}
+
+pub fn decodeAofHeader(src: *const [AOF_HEADER_BASIC_SIZE]u8) AofHeader {
+    return .{
+        .version = src[0],
+        .flags = src[1],
+        .op_type = @enumFromInt(src[2]),
+        .proc_db = src[3],
+        .store_version = std.mem.readInt(i64, src[4..12], .little),
+        .session_id = std.mem.readInt(i32, src[12..16], .little),
+    };
+}
+```
+
+- **flags 常量**：`AOF_HEADER_TYPE_MASK = 0b0111`、`AOF_CHUNKED_RECORD_FLAG = 0b0100`、`AOF_UNSAFE_TRUNCATE_LOG_FLAG = 0b1000`；`AofHeaderType` 枚举值：Basic=0、Sharded=1、SingleLogTxn=2、ShardedLogTxn=3、BasicChunk=4、ShardedChunk=5。
+- **entry 框架**：每 entry 前置 entry-length prefix（长度字段）；commit record 长度前缀为负（payload 为序列化 `TsavoriteLogRecoveryInfo`：BeginAddress、UntilAddress、CommitNum、Cookie）；后续 entry 的扫描按页/记录长度推进。
+- **body 布局**：header 后依次拼 key、value、input，其中 key/value 为 SpanByte 框架（4 字节小端长度 + 字节），input 为原始序列化输入（RMW 或 Upsert-with-input）。对象值写对象引用/序列化对象；大对象走 chunk。
+- **写入拓扑**：单日志模式用 Basic header；启用分片（多物理 AOF）时每键用 Sharded header（带 `sequenceNumber` 跨子日志排序）；事务/checkpoint/flush 等协调操作用 transaction header（`participantCount` i16 + `replayTaskAccessVector` 32 B 位图）。Zarnet M3 先实现单物理日志（Basic + SingleLogTxn），分片日志作为 M5/M6 扩展（与存储分片共用配置）。
+- **操作类型映射**：
+  - 字符串覆盖写/新建：`StoreUpsert`（0x00）；字符串部分更新/计数：`StoreRMW`（0x01）；删除：`StoreDelete`（0x02）；
+  - 对象类型：`ObjectStoreUpsert/RMW/Delete`（0x10/0x11/0x12）；统一记录：`UnifiedStoreStringUpsert/ObjectUpsert/RMW/Delete`（0x70–0x73）；
+  - 事务：`TxnStart/TxnCommit/TxnAbort`（0x20–0x22）；checkpoint：`CheckpointStartCommit/EndCommit`（0x30/0x32）；flush：`FlushAll/FlushDb`（0x60/0x61）；自定义服务器端事务：`StoredProcedure`（0x50）。
+- **相对时间与随机命令规范化**（沿用 0.1.0 语义）：SET 带 EX/PX → `SET key value` + `PEXPIREAT key abs_ms`；SETEX/PSETEX 同理；GETEX 仅带过期/PERSIST 时补写；EXPIRE 家族统一写 `PEXPIREAT`；SPOP 写实际弹出的 `SREM`；跨 DB 自动前置 `SELECT db` 记录（或使用 proc/db 字段表达，二者在 M3 设计文档中选定，前者兼容旧客户端语义，后者对齐 header 字段，推荐写入 `proc/db` 并保留 `SELECT` 记录用于回放辅助）。
+- **分块规则**：`IsChunkable(key, value, input)` = `key.TotalSize + value.TotalSize + inputSerializedLength > MinPartialAllocSize`（常量可配置，对齐 TsavoriteLog.MinPartialAllocSize 语义）；span 值直接写出，无需 ring；对象值经 ring 缓冲（大小对齐 Garnet `ChunkedObjectRingBufferSize` = 4 MB）分块写出；每块带 chunk header（续块标志）并复用 `MigrationRecordSpanType.ChunkedLogRecord` 的 continuation 语义；回放端 `ChunkedAccumulator` 预分配并按段重组（`ReadOnlySequence` 等价：分段列表 `ChunkList`）。
+
+#### 3.13.3 Fast commit 与恢复
+
+- **提交策略**：默认启用 fast-commit 模式（对齐 Garnet AOF 始终 fast-commit）：写入 commit record（负长度前缀 + 序列化 `TsavoriteLogRecoveryInfo`）并 flush 到日志设备；`commit_manager.zig` 每 `fast-commit-throttle`（默认 1000）次提交写一次 `log-commits/commit.<n>` 元数据文件，begin address 前移时强制写。支持同步策略配置（always/everysec/no 的等价实现，映射为 flush/fsync 调用点；Zig 使用 `std.Io.File.sync`）。
+- **恢复流程（`aof_log.recover` + `aof_processor`）**：
+  1. 读取最新可读的 commit 元数据文件（损坏则跳过到更旧的一个；无元数据则从头扫描）；
+  2. 元数据给出 `BeginAddress/UntilAddress/CommitNum`；从 `UntilAddress` 向前扫描日志；
+  3. 跳过页尾 padding（页首之外出现零长度字段 → 跳到下一页；余页必须全零）；
+  4. 遇到无效记录（撕裂写）或数据结束即停止，记录有效尾边界；读错误明确失败（除非配置容忍设备故障）；
+  5. 按记录顺序回放：`StoreUpsert/RMW/Delete`、`ObjectStore*`、`UnifiedStore*`、`TxnStart` → 命令序列 → `TxnCommit`/`TxnAbort`（无提交标记的未完成事务丢弃）、checkpoint/flush 标记；对象 chunk 先重组；
+  6. 截断到有效边界，设置新 `storeVersion/offset` 继续追加，写入首个新 commit（如需要）；
+  7. 恢复返回 `RecoveredCookie`（与 replication-id/checkpoint-version/offset 关联，供复制使用）。
+- **多 DB AOF**：每个 `GarnetDatabase` 拥有自己的 AOF 文件（`AOF` / `AOF_i`）与 `AofLog` 句柄（或共享一个 `AofDevice` 下的分区）；`StoreWrapper.aofCommit` 对每个 DB 分别提交并聚合结果；回放按 DB 分别进行，DB 索引由路径后缀确定。
+- **背压（`aof/backpressure.zig`）**：
+  - `aof-sync-max-lag-bytes` > 0 时启用：整日志预算均分到物理 sublog；每个 sublog 有 64 B 对齐的已发送 watermark（原子值，无副本时为 `maxInt(u64)`）；追加者在 `reserve` 前比较 `tail - watermark > perSublogBudget`，超过则每 1 ms 轮询等待（`std.Io.sleep` 1ms）；
+  - shipping 端按 `max(1, perSublogBudget / 8)` 字节增量发布 watermark；安全来自追加者自测 tail 与 watermark 差，watermark 陈旧只会更保守；
+  - 副本侧 `AofReplayMaxLagBytes` 限制回放滞后；网络/对象侧由 `MemoryBudget` 施加总预算。
+- **与 0.1.0 的兼容**：0.1.0 的 RESP 文本 AOF（`appendonly.aof`）不作为目标格式；M3 提供一次性检测与转换（读取旧文本 AOF 回放到新 store 后生成二进制 AOF，旧文件改名备份），否则新版本拒绝加载旧格式并给出明确错误与迁移命令（ADR-001、ADR-007）。
+
+### 3.14 集群、迁移、复制与故障转移
+
+#### 3.14.1 ClusterProvider 与槽位
+
+```zig
+pub const HashSlot = u16; // 0..16383
+
+pub const ClusterProvider = union(enum) {
+    none: NoCluster,
+    cluster: ClusterState,
+
+    pub fn keySlot(self: ClusterProvider, key: []const u8) HashSlot { ... }
+    pub fn routing(self: ClusterProvider, key: []const u8, is_write: bool, asking: bool) Routing { ... }
+};
+
+pub const Routing = union(enum) {
+    local,
+    moved: struct { slot: HashSlot, addr: NetAddr },
+    ask: struct { slot: HashSlot, addr: NetAddr },
+    migrating: struct { slot: HashSlot },
+    crossslot: void,
+    tryagain: void,
+};
+```
+
+- **槽计算**：`common/crc16.zig` 实现 CRC-16-CCITT（多项式 0x1021 查表）并 `& 0x3FFF` 映射到 16384 槽；支持 hashtag：取键中第一个 `{` 与其后第一个 `}` 之间非空子串参与哈希，否则哈希整个键（与 `HashSlotUtils.cs` 行为一致）。
+- **ClusterState**：`my_id: [40]u8`（40 位 hex 节点 ID）、`config_epoch: u64`、`nodes: []Node`（node id、ip/port、config epoch、role primary/replica、primary_id、link state、slot 位图/区间集合）、`slot_states`：每槽位记录 `owner` 与可选 `importing_from`/`migrating_to`；本地持久化于 `<checkpointdir>/cluster/`（配置版本与分片信息随写原子替换）。
+- **gossip**：后台任务按 `gossip-delay` 周期向随机选取的比例（`gossip-sp`）节点发送/合并配置；`cluster-timeout` 控制节点失效判定；节点发现通过 `CLUSTER MEET` 建立连接；配置冲突按 `config_epoch` 解决。
+- **路由与重定向**（在 `session/dispatch.zig` 调 `GarnetApi` 前完成）：
+  - 多键命令：所有键必须同槽，否则 `-CROSSSLOT Keys in request don't hash to the same slot`；
+  - `routing = local`：正常执行；
+  - `moved`：`-MOVED slot addr:port`；
+  - `migrating`：key 存在且写请求 → `-MIGRATING`（对齐 §2.4(7) 文档行为）；key 不存在 → `-ASK slot addr:port`；
+  - importing 且会话处于 `ASKING` 状态：本地执行（一次性生效的 `asking` 标志在处理命令后清除）；未 `ASKING` 的目标节点按槽归属返回 `MOVED`/`ASK`；
+  - 副本只读服务其 primary 的槽：写返回 `MOVED` 到 primary；副本滞后/失联状态按配置返回 `TRYAGAIN`/只读限制。
+- **CLUSTER 命令集合**（对齐 Garnet 支持集，27 条）：`CLUSTER NODES/INFO/MYID/KEYSLOT/COUNTKEYSINSLOT/GETKEYSINSLOT/DELKEYSINSLOT/DELKEYSINSLOTRANGE/ADDSLOTS/ADDSLOTSRANGE/DELSLOTS/DELSLOTSRANGE/SETSLOT/SETSLOTRANGE/SET-CONFIG-EPOCH/GET-CONFIG-EPOCH/MEET/REPLICATE/MYSHARDID/SHARDS/SLOTS/MTASKS/SLOTSTATE/RESET/SAVE-CONFIG/FAILOVER/HELP`（具体子命令以 Garnet `commands/cluster.md` 为准，M5 逐条核对）。
+- **Failover**：`cluster/failover.zig` 实现 `CLUSTER FAILOVER [FORCE|TAKEOVER|NOFAILOVER|TIMEOUT|PAUSE|AUTO]` 等原语（按 Garnet `commands/cluster.md` 语义逐项核对），但不实现自动选主/仲裁；文档明确要求外部控制面串行化同一复制组的在途 failover 并对旧 primary 做 fencing，Zarnet 只保证 epoch 传播与角色切换的数据一致性原语。
+
+#### 3.14.2 迁移（MIGRATE）
+
+- **命令语法**（对齐 Garnet `migrate` 文档）：
+  - `MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password] [AUTH2 username password] [KEYS key ...]`
+  - 槽迁移扩展：`MIGRATE host port "" 0 -1 [COPY] [REPLACE] [AUTH ...] SLOTS slot [slot ...]` 或 `SLOTSRANGE start end ...`；后台任务执行；通过 `CLUSTER MTASKS` 与 `CLUSTER SLOTSTATE <slot>` 观察进度。
+- **流程**（对齐 `key-migration.md`）：目标节点 `CLUSTER SETSLOT <slot> IMPORTING <source-id>` → 源节点 `CLUSTER SETSLOT <slot> MIGRATING <target-id>` → 迁移键（源节点按 key 读取、发送记录；目标节点以 `ASKING` 或迁移命令上下文接收）→ 完成后双方 `CLUSTER SETSLOT <slot> NODE <target-id>`；失败用 `STABLE`/`DELKEYSINSLOT` 恢复状态。自动模式在迁移期间禁止写（写返回 `MIGRATING`/`ASK` 由客户端处理），不保证 `ASKING` 路径下的写安全（与 Garnet 文档一致）。
+- **记录发送与接收**：
+  - 发送缓冲：一个 RESP bulk string，内容为 `recordCount`(i32) + entries；entry 首字节 tag：`1 = LogRecord`、`5 = ChunkedLogRecord`（Zarnet 暂不实现 `2/3/4` 的 VectorSet/RangeIndex 预览编码，遇到时按版本化标记拒绝或忽略并记录）；
+  - `LogRecord` 镜像：`disk_log_record.zig` 序列化（inline 部分 + 4 字节小端长度前缀的溢出 key/value + 尾部无长度前缀的 object value）；对象值可直接从缓冲反序列化；
+  - 超过发送缓冲上限的记录切分 `ChunkedLogRecord`；接收端 `ChunkedRecordReassembler`：inline 部分连续缓冲、溢出 key/value 预分配、对象值进分段列表；支持 >2 GB 对象；
+  - 迁移读取在 epoch 内把记录片段捕获到 `MigrationChunkWriterAccumulator`（Zig 实现名 `MigrationCapture`，见 `cluster/migration_record.zig`），出 epoch 后组装发送（对齐 Garnet “epoch 内捕获、epoch 外发送”）；复制 diskless 路径则在 epoch 内直接流式写入网络发送缓冲。
+
+#### 3.14.3 复制（Replication）
+
+- **模型**：异步 leader-follower，primary 通过 AOF log shipping 传播变更；replica 重放并生成自己的 AOF。支持**全量同步**（diskless 流式 store 快照或 disk-based 传输 checkpoint 文件字节区间）与**部分同步**（本地 checkpoint + 从 CCRO 起追 AOF）。
+- **状态三元组**：`replication_id`（随机 40 位 hex，启动/角色变更时生成）、`checkpoint_version`、`replication_offset`（AOF 逻辑地址/偏移）；`REPLICAOF`/`CLUSTER REPLICATE` 建立主从关系（对齐 Garnet `ReplicaOfCommand`/`Cluster REPLICATE`）。
+- **同步判定（primary 侧 attach 逻辑）**：比较 replication-id / checkpoint-version / CCRO 覆盖关系；不等则全量，否则部分同步。全量同步期间快照点必须可恢复且不被截断（ODC 锁定 checkpoint 或按需触发 checkpoint）。
+- **AOF shipping**：后台 shipper 迭代 AOF 日志页，成批发送到各 replica（发送缓冲/分块规则复用 `disk_log_record` 记录镜像）；replica 按序应用并追加自己的 AOF；写入 checkpoint 标记时主从各自触发 checkpoint；`replication_offset` 随确认推进。
+- **FAT / ODC**：`fast-aof-truncate`（内存 AOF 激进截断）配合 `aof-memory` 限制；风险是落后副本可能丢写，故必须配合 ODC/背压（`aof-sync-max-lag-bytes`）使用；Zarnet 实现时把 FAT 明确标注为“性能模式，弱持久性”。
+- **disk-based 全量同步**：primary 通过 `CheckpointManager` 读取 checkpoint 文件（main-log / object-log / snapshot / index 等类型），按 `--repl-disk-based-sync-chunk-size`（默认 16m，512 B–512 MiB，向下 2 的幂，扇区对齐）切块，按 `--repl-disk-based-sync-pipeline-depth`（默认 4，1–64，`depth × chunk ≤ 512 MiB`）流水线发送；replica 将文件落盘并恢复后回放 AOF；两参数均支持 `CONFIG SET`，运行时变更只影响新传输，并对中间组合做约束校验（先降 depth 再升 chunk size）。
+- **复制与 AOF 背压**：`aof-sync-max-lag-bytes` 控制 primary 等待（`AofBackpressure`）；`aof-replay-max-lag-bytes` 控制 replica 回放滞后；确保内存 AOF 截断模式下落后副本不会静默丢写。
+- **WAIT / ROLE / INFO replication**：`WAIT numreplicas timeout` 基于 `REPLCONF ACK` 偏移实现；`ROLE` 与 `INFO replication` 暴露 role/master_link_status/slave_repl_offset/replid/connected_slaves 等字段（对齐 Redis/Garnet 字段集合）。
+- **复制异步性边界**：明示 primary 在副本确认前宕机可能丢写；不声称线性一致/同步复制。
+
+### 3.15 安全：AUTH / ACL / TLS
+
+- **Authenticator（`security/auth.zig`）**：策略对象抽象（对齐 Garnet `Auth/IAuthenticator` 多实现）：密码（`requirepass`）、无认证，后续扩展 TLS 证书/ACL 用户密码；`AUTH [username] password` 与 `HELLO ... AUTH` 接入；默认用户规则。
+- **ACL（`security/acl.zig`、`acl_parser.zig`）**：
+  - `User`：name、enabled、nopass/密码哈希（SHA-256）、命令权限位图/规则集合（allow/deny by command、子命令与类别 `+@category`/`-@category`）、key 模式列表（`~pattern`、`%R~`/`%W~` 读写模式可选）、channel 模式列表（`&pattern`）；
+  - `AccessControlList`：用户集合、默认用户；解析 ACL SETUSER 语法（词法 + 规则应用），支持 `ACL CAT/DELUSER/GENPASS/GETUSER/LIST/LOAD/SAVE/SETUSER/USERS/WHOAMI`（对齐 Garnet 支持的 10 条；`DRYRUN/HELP/LOG` 标记为不支持，与 Garnet 一致）；
+  - 执行点：会话认证后绑定 `user`；`dispatch` 在命令执行前检查命令权限、键/通道模式匹配（使用 `common/glob.zig`）；ACL 规则持久化（`aclfile`/`CONFIG REWRITE`）；`AUTH`/`RESET` 更新会话用户；认证失败计数。
+- **TLS（`net/tls.zig`，M6）**：对齐 Garnet 的 TLS 传输能力（证书、私钥、可选客户端认证）；由于 Zig 0.17.1 的 `std.crypto.tls` 只提供客户端，服务端 TLS 需要引入受控 C 库（OpenSSL/mbedTLS）或自研（不推荐，ADR-006）；接口隔离在 `net/tls.zig` 的 `Channel` 中，使存储/处理层无感知。
+
+### 3.16 扩展性：Lua 与自定义命令
+
+- **Lua（`scripting/`，M6）**：
+  - 对齐 Garnet 支持的 SCRIPTING 命令集（`EVAL/EVALSHA/SCRIPT LOAD/EXISTS/FLUSH` 等；Garnet 共 5 条支持，具体以 `commands/scripting-and-functions.md` 为准）；
+  - `lua_runner.zig`：嵌入 Lua 5.4（vendor C 源码、`build.zig` 以 `addCSourceFile` 构建，通过 `@cImport` 绑定；ADR-006）并限制库（禁用 `os.execute/io/package`，提供 `redis.call/pcall/error_reply/status_reply/sha1hex/LOG` 等 Redis 兼容 API）；脚本执行在原子上下文内（脚本视为单个原子命令），通过 `GarnetApi` 操作，禁止脚本内直接访问存储；脚本缓存按 SHA1 存于内存，`SCRIPT FLUSH` 清空；超时/错误语义对齐 Redis/Garnet。
+  - 备选方案（若拒绝外部 C 依赖）：暂缓实现 scripting，明确在兼容性文档标注不支持，不用不完整解释器冒充兼容。
+- **自定义命令与服务器端事务（`extensions/`，可选 M6+）**：
+  - Garnet 支持 C# 动态/静态自定义命令、对象操作与服务器端事务（`CustomCommandManager`、`CustomObjectFactory`、`CustomTransaction`）；Zig 尚无稳定动态 ABI，Zarnet 采用**编译期注册表**：`extensions/registry.zig` 中声明 `CustomCommand{ name, arity, key_spec, flags, handler }` 与组合多个已有命令的 `CustomTransaction`，随二进制编译；动态加载（C ABI vtable）仅作为未来扩展点，不在全对齐必须范围；元数据可被 `COMMAND` 查询。
+
+### 3.17 可观测性
+
+- **指标（`server/metrics.zig`）**：原子计数器（`std.atomic.Value(u64)` 或每线程局部汇总）：
+  - 连接与网络：`connections_received`、`connected_clients`、`network_input_bytes`、`network_output_bytes`、`rejected_connections`、`slow_client_disconnects`；
+  - 命令：`commands_processed`、`command_reads`、`command_writes`、按命令名/类别的计数（可选）；
+  - 键空间：`keyspace_hits`、`keyspace_misses`、`expired_keys`、`evicted_keys`、每 DB 的 `keys`/`expires`/`avg_ttl`；
+  - 持久化/复制：`aof_enabled`、`aof_rewrite_in_progress`（若实现）、`master_repl_offset`、`aof_backpressure_stalls`；
+  - 延迟：`SLOWLOG` 环形缓冲（阈值/长度可配）与 `LATENCY` 事件直方图（分桶可选）。
+- **INFO**：分段输出（`server`、`clients`、`memory`、`persistence`、`stats`、`replication`、`cpu`、`commandstats`、`keyspace`、`cluster` 等），字段名对齐 Redis/Garnet 既有客户端期望；采样与缓存（INFO 不应持锁扫描大表；DBSIZE/keyspace 用原子计数 + 惰性修正）。
+- **日志**：`std.log.scoped(.zarnet)` 按模块作用域；日志级别可配；禁止在热路径打印日志；错误包含会话 ID、命令名（注意不泄露密码/值）。
+- **配置自省**：`CONFIG GET`（含 glob）、`CONFIG SET`、`CONFIG RESETSTAT`、`CONFIG REWRITE`（写回配置文件，支持 JSON/redis.conf）；参数表的可运行时修改标记与校验约束。
+
+### 3.18 配置体系（对齐 Garnet Options）
+
+| 配置项（CLI 形式） | 默认值 | Zarnet 处理 | 备注/约束 |
+| --- | --- | --- | --- |
+| `-p/--port` | 6379 | TCP 端口 | 集群时同时用于节点通信（对齐 Garnet 同端口） |
+| `-b/--bind` | 127.0.0.1 | 绑定地址 | IPv4/IPv6 字面量（0.1.0 行为） |
+| `--dir` / `--logdir` | . | 日志工作目录 | 对齐 Garnet LogDir |
+| `--checkpointdir` | 默认取 `--dir/logdir` | checkpoint/cluster config 目录 | 多 DB 子目录布局见 §3.6 |
+| `--appendonly` | no | 开启 AOF | 等价 Garnet `--aof` |
+| `--appendfilename` | appendonly.aof | AOF 文件名 | M3 后建议 `AOF`/`AOF_i` 布局（旧参数兼容映射） |
+| `--requirepass` | 无 | 密码认证 | ACL 默认用户密码来源之一 |
+| `--databases` | 16 | 等价 `--max-databases` | 仅集群关闭时可用；0.1.0 参数名保留兼容 |
+| `--cluster` | off | 启用集群 | 启动集群 Provider 与 gossip |
+| `--cluster-timeout` | 按 Garnet 默认 | 节点间通信/失效超时 | 见 Garnet 配置文档 |
+| `--gossip-delay` / `--gossip-sp` | 按 Garnet 默认 | gossip 周期 / 每轮抽样比例 | 见 Garnet cluster 文档 |
+| `--fast-commit-throttle` | 1000 | commit metadata 写节流 | `AofLog` 使用 |
+| `--aof-memory` | 按 Garnet 默认 | 内存 AOF 缓冲上限 | FAT 使用 |
+| `--aof-sync-max-lag-bytes` | 按 Garnet 默认 | AOF 背压总预算 | `CONFIG SET aof-sync-max-lag-bytes` |
+| `--repl-disk-based-sync-chunk-size` | 16m | 磁盘化全量同步 chunk 上限 | 512 B–512 MiB，向下 2 的幂，扇区对齐；`CONFIG SET` |
+| `--repl-disk-based-sync-pipeline-depth` | 4 | chunk 流水线深度 | 1–64，`depth × chunk ≤ 512 MiB`；`CONFIG SET` |
+| `--log-compaction` | 按 Garnet 默认 | 日志压缩策略 | `None/Shift/ShiftRange` 等按实现定义 |
+| `--logdir`/`--checkpointdir` 等设备选项 | | Device 工厂参数 | M2 设备层 |
+
+- 配置解析（`config/parse_cli.zig`、`parse_file.zig`）先后顺序：命令行 > 配置文件（JSON 完整支持 + redis.conf 子集：`bind`、`port`、`dir`、`appendonly` 等键值对）> 默认值；未知键报错并提示。
+- 运行时修改通过 `CONFIG SET` 更新 `ServerConfig`（`std.Io.Mutex`/原子保护），需要重建/重载的参数返回错误（如 `checkpointdir` 不可热改）；约束校验集中在 `config/validate.zig`，与启动校验共用。
+
+## 4. Zig 0.17.1 最佳实践映射
+
+本章给出逐条工程规则。所有规则以已核对的 Zig 0.17.1 标准库 API 为基础（见 §10 验证记录）。
+
+| # | 规则 | 具体做法（Zig 0.17.1） | 适用模块 |
+| --- | --- | --- | --- |
+| 1 | 入口与依赖注入 | 唯一入口 `pub fn main(init: std.process.Init) !void`；从 `init.gpa`/`init.io`/`init.arena`/`init.minimal.args` 获取资源；禁用全局 allocator、全局 io、全局可变状态 | `main.zig`、`host.zig` |
+| 2 | 显式 Allocator 分层 | (a) `init.gpa`：长生命周期（Host、Store、Config、会话对象、对象容器）；(b) `ArenaAllocator`：每连接/每请求 `defer arena.reset(.retain_capacity)` 处理解析、编码临时数据；(c) `BufferPool`/`MemoryBudget`：网络字节块与大块页；(d) `ObjectAllocator`/`LogPageAllocator`：对象与日志页；所有函数显式接收 `Allocator` 或池指针，不隐藏分配 | 全部 |
+| 3 | `errdefer` 链与构造 | 每个 `init`/`open`/`create` 在分配后立刻 `errdefer` 释放，按逆序链式回滚；避免 `?T` 部分初始化泄漏；测试用 `std.heap.DebugAllocator` 检查泄漏 | `host.zig`、`tsavorite/*`、`aof/*` |
+| 4 | 窄错误集与外部错误映射 | 每个模块声明自定义错误集（如 `StoreError`、`AofError`、`CmdError`），禁止在热路径使用 `anyerror`；最外层 `dispatch` 将错误映射为 RESP 错误字符串；仅内部不变量用 `unreachable`，外部输入错误一律返回错误 | 全部 |
+| 5 | 显式 I/O 参数 | 所有阻塞 I/O 传 `io: std.Io`：`std.Io.net.IpAddress.listen/Server.accept/Stream`、`std.Io.Dir`（`createFile`/`openFile`/`createDirPath`/`rename`/`deleteFile`）、`std.Io.File`（`writePositionalAll`/`readPositionalAll`/`setLength`/`sync`/`length`）；严禁绕过 `io` 直接使用 OS 文件/socket API | `net/*`、`aof/*`、`tsavorite/device.zig`、`config/*` |
+| 6 | 同步原语 | 使用 `std.Io.Mutex`、`std.Io.RwLock`、`std.Io.Condition`、`std.Io.Semaphore`（禁止旧式 `std.Thread.Mutex` 等）；锁获取顺序文档化：`session 状态 → epoch guard → bucket/stripe lock → 发送队列`；锁不跨 I/O；条件变量等待循环必须复检谓词 | `sync/*`、`storage/*`、`net/sender.zig`、`collection_broker.zig` |
+| 7 | 时间与随机 | `std.Io.Clock`（real 用于 TTL 墙钟、monotonic 用于延迟/超时；`now(io)`）；`std.Io.sleep(io, duration, clock)`；`std.Io.random(io, buf)` 用于非安全随机（RANDOMKEY/SRANDMEMBER 采样），`std.Io.randomSecure`（错误集 `RandomSecureError`）用于集群节点 ID/复制 ID/ACL 口令 `GENPASS` | `common/time.zig`、`cluster/*`、`security/*` |
+| 8 | 线程与后台任务 | `std.Thread.spawn` + `detach()`/`join()`；Host 维护任务注册表，优雅关闭时 join；后台任务使用 `std.Io.Condition`/`Semaphore` 等待唤醒，避免忙轮询；M3+ 评估 `std.Io.Group`/`std.Io.Threaded` 组织的异步 I/O workers | `host.zig`、`net/*`、`expiry.zig`、`collection_broker.zig` |
+| 9 | comptime 元数据与静态分派 | 命令表/枚举/AOF 常量编译期校验；`std.StaticStringMap` 或编译期哈希表做名称查找；`switch (CommandId)` 穷尽；避免运行时字符串链比较 | `protocol/*`、`aof/aof_entry_type.zig`、`cmd/*` |
+| 10 | 显式序列化与端序 | 外部格式用 `std.mem.writeInt/readInt(..., .little)` + 定长数组/显式偏移；禁止 `@bitCast` 结构体直写磁盘/网络；`packed struct` 仅用于内存标志（并通过 `@intFromBool`/位操作显式编码）；所有 `@intCast` 前有范围检查；长度上限校验在解析入口完成 | `aof/aof_header.zig`、`tsavorite/{disk_log_record,chunked_record,log_record}.zig`、`protocol/request.zig`、`cluster/migration_record.zig` |
+| 11 | 零拷贝与生命周期 | `ArgSlice` 指向接收缓冲，仅在命令处理期间有效；跨命令保留必须复制到所有者内存（WATCH 键、订阅名、MULTI slab）；每个缓冲区有唯一所有者并在模块注释中声明；不得保存指向 `recv` 的字段到长期对象 | `protocol/*`、`session/*`、`pubsub.zig` |
+| 12 | 值语义与不可变 | 配置、命令描述、AOF 常量用 `const`/值传递；热路径避免堆分配（输出缓冲/临时列表从池或 arena 复用）；返回错误用值类型（`Status`/`Routing`） | 全部 |
+| 13 | 无隐藏分配与资源上限 | 每个请求的临时分配来自请求 arena 并显式重置；大值/大对象走预算与分块；网络/对象/AOF 内存均有预算与拒绝/阻塞路径；连接数与输出缓冲有上限 | `common/memory_budget.zig`、`net/sender.zig`、`aof/backpressure.zig` |
+| 14 | 并发内存与原子 | `std.atomic.Value(T)` + 明确内存序（`.monotonic`/`.acquire`/`.release`/`.acq_rel`）；`packed struct` 标志位跨线程修改必须用原子或锁；缓存行对齐避免伪共享；不使用自旋无锁算法除非有形式化理由与压力测试 | `sync/epoch.zig`、`tsavorite/hash_index.zig`、`metrics.zig` |
+| 15 | 测试与调试 | 单测放模块内用 `test "..."` 并聚合到 `src/tests.zig`；`zig build test --summary all`；Debug 构建用 `DebugAllocator` 检漏；集成/压力用 ReleaseSafe；协议与恢复路径做 fuzz/故障注入；尽量使用 `std.testing.allocator` | 全部 |
+| 16 | 构建与依赖 | 单一 `build.zig` 产出可执行与测试；`build.zig.zon` 只声明必要元数据；不引入第三方 Zig 包；C 依赖（如 Lua/TLS）单独评估并隔离于一个模块；交叉编译矩阵（aarch64-macos、x86_64/aarch64-linux-gnu、x86_64-windows-gnu）每次里程碑验证 | `build.zig`、`build.zig.zon` |
+| 17 | 代码组织与文档 | 每个文件头 `//!` 文档注释说明职责与所有者；公共 API 有文档注释；模块边界只通过 `pub` 接口暴露（默认私有）；大文件按 `3.2` 目录拆分，禁止回到 `server.zig` 式大杂烩 | 全部 |
+
+**关于 `std.Io` 的补充**：Zig 0.17.1 的 `std.Io` 将同步与异步抽象统一在同一 `Io` 接口下，`std.Io.Mutex`/`Condition`/`Semaphore`/`RwLock` 是当前推荐同步原语；`std.Io.Reader`/`Writer` 已重构（例如整行读取应使用 `takeDelimiterInclusive` 并自行剥离换行，0.1.0 已验证）。所有新代码以本机工具链源码（`/Users/nx3/DevTools/zig-aarch64-macos-0.17.1/lib/std`）为准，不凭旧版本记忆写 API。
+
+## 5. 现状 → 目标差距矩阵
+
+> 现状基线：Zarnet 0.1.0（提交 `16e8d98`）。数据来源：`docs/ARCHITECTURE.md`、`README.md` 与现有代码核对。
+
+| 领域 | Garnet 目标（对齐基线） | Zarnet 0.1.0 现状 | 差距 | 里程碑 |
+| --- | --- | --- | --- | --- |
+| 网络缓冲池 | LimitedFixedBufferPool 大小类池 + native 大缓冲 + 增长策略；发送缓冲栈 + throttle | `std.Io.net.Stream.Reader` + 每连接缓冲/输出 `ArrayList`；无池化、无预算、无 throttle | 需要 `BufferPool`、`MemoryBudget`、`Sender`、慢客户端策略 | M1 |
+| 网络传输/连接模型 | 可插拔 NetworkHandler，异步完成模型，可选 TLS | 每连接一线程（`std.Thread.spawn`），阻塞读写 | 目标线程模型 + 可插拔传输；TLS 缺 | M1/M3/M6 |
+| RESP 解析 | SIMD 快路径 + hash 查表 + ArrayParseCommand | `resp.zig` multibulk/inline 解析、管道、RESP2/3、512MB 校验（已测试） | 增加快速分派路径与更严格的长度/边界校验、零拷贝 `ArgSlice` | M1 |
+| 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 155 条（名称/arity/flags/manual_aof）；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 补 key_spec、子命令、flags、DOCS 元数据；口径对齐 | M1 |
+| 命令覆盖 | 支持集约 299 条子命令（含 GEO/HLL/Bitmap/ACL/Scripting/Cluster/Server）；STREAM/FUNCTIONS/MODULE 不支持 | 155 条父命令：字符串/键/列表/哈希/集合/有序集合/PubSub/事务/服务器；GEO/HLL/Streams/ACL/Cluster/Lua 缺；Bitmap 仅 3 条 | 按 Garnet 支持集补齐（§7 M6），不实现 Garnet 不支持的类别 | M5/M6 |
+| 并发模型 | 多线程存储、哈希桶锁、epoch、异步网络 | 每连接线程 + 单一全局 `std.Io.Mutex`；命令原子但串行；写回复在锁外 | 消除全局锁：分片锁 + epoch + 锁序纪律；目标多 worker 网络 | M1/M2 |
+| 存储结构 | 统一 Tsavorite：混合日志、哈希索引、对象日志、ReadCache、tiered、compaction、revivification、状态机 checkpoint/恢复 | 每 DB `StringHashMap(Entry)`；值与容器独占堆内存；无日志/索引/checkpoint | 整体替换/演进为目标存储引擎（ADR-002） | M2 |
+| 有序集合 | 排序集合（按 score/member 有序结构） | 哈希表 + 查询时收集排序（大集合查询 O(n log n)） | 换为 skiplist + 哈希表 | M2 |
+| 过期 | 存储元数据 + 惰性/主动 | 惰性淘汰（访问时）+ 遍历跳过；主动过期任务缺 | 记录元数据 expire_at + 主动采样 | M2 |
+| 事务/WATCH | TransactionManager：键规格 2PL 锁、AOF TxnStart/Commit 标记、checkpoint Prepare 协调、Modified 位 + 版本表 | 会话复制队列、键版本表 `Database.versions`、EXECABORT、执行期错误隔离、WATCH/UNWATCH | 增加 2PL 键锁（并发安全）、AOF 事务标记、checkpoint 协调、Modified 位；并发语义增强 | M4 |
+| 发布订阅 | SubscribeBroker + 异步投递 | 全局锁内写订阅者 socket（`out_mu`），功能测试通过 | 改有界异步发送队列、慢客户端策略、锁序清理 | M4 |
+| 阻塞命令 | CollectionItemBroker 事件循环 | 未实现（BLPOP 等不存在） | 新增集合 broker 与阻塞命令族 | M4 |
+| AOF 格式 | TsavoriteLog：16 B 起头家族、EntryType 0x00–0x80、SpanByte 框架、chunked、fast-commit、commit metadata、padding 规则 | RESP 文本 AOF（SET/PEXPIREAT/SREM 等）、启动回放、尾部残缺截断、多 DB 前置 SELECT | 重构为二进制 AOF 与 `AofLog`，保留旧格式迁移工具；补背压 | M3 |
+| Checkpoint/恢复 | 状态机驱动 checkpoints + 文件命名 + 索引/日志/对象日志恢复 + CCRO | 仅 `SAVE`/`BGSAVE`/`LASTSAVE` 返回占位结果（无真实快照）；恢复仅 AOF 回放 | 实现状态机、CheckpointManager、恢复与 compaction | M2/M3 |
+| 多 DB | SingleDatabaseManager→MultiDatabaseManager、每 DB GarnetDatabase/目录/会话 | `Store.dbs` 16 个 DB + `SELECT`（已实现） | 管理器/独立目录/AOF 文件/DB 会话对齐；集群模式禁用 | M4 |
+| 集群 | 16384 槽、CRC16 槽哈希、gossip、MOVED/ASK/MIGRATING/IMPORTING/ASKING、27 条 CLUSTER 子命令、被动控制面 | 未实现 | 完整新增 | M5 |
+| 迁移 | MIGRATE（单键/KEYS/SLOTS/SLOTSRANGE）+ 分块记录 + 后台任务/MTASKS/SLOTSTATE | 未实现 | 完整新增 | M5 |
+| 复制 | AOF log shipping、全量/部分同步、FAT/ODC、disk-based chunk/pipeline、WAIT/ROLE/INFO replication | 未实现（`ROLE` 仅占位，`WAIT` 仅返回占位） | 完整新增 | M5 |
+| 安全 | AUTH 策略 + ACL 10 条命令 + TLS | 单 `requirepass` + AUTH/HELLO AUTH/RESET；CONFIG SET requirepass | 补 ACL 用户与解析器、认证策略；TLS | M6 |
+| Lua/扩展 | LuaRunner（EVAL/EVALSHA/SCRIPT）；自定义命令/事务/模块（自定义 C# 扩展） | 未实现 | 按 ADR-006 引入 Lua 或明确不支持；静态扩展注册 | M6 |
+| 可观测 | Metrics/INFO 分段/CONFIG/CLIENT/SLOWLOG/LATENCY | 基本 INFO/CONFIG/CLIENT/COMMAND/MEMORY/OBJECT/DEBUG/SAVE 等；测试覆盖 | 补指标字段、SLOWLOG/LATENCY、CONFIG REWRITE 真实落盘 | M1/M6 |
+| 内存淘汰 | maxmemory + eviction 策略（Garnet 支持对应命令） | `maxmemory` 仅返回配置值；无淘汰 | 预算 + 淘汰策略（M6，按 Garnet 支持集） | M6 |
+| 配置体系 | GarnetServerOptions + JSON + defaults.conf + CONFIG 运行时 | CLI 8 项 + 部分 CONFIG GET/SET（requirepass 动态） | 完整 Config 类型/文件解析/校验/运行时约束 | M1/M6 |
+| 测试 | Garnet.test + cluster 测试 + 基准 | 11 单测、16 组集成、redis-py RESP2/3 通过、bench.py；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、基准门禁 | 各里程碑 |
+
+## 6. 现有代码迁移映射
+
+| 现有文件 | 目标归属 | 处置策略 |
+| --- | --- | --- |
+| `src/main.zig` | `src/main.zig` + `src/host.zig` + `src/config/parse_cli.zig` | 保留入口；参数解析抽出并按 Garnet Options 补齐；listener 循环移入 `net/listener.zig`（Host 驱动） |
+| `src/server.zig`（553 行：Config/Aof/Client/Watch/Server/连接循环/发布订阅/AOF 回放） | `config/config.zig`、`server/store_wrapper.zig`、`net/handler.zig`、`session/resp_session.zig`、`server/pubsub.zig`、`aof/aof_log.zig`、`aof/aof_processor.zig` | 拆分；AOF 文本逻辑移入过渡适配器后由 `aof/*` 替换；连接循环改为 `NetworkHandler`；Client 拆为会话状态 + 网络句柄 |
+| `src/commands.zig`（263 行：管线） | `session/dispatch.zig` + `cmd/*` | 保留管线语义与测试；改为读取 `CommandSpec`（补 key_spec/aof/flags）；增加 ACL/集群/阻塞钩子点 |
+| `src/specs.zig`（224 行） | `protocol/command_table.zig` | 扩展为完整 `CommandSpec` 编译期表 + 查找表；`COMMAND` 由表生成 |
+| `src/cmd_string.zig`、`cmd_key.zig`、`cmd_list.zig`、`cmd_hash.zig`、`cmd_set.zig`、`cmd_zset.zig`、`cmd_pubsub.zig`、`cmd_server.zig` | `cmd/basic_commands.zig`、`array_commands.zig`、`admin_commands.zig`、`other_commands.zig`、`cmd/objects/*.zig` | 合并为 Garnet 风格的 Basic/Array/Admin 分组；处理器变薄（解析参数 → 调 `GarnetApi` → `RespWriter`）；旧存储实现先保留适配，M2 后切到 `TsavoriteKV` |
+| `src/resp.zig`（207 行：解析 + `Out` 编码） | `protocol/request.zig` + `protocol/response.zig` + `common/resp_write.zig` | 解析产出 `ArgSlice` 零拷贝；编码器改为可复用缓冲的 `RespWriter`（RESP2/3、map/double/nil 规则保留并抽测） |
+| `src/store.zig`（417 行：DB/Entry/Value/ZSet/版本） | `objects/value.zig` + `objects/{list,hash,set,zset}.zig` + `storage/session/*` + `storage/tsavorite/*` | ZSet 换 skiplist+哈希；Value 生命周期/结构体迁移到 `objects/`；`Database` 由 `GarnetDatabase` + `TsavoriteKV` 取代；过渡期实现 `MemoryStoreBackend` 满足 `StorageSession` 接口 |
+| `src/util.zig`（233 行：glob、解析、浮点格式、范围归一化、inline 分词） | `common/glob.zig`、`common/number.zig`、`common/time.zig`、`protocol/request.zig` | 按职责拆分；解析函数改为返回窄错误集；补单测迁移 |
+| `src/tests.zig` | `src/tests.zig` + 各模块内 `test` 块 | 保留聚合；新模块测试按 `3.2` 目录分布 |
+| `tests/integration.py`、`tests/redis_py_test.py`、`bench/bench.py` | `tests/`、`bench/` | 保留为回归与基准基线；后续增加 `tests/cluster_test.py`、`tests/crash_recovery_test.py`、`tests/fuzz_resp.py` |
+
+**迁移方法**：先引入 `StorageSession`/`GarnetApi` 接口和 `MemoryStoreBackend`（包装现有 `store.zig` 行为），让命令处理器只面向 API；随后每个里程碑替换一个子系统（并发 → 存储 → AOF → 事务/多 DB → 集群/复制 → 安全/脚本）。任何阶段保持 `zig build test`、`tests/integration.py`、`tests/redis_py_test.py` 全绿。
+
+## 7. 分阶段路线图与验收标准
+
+### M0：基线（已完成，0.1.0）
+
+- 交付：155 命令、RESP2/3、事务/WATCH、Pub/Sub、文本 AOF、过期；`zig build test` 11 项通过、`integration.py` 16 组通过、redis-py RESP2/3 通过；交叉编译三目标通过；单连接 pipeline=100 基准（SET ≈ 61 万 ops/s、GET ≈ 79 万 ops/s，见 README）。
+- 退出标准：已满足，作为后续回归基线。
+
+### M1：网络/协议/并发基础（无全局锁）
+
+- 范围：`common/{buffer_pool,memory_budget,resp_write,arg_slice}.zig`、`net/{listener,handler,sender}.zig`、`protocol/*` 零拷贝解析与命令表重构、`sync/striped_lock.zig`、`storage/session` 与 `api/garnet_api.zig` 接口落地（后端先为内存 HashMap）；消除全局 `Server.mutex`：按 DB/分片使用分片锁 + 每键/桶锁；会话写回复走 `Sender` 队列。
+- 验收：
+  1. 155 命令在 RESP2/RESP3 下回归通过（`integration.py` 扩充、`redis_py_test.py` 双协议通过）；
+  2. 并发正确性：8/32 线程并发 `INCR`/`HSET`/`ZADD` 混合压测最终计数精确、无死锁（固定锁序验证）；多客户端 `PUBLISH` 与读写在锁外发送下无阻塞回归；
+  3. 内存：DebugAllocator 运行完整测试无泄漏；请求 arena 复用后常驻内存不随请求数增长；
+  4. 基准：多客户端吞吐不低于 M0 单连接基线且并发扩展；单连接不退化超过 10%（记录数据）；
+  5. 交叉编译矩阵通过；`zig build test` 新增模块单测全绿。
+- 退出标准：网关基准对比表存档；`docs/ARCHITECTURE.md` 更新或由本方案接管现状描述。
+
+### M2：存储引擎 v1（Tsavorite 风格）
+
+- 范围：`storage/tsavorite/{kv,hash_index,log_allocator,log_record,device,state_machine,checkpoint,recovery,object_allocator,object_log,compaction}.zig`、`sync/epoch.zig`；统一记录 + 三种上下文 + String/Object/Unified 存储函数；ZSet 换 skiplist+哈希；主动过期；基础 checkpoint/recovery（内存+本地文件设备）。
+- 验收：
+  1. 存储语义测试：所有数据结构的命令行为不变（回归全绿）；WATCH 版本语义在并发写/过期/删除下正确；
+  2. Epoch 与回收：并发读写 + compaction/checkpoint 压测下无 use-after-free/数据竞争（DebugAllocator 检漏 + 压力用例）；
+  3. Checkpoint/恢复：写入 → checkpoint → 继续写 → kill -9 → 重启恢复后数据等于 checkpoint + 尾部；损坏尾部/缺失元数据回退用例通过；
+  4. 性能：单连接 pipeline=100 基线不退化超过 10%，多线程扩展优于 M1（记录对比）；
+  5. 设备抽象：`MemoryDevice`/`NullDevice`/`LocalDevice` 单测；Windows/Linux/macOS 交叉编译通过。
+- 退出标准：默认后端切换为 `TsavoriteKV`，旧 `store.zig` 仅保留为测试/对照后端或移除。
+
+### M3：AOF v2 与持久化对齐
+
+- 范围：`aof/{aof_log,aof_header,aof_entry_type,aof_processor,aof_chunk,commit_manager,log_scan,backpressure}.zig`；二进制 AOF（16 B Basic header、flags、EntryType、SpanByte 框架、chunked records、负长度 commit record、commit metadata 文件、fast-commit 模式、事务/checkpoint/flush 标记）；`--fast-commit-throttle`（默认 1000）；旧 RESP AOF 转换器；多 DB AOF 路径（`AOF`/`AOF_i`）。
+- 验收：
+  1. 格式单测：header 编解码字节级断言（16/24/50/58 B 布局、flags 掩码、EntryType 数值）；SpanByte 框架/大值 chunk 往返测试（含 >2 GB 逻辑长度用分段测试或模拟上限）；
+  2. 恢复：随机截断（撕裂写）与页尾 padding 用例、commit metadata 损坏回退、缺失 metadata 从零扫描、`TxnStart` 无 `TxnCommit` 丢弃；kill -9 注入循环 100 次恢复一致；
+  3. 兼容：旧版文本 AOF 可被转换器升级并验证等价数据；新版本对旧格式给出明确错误/迁移提示；
+  4. 背压：`aof-sync-max-lag-bytes` 启用后滞后存储/慢消费者触发 stall（1 ms 轮询），恢复后继续；关闭时零开销路径；
+  5. 基准：AOF on 写入吞吐对比文本 AOF 不显著退化（记录对比）。
+- 退出标准：二进制 AOF 为默认格式；恢复/故障注入测试纳入回归。
+
+### M4：多 DB 管理、事务 2PL、Pub/Sub 异步化与阻塞命令
+
+- 范围：`server/{database_manager,database}.zig`、`session/{database_session,transaction}.zig`、`sync/watch_version_map.zig`、`server/{pubsub,collection_broker}.zig`；对齐 Garnet：单/多 DB 管理器与目录、每 DB 会话；事务按 key specs 2PL 加锁 + WATCH Modified/版本表 + AOF `TxnStart/TxnCommit/TxnAbort` + checkpoint Prepare 协调；订阅广播走发送队列；阻塞命令族（BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/BZPOPMAX/BZMPOP）与 `CollectionItemBroker`。
+- 验收：
+  1. 事务：MULTI/EXEC/DISCARD/WATCH/UNWATCH/EXECABORT 语义回归；多客户端并发 WATCH 冲突（CAS 语义正确、无丢失更新/未授权提交）；事务内 AOF 原子回放（中途崩溃不产生半事务）；checkpoint Prepare 与长事务并发不破坏版本一致性；
+  2. 多 DB：`SELECT 0..n-1`、`MOVE/COPY DB`、`FLUSHDB`、每 DB AOF 重启恢复、集群模式禁止非 0 SELECT；
+  3. Pub/Sub：RESP2 订阅态限制、RESP3 推送、模式匹配、慢订阅者不阻塞全局（基准显示写命令延迟不受慢订阅影响）；`PUBSUB` 查询正确；
+  4. 阻塞命令：立即返回、超时、多等待者 FIFO、写者唤醒、会话断连清理（无泄漏/无悬垂）用例通过；
+  5. redis-py 双协议回归全绿。
+- 退出标准：M4 用例纳入 CI/回归脚本；性能对比 M3 无回退。
+
+### M5：集群、迁移与复制
+
+- 范围：`cluster/{config,provider,hash_slot,session,commands,gossip,migrate,migrate_session,migration_record,chunked_record_reassembler,replication,failover}.zig`；`common/crc16.zig`；CLUSTER 子命令集（对齐 Garnet 27 条支持）；gossip；MOVED/ASK/MIGRATING/IMPORTING/ASKING；MIGRATE 单键/KEYS/SLOTS/SLOTSRANGE + 分块记录；复制（`REPLICAOF`/`CLUSTER REPLICATE`、AOF log shipping、全量 diskless/disk-based、部分同步、FAT/ODC、`repl-disk-based-sync-*` 配置、`WAIT`/`ROLE`/`INFO replication`）。
+- 验收：
+  1. 集群拓扑：3+ 节点集群初始化（`CLUSTER MEET/ADDSLOTS/SETSLOT/REPLICATE` 或手工流程），`CLUSTER NODES`/`KEYSLOT`/`INFO` 输出正确；`redis-cli --cluster` 或自研客户端可完成建群与读写；
+  2. 重定向：单键/多键同槽/`CROSSSLOT`；MIGRATING/IMPORTING/ASKING/MOVED/ASK 语义用例（对齐 §2.4(7) 文档行为）；副本只读与写重定向；
+  3. 迁移：单槽 SLOTS 自动迁移（后台任务、MTASKS/SLOTSTATE）、大对象分块记录迁移（>2 GB 逻辑或大尺寸模拟）、迁移中读写安全、失败回滚 `STABLE`/`DELKEYSINSLOT`；
+  4. 复制：全量同步（diskless 与 disk-based 各一）；部分同步从 CCRO 追上；kill primary 前副本滞后时数据边界符合异步复制说明；副本触发 checkpoint；`WAIT` 偏移确认；`repl-disk-based-sync-chunk-size/pipeline-depth` 约束校验与 CONFIG SET 生效；
+  5. 无自动 failover 的边界文档与测试：外部手动/控制面触发 `CLUSTER FAILOVER` 原语的 happy path 与 epoch 传播；
+  6. 3 节点压测期间 resharding 不丢数据、不崩溃、无死锁。
+- 退出标准：集群/复制集成测试脚本纳入 `tests/`；兼容性矩阵更新。
+
+### M6：安全、扩展、命令补齐与运维完善
+
+- 范围：`security/{auth,acl,acl_parser}.zig`、`net/tls.zig`、`scripting/*`、`extensions/*`、`objects/{geo,hll,bitmap}.zig`、`server/metrics.zig`、SLOWLOG/LATENCY、CONFIG REWRITE、内存淘汰（`maxmemory` 策略）、命令覆盖补齐（按 Garnet 支持集：GEO 10、HLL 3、Bitmap 补 5、ACL 10、Scripting 5、CLIENT/SERVER/等差异项核对）。
+- 验收：
+  1. ACL：`ACL SETUSER/GETUSER/LIST/USERS/WHOAMI/CAT/DELUSER/GENPASS/LOAD/SAVE` 用例；命令/键/通道权限拒绝与放行；`AUTH user pass`；默认用户配置；权限配置持久化；
+  2. TLS：启动启用 TLS（证书/私钥）与 redis-py/`redis-cli` TLS 客户端握手、读写、Pub/Sub 用例（取决于 ADR-006 采纳的依赖）；
+  3. Lua：EVAL/EVALSHA/SCRIPT LOAD/EXISTS/FLUSH；原子性/错误传播/超时/沙箱禁用危险库测试；
+  4. 新增数据类型：GEO/HLL/Bitmap 命令与边界测试；对拍 Garnet 支持集清单，缺口清零或有 ADR 记录（如 Streams/Functions/Modules 明确不支持）；
+  5. 运维：INFO 各段字段、CLIENT LIST/KILL、SLOWLOG、LATENCY、CONFIG REWRITE 落盘并在重启后生效；maxmemory 淘汰策略触发与指标；
+  6. 性能与内存回归门禁：全里程碑基准汇总，无 >10% 回退。
+- 退出标准：与 Garnet `api-compatibility.md` 支持集对齐报告归档；本方案文档标注各子系统最终状态。
+
+## 8. 测试、性能与验收策略
+
+- **测试金字塔**：
+  1. 单元测试（`zig build test`）：每个模块覆盖解析/编码/边界/错误路径；AOF header 字节断言、epoch/state machine、skiplist、事务状态机、hash slot、chunk 重组；使用 `std.testing.allocator`/`DebugAllocator` 检漏；
+  2. 模块集成：内存设备 + 故障注入设备（`SimulatedFlakyDevice` 等价：短写、EIO、掉电截断）驱动 AOF/checkpoint/recovery；
+  3. 协议/端到端：保留并扩展 `tests/integration.py`（16 组 → 覆盖新特性）、`tests/redis_py_test.py`（RESP2/3）；新增 `tests/cluster_test.py`、`tests/replication_test.py`、`tests/crash_test.py`；
+  4. 模糊测试：RESP 解析器（随机字节流不 panic、不越界、协议错误正确关闭）、AOF 恢复（随机字节截断/篡改尾部）。
+- **故障注入场景**：`kill -9` 随机时刻（写入中、checkpoint 中、迁移中、复制中）；AOF 文件尾部撕裂（半条 record、半条 chunk、半条 commit）；checkpoint 元数据损坏/缺失；设备写入失败；慢客户端/订阅者；内存预算耗尽（`-OOM` 或阻塞路径）。
+- **并发验证**：所有共享状态设计先经过锁序审查；压测使用多线程客户端（Python 线程或后续 Zig 压测工具）验证最终一致性计数、事务 CAS 正确性、无死锁；`ReleaseSafe` 构建下运行检测未定义行为（Zig 的运行时安全检查）。
+- **性能基准（`bench/bench.py` 扩展）**：
+  - 记录基线：单连接 pipeline=100（SET/GET）、多连接（1/8/32 连接）吞吐与 p50/p99 延迟、内存常驻峰值；
+  - 门禁：每个里程碑相对上一里程碑吞吐回退 ≤10%（除非有明确权衡记录）；并发扩展指标 M1 后 ≥ M0；
+  - 负载类型：读写混合、大值（1 MB）、多键命令、事务、Pub/Sub 广播、AOF on/off、集群 resharding；
+  - 指标采集：`INFO` 计数器 + 外部脚本统计；基准结果记录在 `docs/` 或 `bench/RESULTS.md`。
+- **交叉编译与平台**：每次里程碑验证 `aarch64-macos`（本机）、`x86_64-linux-gnu`、`aarch64-linux-gnu`、`x86_64-windows-gnu`；设备层注意 Windows 文件语义与扇区对齐；macOS 本机无法运行 Linux/Windows 产物时明确记录“仅编译通过”。
+- **兼容性验证**：真实客户端 `redis-py` RESP2/RESP3 脚本；后续可引入 `redis-cli --cluster`/`memtier`（若环境允许）作为外部验证；Garnet `api-compatibility.md` 支持集逐项映射表（命令 × 状态 × 测试用例）。
+
+## 9. 风险与架构决策记录（ADR）
+
+### 9.1 风险清单
+
+| 风险 | 影响 | 缓解 |
+| --- | --- | --- |
+| Zig 0.17.1 标准库 API 仍在演进（`std.Io`/Reader/Writer 等） | 升级工具链时编译失败/行为差异 | 固定 0.17.1 工具链并记录；所有新 API 以本机 std 源码核对；里程碑级升级评审 |
+| 自研 Tsavorite 级存储引擎复杂度过高 | 开发周期长、并发 bug/恢复 bug | 分阶段（M1 内存分片 → M2 混合日志），复用已有测试；epoch/状态机先写单测与压力测试；保持接口可替换后端 |
+| Zig 无借用检查器，数据竞争靠纪律 | 并发缺陷难发现 | 严格锁序 + 锁不跨 I/O + 少量原子；压力测试 + ReleaseSafe；关键结构只通过少量 API 修改；代码评审清单 |
+| 二进制 AOF/checkpoint 新格式引入恢复风险 | 数据损坏/丢写 | 写前 CRC/长度校验 + 故障注入 + 旧格式转换工具 + 版本字段；默认配置安全优先（flush 策略明确） |
+| 迁移/复制大对象分块与背压边界复杂 | OOM、截断、数据不一致 | 对齐 Garnet 的 chunk/accumulator 设计与背压 watermark 语义；分块/重组单测 + 大值故障注入；预算上限 |
+| 集群控制面外部依赖 | 用户误以为有自动 failover | 文档、命令提示与 `INFO` 明确“被动控制面”；测试覆盖手动 failover 原语与 fencing 说明 |
+| Lua/TLS 需要 C 依赖（0.17.1 标准库 `std.crypto.tls` 仅客户端） | 破坏“零第三方依赖”目标、交叉编译复杂 | ADR-006：隔离为可选模块；M6 前评估；若不可接受则明确标注不支持而不假装兼容 |
+| 命令覆盖口径差异（父命令 vs 子命令/预览模块） | 兼容性沟通偏差 | 以 Garnet `api-compatibility.md` 支持集为唯一验收清单，记录排除项（Streams/Functions/Modules/预览特性） |
+| Windows 文件与对齐差异 | 设备/checkpoint 行为不一致 | 设备层抽象、扇区对齐、交叉编译 + 平台 CI/人工验证；文档标注 |
+| 性能回退 | 用户感知差 | 每里程碑基准门禁；M1 后保持数据对比表 |
+
+### 9.2 架构决策记录
+
+| ID | 决策 | 理由 | 影响/权衡 |
+| --- | --- | --- | --- |
+| ADR-001 | AOF/checkpoint/迁移记录采用“布局语义与 Garnet 对齐 + 自有版本字段”，不承诺与 Garnet 文件/文档二进制互通；v1 旧文本 AOF 提供转换器 | 独立 Zig 实现与长期可演进性；直接兼容 Garnet 二进制会绑定未知实现细节且无官方规范保证 | 无法直接读取 Garnet 文件；升级路径需转换工具；版本字段支持未来不兼容变更 |
+| ADR-002 | 存储引擎分两阶段：M1 内存 HashMap 分片 + 接口化，M2 引入混合日志 Tsavorite 风格引擎并切换默认 | 降低一次性重写风险，保证每步可回归 | M2 前无大于内存/tiered/checkpoint 能力；需要过渡后端与适配层 |
+| ADR-003 | 并发以锁为主（分片锁/桶锁/2PL），原子仅用于标志/epoch/计数；锁不跨 I/O，固定锁序 | Zig 无借用检查与数据竞争静态验证，正确性优先 | 极端吞吐上限低于精细无锁，但可通过分片与 epoch 扩展；后续可局部优化 |
+| ADR-004 | M1 保留每连接线程以快速消除全局锁；目标采用可插拔网络层 + I/O worker 池（对齐 Garnet 网络层思想） | 每连接线程实现快但线程数受限；目标需支持大量连接 | 需要 M3+ 的线程模型迁移与测量驱动切换 |
+| ADR-005 | 集群控制面保持被动（无 leader 选举/仲裁），failover 由外部控制面串行化并需 fencing；不宣传自动故障转移 | 与 Garnet 官方设计一致；避免并发提升造成丢写 | 运维需外部控制面（Kubernetes operator 等）；Zarnet 只提供原语 |
+| ADR-006 | 依赖策略：Lua 采用 vendor Lua 5.4 C 源码 + `build.zig` 编译，隔离于 `scripting/`；TLS 服务端因 `std.crypto.tls` 仅有客户端而采用受控 C 依赖（OpenSSL/mbedTLS），隔离于 `net/tls.zig`；若无法接受则 M6 明确标注不支持 | 保持核心零第三方 Zig 包；扩展能力不被冒充实现 | 引入 C 构建/交叉编译复杂度；需安全更新与许可证合规（Lua MIT、OpenSSL/mbedTLS 许可） |
+| ADR-007 | AOF 默认 fast-commit（commit record + throttle metadata 文件），支持分级 flush/fsync 策略；预留持久性配置 | 对齐 Garnet AOF 行为并兼顾延迟/持久性 | 负长度 commit record 与元数据文件需版本兼容；持久性语义写入文档 |
+| ADR-008 | 二进制格式（AOF header、checkpoint 元数据、迁移记录、对象序列化）都带版本号；不兼容变更递增版本并显式拒绝混合版本 | 可演进性与故障诊断 | 需要格式版本测试矩阵 |
+| ADR-009 | 内存预算与背压优先于 OOM 崩溃：`MemoryBudget` + `AofBackpressure` + `NetworkBufferBudget` 等价机制，超限阻塞/拒绝/断开 | 稳定性与可预测性；对齐 Garnet `AofBackpressure` 思想 | 需要仔细处理阻塞与锁序（预算等待不持锁）；slow client 策略需可配置 |
+| ADR-010 | 命令覆盖以 Garnet `api-compatibility.md` 支持集为准；Garnet 不支持的类别（STREAM/FUNCTIONS/MODULE/CLIENT TRACKING 等）不列为必须目标；预览特性（RangeIndex/VectorSet/JSON Module）为可选 | “全对齐”即与 Garnet 对齐，而非与完整 Redis 对齐；避免范围失控 | 兼容性文档需明确列出排除项；用户若需 Redis Streams 需另行决策 |
+| ADR-011 | Zarnet 特有参数名兼容（`--databases`/`--appendonly`）保留，同时映射到 Garnet 选项语义（`--max-databases`/`--aof`） | 不破坏 0.1.0 用户脚本 | 需要配置别名与 `CONFIG GET` 统一输出 |
+
+## 10. 参考资料与核对记录
+
+### 10.1 Garnet 资料（通过 GitHub API 读取 main 分支快照）
+
+- 文档：
+  - `website/docs/dev/code-structure.md`、`processing.md`、`network.md`、`transactions.md`、`aof-record-layout.md`、`cluster.md`、`migration-replication-record-layout.md`、`multi-db.md`、`garnet-api.md`、`collection-broker.md`
+  - `website/docs/dev/tsavorite/{intro,locking,reviv,state-machine,tsavoritelog-commits,epochprotection,logrecord,object-allocator,readcache}.md`
+  - `website/docs/cluster/{overview,key-migration,replication}.md`
+  - `website/docs/commands/api-compatibility.md`、`website/docs/welcome/features.md`
+- 源码：
+  - `libs/server/AOF/{AofHeader.cs,AofEntryType.cs,AofBackpressure.cs}`
+  - `libs/common/HashSlotUtils.cs`
+  - `libs/storage/Tsavorite/cs/src/core/*`（目录树与文档引用）
+- 关键事实核对：AOF header 大小/字段/枚举值、flags 掩码、EntryType/AofStoreType 数值、HashSlotUtils CRC-16-CCITT(0x1021) + `& 16383` + hashtag、AofBackpressure 语义、复制三元组与同步判定、disk-based sync 参数默认值与约束、多 DB 目录布局、CollectionItemBroker 事件流程、命令兼容性统计（约 299 支持 / 101 不支持）。
+
+### 10.2 Zig 0.17.1 标准库核对（本机工具链源码 `/Users/nx3/DevTools/zig-aarch64-macos-0.17.1/lib/std`）
+
+| API | 核对结论 | 位置 |
+| --- | --- | --- |
+| `std.process.Init` | 提供 `gpa`、`io`、`arena`、`minimal.args` 等入口资源 | `std/process.zig:31` |
+| `std.Io.Mutex`、`Condition`、`RwLock`、`Semaphore` | 存在于 `std.Io` | `std/Io.zig` |
+| `std.Io.sleep`、`random`、`randomSecure`、`Clock` | 存在；`randomSecure` 返回 `RandomSecureError` | `std/Io.zig:836,2603,2674,2691` |
+| `std.Io.net` | `IpAddress.listen`、`Server`、`Socket`、`Stream`、`IpAddress.parse` 存在 | `std/Io/net.zig` |
+| `std.Io.Dir` / `std.Io.File` | `createFile`、`openFile`、`createDirPath`、`rename`、`deleteFile`；`File.writePositionalAll`、`readPositionalAll`、`setLength`、`sync`、`length` 存在 | `std/Io/Dir.zig`、`std/Io/File.zig` |
+| `std.Thread` | `spawn`、`detach`、`join` 存在 | `std/Thread.zig:344,364,370` |
+| `std.heap` | `DebugAllocator`、`SmpAllocator`、`ArenaAllocator`、`PageAllocator`、`page_allocator` 等存在 | `std/heap.zig` |
+| `std.StaticStringMap` | 存在（编译期字符串映射） | `std/std.zig:7` |
+| `std.atomic.Value` | 存在（泛型原子值） | `std/atomic.zig:9` |
+| `std.mem.writeInt/readInt` | 存在（泛型定长整数读写，需固定数组指针与端序参数） | `std/mem.zig:2081` |
+| `std.crypto.tls` | 仅导出 `Client`（服务端 TLS 不在标准库内 → ADR-006） | `std/crypto/tls.zig:39` |
+
+### 10.3 项目内参考
+
+- `docs/ARCHITECTURE.md`：Zarnet 0.1.0 现状实现说明（模块、请求生命周期、存储所有权、并发、RESP、事务、Pub/Sub、AOF、测试）。
+- `README.md`：用户视角功能、构建、命令列表、性能与当前范围限制。
+- `NOTICE`：Garnet MIT 许可归属声明。
+
+> 本文档为架构基线；各里程碑完成后应回填 §5 差距矩阵与 §7 验收记录，并保持与 `docs/ARCHITECTURE.md`（现状）分离：前者回答“目标与路线”，后者回答“当前代码如何工作”。

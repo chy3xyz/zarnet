@@ -2,6 +2,8 @@
 
 本文档描述 Zarnet 0.1.0 的模块边界、数据所有权、并发模型、协议处理与持久化流程。
 
+> 与 Garnet 全面对齐的目标架构、Zig 0.17.1 最佳实践映射、差距矩阵与分阶段路线图见 [ALIGNED_ARCHITECTURE.md](ALIGNED_ARCHITECTURE.md)。
+
 ## 1. 设计目标
 
 1. **协议兼容**：任何标准 Redis 客户端应能直接连接并工作（RESP2/RESP3、内联、管道、二进制安全）。

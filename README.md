@@ -150,7 +150,7 @@ print(s.recv(64))  # b'+OK\r\n'
 - **发布订阅**：`Server.pubsub_channels` / `pubsub_patterns` 维护频道/模式到客户端列表的映射；`PUBLISH` 在全局锁内直接向订阅者 socket 写入消息（获取订阅者 `out_mu`，加锁顺序固定为 `server.mutex -> client.out_mu`，不会死锁）。
 - **持久化**：写命令在成功后追加到 AOF；相对时间命令（`SET EX/PX`、`SETEX`、`EXPIRE` 等）转换为规范的 `SET` + `PEXPIREAT` 记录，`SPOP` 转换为 `SREM` 记录，多 DB 写入前自动插入 `SELECT`。启动时完整回放并截断损坏的尾部记录。
 
-更详细的设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+更详细的设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；面向 Garnet 全对齐的目标架构与演进路线见 [docs/ALIGNED_ARCHITECTURE.md](docs/ALIGNED_ARCHITECTURE.md)。
 
 ## 测试
 
