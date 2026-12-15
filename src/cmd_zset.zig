@@ -80,16 +80,30 @@ fn lexLess(_: void, a: []const u8, b: []const u8) bool {
 }
 
 fn scoreBulk(out: *Out, score: f64) !void {
-    var buf: [64]u8 = undefined;
-    const s = util.formatFloat(&buf, score);
-    try out.bulk(s);
+    // RESP2: bulk string; RESP3: native double.
+    try out.double(score);
 }
 
 fn emitEntries(out: *Out, entries: []const ZEntry, withscores: bool) !void {
-    try out.arrayLen(if (withscores) entries.len * 2 else entries.len);
-    for (entries) |e| {
-        try out.bulk(e.member);
-        if (withscores) try scoreBulk(out, e.score);
+    if (!withscores) {
+        try out.arrayLen(entries.len);
+        for (entries) |e| try out.bulk(e.member);
+        return;
+    }
+    if (out.proto >= 3) {
+        // RESP3: array of [member, score] pairs.
+        try out.arrayLen(entries.len);
+        for (entries) |e| {
+            try out.arrayLen(2);
+            try out.bulk(e.member);
+            try scoreBulk(out, e.score);
+        }
+    } else {
+        try out.arrayLen(entries.len * 2);
+        for (entries) |e| {
+            try out.bulk(e.member);
+            try scoreBulk(out, e.score);
+        }
     }
 }
 
@@ -654,10 +668,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
                 const sorted = try c.collectSorted(srv.gpa, &z.scores);
                 defer srv.gpa.free(sorted);
                 const take = @min(count, sorted.len);
-                try out.arrayLen(take * 2);
+                if (out.proto >= 3) try out.arrayLen(take) else try out.arrayLen(take * 2);
                 var i: usize = 0;
                 while (i < take) : (i += 1) {
                     const entry = if (is_min) sorted[i] else sorted[sorted.len - 1 - i];
+                    if (out.proto >= 3) try out.arrayLen(2);
                     try out.bulk(entry.member);
                     try scoreBulk(out, entry.score);
                     if (z.scores.fetchRemove(entry.member)) |kv| srv.gpa.free(kv.key);
@@ -942,10 +957,12 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
                         try emitEntries(out, items.items[0..take], want_scores);
                     } else {
                         const take: usize = @intCast(-n);
-                        try out.arrayLen(if (want_scores) take * 2 else take);
+                        const pairs = want_scores and out.proto >= 3;
+                        if (pairs) try out.arrayLen(take) else try out.arrayLen(if (want_scores) take * 2 else take);
                         var i: usize = 0;
                         while (i < take) : (i += 1) {
                             const item = items.items[c.randomBelow(srv, items.items.len)];
+                            if (pairs) try out.arrayLen(2);
                             try out.bulk(item.member);
                             if (want_scores) try scoreBulk(out, item.score);
                         }

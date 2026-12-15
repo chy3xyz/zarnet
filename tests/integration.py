@@ -1045,6 +1045,43 @@ def test_aof_persistence():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_aof_partial_record():
+    d = tempfile.mkdtemp(prefix="zarnet-aof-partial-")
+    srv = ServerProc(d, ["--appendonly", "yes"])
+    try:
+        c = Client(srv.port)
+        eq(c.cmd("SET", "k1", "v1"), "OK")
+        eq(c.cmd("SET", "k2", "v2"), "OK")
+        c.close()
+        srv.proc.kill()
+        srv.proc.wait()
+    finally:
+        srv.stop()
+    aof = os.path.join(d, "appendonly.aof")
+    with open(aof, "ab") as f:
+        f.write(b"*3\r\n$3\r\nSET\r\n$7\r\npartial")  # truncated trailing command
+    srv2 = ServerProc(d, ["--appendonly", "yes"])
+    try:
+        c = Client(srv2.port)
+        eq(c.cmd("GET", "k1"), b"v1")
+        eq(c.cmd("GET", "k2"), b"v2")
+        eq(c.cmd("SET", "k3", "v3"), "OK")
+        c.close()
+        srv2.proc.kill()
+        srv2.proc.wait()
+    finally:
+        srv2.stop()
+    srv3 = ServerProc(d, ["--appendonly", "yes"])
+    try:
+        c = Client(srv3.port)
+        eq(c.cmd("GET", "k1"), b"v1")
+        eq(c.cmd("GET", "k3"), b"v3")
+        c.close()
+    finally:
+        srv3.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_concurrency(port):
     c = Client(port)
     c.cmd("FLUSHDB")
@@ -1127,6 +1164,7 @@ def main():
         shutil.rmtree(workdir, ignore_errors=True)
     run_test("authentication", test_auth)
     run_test("AOF persistence across restart", test_aof_persistence)
+    run_test("AOF truncated trailing record recovery", test_aof_partial_record)
     run_test("SHUTDOWN", lambda: test_shutdown(0))
     print()
     print("%d passed, %d failed" % (PASSED, len(FAILURES)))

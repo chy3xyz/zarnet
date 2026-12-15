@@ -155,7 +155,9 @@ print(s.recv(64))  # b'+OK\r\n'
 ## 测试
 
 - `zig build test`：11 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、数据结构克隆、命令表唯一性等）。
-- `python3 tests/integration.py`：15 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复、8 线程并发 INCR 等。当前结果：**15 passed, 0 failed**。
+- `python3 tests/integration.py`：16 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复与残缺尾部记录截断、8 线程并发 INCR 等。当前结果：**16 passed, 0 failed**。
+- `python3 tests/redis_py_test.py [port]`（可选，需要 `pip install redis`）：使用真实 `redis-py` 客户端分别以 RESP2 与 RESP3 验证连接、管道、事务、WATCH、Pub/Sub、SCAN、各数据类型与错误类型。当前结果：**protocol=2 OK, protocol=3 OK**。
+- 交叉编译验证：`x86_64-linux-gnu`、`aarch64-linux-gnu`、`x86_64-windows-gnu` 均可通过 `zig build -Dtarget=...` 编译（运行测试在 macOS arm64 本机完成）。
 
 ## 性能
 
@@ -181,6 +183,7 @@ Zarnet 是行为与目标层面的独立重写：参考了 Garnet 作为 Redis �
 - RDB 快照、AOF 重写（BGREWRITEAOF）、多线程 IO 与锁分片
 - 内存上限淘汰策略（maxmemory-policy 目前仅返回配置值）
 - 有序集合为「哈希表 + 查询时排序」，适合中等规模数据；超大规模场景可替换为跳表实现
+- `SCAN/HSCAN/SSCAN/ZSCAN` 的游标是对排序后快照列表的偏移量（非 Redis 哈希表游标），在迭代期间键集合变化时可能出现重复或遗漏；静态数据集下可完整遍历
 
 ## 许可证
 

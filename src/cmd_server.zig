@@ -11,6 +11,15 @@ const Client = c.Client;
 const Out = c.Out;
 const Allocator = c.Allocator;
 
+fn processId() i64 {
+    const builtin = @import("builtin");
+    return switch (builtin.os.tag) {
+        .linux => @intCast(std.os.linux.getpid()),
+        .macos => @intCast(std.c.getpid()),
+        else => 0,
+    };
+}
+
 fn upperCopy(buf: []u8, s: []const u8) []const u8 {
     if (s.len > buf.len) return s;
     for (s, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
@@ -62,7 +71,7 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
         try buf.print(alloc, "zarnet_version:0.1.0\r\n", .{});
         try buf.print(alloc, "redis_mode:standalone\r\n", .{});
         try buf.print(alloc, "arch_bits:{d}\r\n", .{@bitSizeOf(usize)});
-        try buf.print(alloc, "process_id:{d}\r\n", .{std.c.getpid()});
+        try buf.print(alloc, "process_id:{d}\r\n", .{processId()});
         try buf.print(alloc, "tcp_port:{d}\r\n", .{srv.cfg.port});
         try buf.print(alloc, "uptime_in_seconds:{d}\r\n", .{uptime_s});
         try buf.print(alloc, "uptime_in_days:{d}\r\n", .{@divFloor(uptime_s, 86400)});
@@ -360,6 +369,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             return true;
         }
         if (c.eqi(sub, "SETINFO") and args.len == 4) {
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "MAINT_NOTIFICATIONS") and args.len >= 3) {
+            // Redis 8 client maintenance notifications: accepted as a no-op.
             try out.ok();
             return true;
         }

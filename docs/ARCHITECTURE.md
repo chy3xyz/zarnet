@@ -149,15 +149,16 @@ Server
 ## 11. 测试策略
 
 - **单元测试**（`zig build test`）：`util`（glob、解析、浮点格式化）、`resp`（编码/parse 辅助）、`store`（过期、版本、深拷贝）、`specs`（名称唯一）。
-- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 15 组场景，包括：
+- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 16 组场景，包括：
   - 内联命令、管道、二进制值
   - 所有数据类型的主要命令与边界（负索引、空容器删键、错误类型、arity）
   - 过期（相对/绝对/条件选项/真实等待淘汰）
   - 发布订阅（RESP2 限制、RESP3 推送、模式匹配、取消订阅、PUBSUB 查询）
   - 事务（排队错误、执行期错误、WATCH 正常/被其它客户端修改/UNWATCH）
   - 认证、HELLO AUTH、运行时 CONFIG SET requirepass、RESET 去认证
-  - AOF 跨重启恢复（多 DB、TTL、各类数据结构、SPOP 规范化、崩溃 kill -9 后回放）
+  - AOF 跨重启恢复（多 DB、TTL、各类数据结构、SPOP 规范化、崩溃 kill -9 后回放、残缺尾部记录截断后继续追加）
   - 8 线程并发 INCR 与 6 线程并发 HSET
+- **真实客户端测试**（`tests/redis_py_test.py`，可选依赖 `redis` 包）：使用 redis-py 分别以 RESP2/RESP3 验证管道、事务与 WATCH、Pub/Sub、SCAN、各数据类型及错误返回。
 
 ## 12. 后续路线
 
