@@ -1,0 +1,553 @@
+//! Server runtime: configuration, client lifecycle, locking, pub/sub fan-out,
+//! AOF append/replay, and the per-connection read/execute/write loop.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const store = @import("store.zig");
+const resp = @import("resp.zig");
+const commands = @import("commands.zig");
+const util = @import("util.zig");
+
+const log = std.log.scoped(.zarnet);
+
+pub const Config = struct {
+    bind: []const u8 = "127.0.0.1",
+    port: u16 = 6379,
+    dir: []const u8 = ".",
+    appendonly: bool = false,
+    appendfilename: []const u8 = "appendonly.aof",
+    requirepass: ?[]const u8 = null,
+    databases: usize = store.default_databases,
+};
+
+pub const Aof = struct {
+    file: std.Io.File,
+    offset: u64 = 0,
+    last_db: u16 = 0,
+};
+
+pub const Watch = struct {
+    db: u16,
+    key: []u8,
+    version: u64,
+};
+
+pub const QueuedCommand = struct {
+    args: [][]u8,
+};
+
+pub const Client = struct {
+    srv: *Server,
+    stream: std.Io.net.Stream,
+    id: u64,
+    out_mu: std.Io.Mutex = .init,
+    proto: u8 = 2,
+    db: u16 = 0,
+    name: ?[]u8 = null,
+    authed: bool = true,
+    closing: bool = false,
+    shutdown: bool = false,
+    connected_at_ms: i64 = 0,
+    last_cmd: ?[]u8 = null,
+
+    in_multi: bool = false,
+    multi_error: bool = false,
+    multi_queue: std.ArrayList(QueuedCommand) = .empty,
+    watched: std.ArrayList(Watch) = .empty,
+
+    sub_channels: std.ArrayList([]u8) = .empty,
+    sub_patterns: std.ArrayList([]u8) = .empty,
+
+    pub fn subCount(self: *const Client) usize {
+        return self.sub_channels.items.len + self.sub_patterns.items.len;
+    }
+
+    pub fn isInPubSub(self: *const Client) bool {
+        return self.subCount() > 0;
+    }
+};
+
+pub const Server = struct {
+    gpa: Allocator,
+    io: std.Io,
+    cfg: Config,
+    requirepass: ?[]u8 = null,
+    mutex: std.Io.Mutex = .init,
+    store: store.Store,
+    clients: std.ArrayList(*Client) = .empty,
+    next_client_id: u64 = 1,
+    start_ms: i64,
+    connections_received: u64 = 0,
+    commands_processed: u64 = 0,
+    keyspace_hits: u64 = 0,
+    keyspace_misses: u64 = 0,
+    expired_keys: u64 = 0,
+    lastsave_ms: i64 = 0,
+    replaying: bool = false,
+
+    pubsub_channels: std.StringHashMap(std.ArrayList(*Client)),
+    pubsub_patterns: std.StringHashMap(std.ArrayList(*Client)),
+    aof: ?Aof = null,
+
+    pub fn create(gpa: Allocator, io: std.Io, cfg_in: Config) !*Server {
+        const self = try gpa.create(Server);
+        errdefer gpa.destroy(self);
+        const cfg = cfg_in;
+        var pass: ?[]u8 = null;
+        if (cfg.requirepass) |p| {
+            pass = try gpa.dupe(u8, p);
+        }
+        errdefer if (pass) |p| gpa.free(p);
+        var st = try store.Store.init(gpa, cfg.databases);
+        errdefer st.deinit();
+        const now = nowMs(io);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .cfg = cfg,
+            .requirepass = pass,
+            .store = st,
+            .start_ms = now,
+            .lastsave_ms = now,
+            .pubsub_channels = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
+            .pubsub_patterns = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *Server) void {
+        const gpa = self.gpa;
+        if (self.aof) |*a| a.file.close(self.io);
+        self.pubsub_channels.deinit();
+        self.pubsub_patterns.deinit();
+        if (self.requirepass) |p| gpa.free(p);
+        self.clients.deinit(gpa);
+        self.store.deinit();
+        gpa.destroy(self);
+    }
+
+    pub fn nowMs(io: std.Io) i64 {
+        return std.Io.Clock.real.now(io).toMilliseconds();
+    }
+
+    // ------------------------------------------------------------------
+    // AOF persistence
+    // ------------------------------------------------------------------
+
+    pub fn aofPath(self: *Server, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.cfg.dir, self.cfg.appendfilename });
+    }
+
+    /// Open (creating if needed) the append-only file and replay its contents.
+    pub fn openAndLoadAof(self: *Server) !void {
+        if (!self.cfg.appendonly) return;
+        const path = try self.aofPath(self.gpa);
+        defer self.gpa.free(path);
+        const file = try std.Io.Dir.cwd().createFile(self.io, path, .{ .read = true, .truncate = false });
+        errdefer file.close(self.io);
+        const len = try file.length(self.io);
+        var valid_len: u64 = len;
+        if (len > 0) {
+            const data = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(1 << 30));
+            defer self.gpa.free(data);
+            self.replaying = true;
+            defer self.replaying = false;
+            const rr = self.replayAof(data);
+            valid_len = rr.valid_len;
+            log.info("AOF replayed {d} commands from {s}", .{ rr.count, path });
+            if (rr.valid_len < len) {
+                // A crash may leave a partially written trailing command; cut
+                // it off so subsequent appends stay parseable.
+                log.warn("AOF had {d} trailing bytes from an incomplete command; truncating", .{len - rr.valid_len});
+                file.setLength(self.io, rr.valid_len) catch |err| {
+                    log.warn("failed to truncate AOF: {s}", .{@errorName(err)});
+                };
+            }
+        }
+        self.aof = .{ .file = file, .offset = valid_len, .last_db = 0 };
+    }
+
+    const ReplayResult = struct { count: usize, valid_len: u64 };
+
+    fn replayAof(self: *Server, data: []const u8) ReplayResult {
+        var pos: usize = 0;
+        var count: usize = 0;
+        var out = resp.Out.init(self.gpa, 2);
+        defer out.deinit();
+        var replay_client: Client = .{
+            .srv = self,
+            .stream = undefined,
+            .id = 0,
+            .proto = 2,
+            .authed = true,
+        };
+        defer {
+            replay_client.multi_queue.deinit(self.gpa);
+            replay_client.watched.deinit(self.gpa);
+            replay_client.sub_channels.deinit(self.gpa);
+            replay_client.sub_patterns.deinit(self.gpa);
+        }
+        while (pos < data.len) {
+            const parsed = parseAofCommand(self.gpa, data[pos..]) orelse break;
+            defer {
+                for (parsed.args) |a| self.gpa.free(a);
+                self.gpa.free(parsed.args);
+            }
+            pos += parsed.consumed;
+            if (parsed.args.len == 0) continue;
+            out.clear();
+            out.proto = replay_client.proto;
+            commands.dispatchLocked(self, &replay_client, parsed.args, &out);
+            count += 1;
+        }
+        return .{ .count = count, .valid_len = @intCast(pos) };
+    }
+
+    const ParsedAof = struct { args: [][]u8, consumed: usize };
+
+    fn parseAofCommand(alloc: Allocator, data: []const u8) ?ParsedAof {
+        var pos: usize = 0;
+        if (data.len == 0 or data[0] != '*') return null;
+        const nl = std.mem.indexOfScalar(u8, data, '\n') orelse return null;
+        var cnt_s = data[1..nl];
+        if (cnt_s.len > 0 and cnt_s[cnt_s.len - 1] == '\r') cnt_s = cnt_s[0 .. cnt_s.len - 1];
+        const count = std.fmt.parseInt(usize, cnt_s, 10) catch return null;
+        pos = nl + 1;
+        var args: std.ArrayList([]u8) = .empty;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (pos >= data.len or data[pos] != '$') {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            }
+            const nl2 = std.mem.indexOfScalarPos(u8, data, pos, '\n') orelse {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            };
+            var len_s = data[pos + 1 .. nl2];
+            if (len_s.len > 0 and len_s[len_s.len - 1] == '\r') len_s = len_s[0 .. len_s.len - 1];
+            const blen = std.fmt.parseInt(usize, len_s, 10) catch {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            };
+            pos = nl2 + 1;
+            if (pos + blen + 2 > data.len) {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            }
+            const arg = alloc.dupe(u8, data[pos .. pos + blen]) catch {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            };
+            args.append(alloc, arg) catch {
+                alloc.free(arg);
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+                return null;
+            };
+            pos += blen + 2;
+        }
+        const owned = args.toOwnedSlice(alloc) catch {
+            for (args.items) |a| alloc.free(a);
+            args.deinit(alloc);
+            return null;
+        };
+        return .{ .args = owned, .consumed = pos };
+    }
+
+    /// Append one command to the AOF (no-op when persistence is disabled).
+    /// Called with the server mutex held.
+    pub fn aofLog(self: *Server, db: u16, args: []const []const u8) void {
+        if (self.replaying) return;
+        const a = if (self.aof) |*aa| aa else return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        const emit = struct {
+            fn one(alloc: Allocator, out: *std.ArrayList(u8), cmd: []const []const u8) !void {
+                try out.print(alloc, "*{d}\r\n", .{cmd.len});
+                for (cmd) |c| {
+                    try out.print(alloc, "${d}\r\n", .{c.len});
+                    try out.appendSlice(alloc, c);
+                    try out.appendSlice(alloc, "\r\n");
+                }
+            }
+        };
+        if (a.last_db != db) {
+            var db_buf: [8]u8 = undefined;
+            const db_s = std.fmt.bufPrint(&db_buf, "{d}", .{db}) catch return;
+            emit.one(self.gpa, &buf, &.{ "SELECT", db_s }) catch return;
+        }
+        emit.one(self.gpa, &buf, args) catch return;
+        a.file.writePositionalAll(self.io, buf.items, a.offset) catch |err| {
+            log.warn("AOF write failed: {s}", .{@errorName(err)});
+            a.file.close(self.io);
+            self.aof = null;
+            return;
+        };
+        a.offset += buf.items.len;
+        a.last_db = db;
+    }
+
+    // ------------------------------------------------------------------
+    // Client registry
+    // ------------------------------------------------------------------
+
+    pub fn addClient(self: *Server, stream: std.Io.net.Stream) !*Client {
+        const c = try self.gpa.create(Client);
+        errdefer self.gpa.destroy(c);
+        self.mutex.lockUncancelable(self.io);
+        errdefer self.mutex.unlock(self.io);
+        const id = self.next_client_id;
+        self.next_client_id += 1;
+        c.* = .{
+            .srv = self,
+            .stream = stream,
+            .id = id,
+            .connected_at_ms = nowMs(self.io),
+            .authed = self.requirepass == null,
+        };
+        try self.clients.append(self.gpa, c);
+        self.connections_received += 1;
+        self.mutex.unlock(self.io);
+        return c;
+    }
+
+    pub fn cleanupClient(self: *Server, c: *Client) void {
+        self.mutex.lockUncancelable(self.io);
+        // Remove pub/sub registrations.
+        while (c.sub_channels.items.len > 0) {
+            const ch = self.gpa.dupe(u8, c.sub_channels.items[0]) catch break;
+            defer self.gpa.free(ch);
+            _ = self.pubsubUnsubscribe(c, ch);
+        }
+        while (c.sub_patterns.items.len > 0) {
+            const p = self.gpa.dupe(u8, c.sub_patterns.items[0]) catch break;
+            defer self.gpa.free(p);
+            _ = self.pubsubPunsubscribe(c, p);
+        }
+        for (self.clients.items, 0..) |cl, idx| {
+            if (cl == c) {
+                _ = self.clients.orderedRemove(idx);
+                break;
+            }
+        }
+        self.mutex.unlock(self.io);
+
+        // Client-private state is no longer reachable by other threads.
+        for (c.multi_queue.items) |q| {
+            for (q.args) |a| self.gpa.free(a);
+            self.gpa.free(q.args);
+        }
+        c.multi_queue.deinit(self.gpa);
+        for (c.watched.items) |w| self.gpa.free(w.key);
+        c.watched.deinit(self.gpa);
+        if (c.name) |n| self.gpa.free(n);
+        if (c.last_cmd) |l| self.gpa.free(l);
+        c.sub_channels.deinit(self.gpa);
+        c.sub_patterns.deinit(self.gpa);
+        c.stream.close(self.io);
+        self.gpa.destroy(c);
+    }
+
+    /// Thread-safe raw write to a client's socket. Serializes concurrent
+    /// writers (e.g. pub/sub fan-out from another connection's thread).
+    pub fn sendRaw(self: *Server, c: *Client, bytes: []const u8) void {
+        c.out_mu.lockUncancelable(self.io);
+        defer c.out_mu.unlock(self.io);
+        var wbuf: [4096]u8 = undefined;
+        var w = c.stream.writer(self.io, &wbuf);
+        w.interface.writeAll(bytes) catch return;
+        w.interface.flush() catch return;
+    }
+
+    // ------------------------------------------------------------------
+    // Pub/Sub
+    // ------------------------------------------------------------------
+
+    fn listContainsClient(list: []const *Client, c: *Client) bool {
+        for (list) |x| if (x == c) return true;
+        return false;
+    }
+
+    fn removeClientFromChannelMap(self: *Server, map: *std.StringHashMap(std.ArrayList(*Client)), name: []const u8, c: *Client) void {
+        if (map.getPtr(name)) |list| {
+            var j: usize = 0;
+            while (j < list.items.len) {
+                if (list.items[j] == c) {
+                    _ = list.orderedRemove(j);
+                } else j += 1;
+            }
+            if (list.items.len == 0) {
+                if (map.fetchRemove(name)) |kv| {
+                    var l = kv.value;
+                    l.deinit(self.gpa);
+                    self.gpa.free(kv.key);
+                }
+            }
+        }
+    }
+
+    fn addToChannelMap(self: *Server, map: *std.StringHashMap(std.ArrayList(*Client)), name: []const u8, c: *Client) !void {
+        const gop = try map.getOrPut(name);
+        if (!gop.found_existing) {
+            const key_copy = self.gpa.dupe(u8, name) catch |err| {
+                _ = map.remove(name);
+                return err;
+            };
+            gop.key_ptr.* = key_copy;
+            gop.value_ptr.* = .empty;
+        }
+        if (!listContainsClient(gop.value_ptr.items, c)) {
+            gop.value_ptr.append(self.gpa, c) catch |err| {
+                if (gop.value_ptr.items.len == 0) {
+                    if (map.fetchRemove(name)) |kv| {
+                        var l = kv.value;
+                        l.deinit(self.gpa);
+                        self.gpa.free(kv.key);
+                    }
+                }
+                return err;
+            };
+        }
+    }
+
+    pub fn pubsubSubscribe(self: *Server, c: *Client, channel: []const u8) !bool {
+        for (c.sub_channels.items) |existing| {
+            if (std.mem.eql(u8, existing, channel)) return false;
+        }
+        try self.addToChannelMap(&self.pubsub_channels, channel, c);
+        errdefer {
+            self.removeClientFromChannelMap(&self.pubsub_channels, channel, c);
+        }
+        const copy = try self.gpa.dupe(u8, channel);
+        errdefer self.gpa.free(copy);
+        try c.sub_channels.append(self.gpa, copy);
+        return true;
+    }
+
+    pub fn pubsubUnsubscribe(self: *Server, c: *Client, channel: []const u8) bool {
+        var found = false;
+        var i: usize = 0;
+        while (i < c.sub_channels.items.len) {
+            if (std.mem.eql(u8, c.sub_channels.items[i], channel)) {
+                self.gpa.free(c.sub_channels.items[i]);
+                _ = c.sub_channels.orderedRemove(i);
+                found = true;
+                break;
+            } else i += 1;
+        }
+        self.removeClientFromChannelMap(&self.pubsub_channels, channel, c);
+        return found;
+    }
+
+    pub fn pubsubPsubscribe(self: *Server, c: *Client, pattern: []const u8) !bool {
+        for (c.sub_patterns.items) |existing| {
+            if (std.mem.eql(u8, existing, pattern)) return false;
+        }
+        try self.addToChannelMap(&self.pubsub_patterns, pattern, c);
+        errdefer {
+            self.removeClientFromChannelMap(&self.pubsub_patterns, pattern, c);
+        }
+        const copy = try self.gpa.dupe(u8, pattern);
+        errdefer self.gpa.free(copy);
+        try c.sub_patterns.append(self.gpa, copy);
+        return true;
+    }
+
+    pub fn pubsubPunsubscribe(self: *Server, c: *Client, pattern: []const u8) bool {
+        var found = false;
+        var i: usize = 0;
+        while (i < c.sub_patterns.items.len) {
+            if (std.mem.eql(u8, c.sub_patterns.items[i], pattern)) {
+                self.gpa.free(c.sub_patterns.items[i]);
+                _ = c.sub_patterns.orderedRemove(i);
+                found = true;
+                break;
+            } else i += 1;
+        }
+        self.removeClientFromChannelMap(&self.pubsub_patterns, pattern, c);
+        return found;
+    }
+
+    fn deliver(self: *Server, target: *Client, parts: []const []const u8) bool {
+        var out = resp.Out.init(self.gpa, target.proto);
+        defer out.deinit();
+        out.arrayLen(parts.len) catch return false;
+        for (parts) |p| out.bulk(p) catch return false;
+        self.sendRaw(target, out.bytes());
+        return true;
+    }
+
+    /// Deliver a published message. Mutex must be held. Returns the number of
+    /// clients that received the message.
+    pub fn pubsubPublish(self: *Server, channel: []const u8, message: []const u8) usize {
+        var receivers: usize = 0;
+        if (self.pubsub_channels.getPtr(channel)) |list| {
+            for (list.items) |target| {
+                if (self.deliver(target, &.{ "message", channel, message })) receivers += 1;
+            }
+        }
+        var it = self.pubsub_patterns.iterator();
+        while (it.next()) |e| {
+            if (!util.globMatch(e.key_ptr.*, channel)) continue;
+            for (e.value_ptr.items) |target| {
+                if (self.deliver(target, &.{ "pmessage", e.key_ptr.*, channel, message })) receivers += 1;
+            }
+        }
+        return receivers;
+    }
+
+    // ------------------------------------------------------------------
+    // Connection loop
+    // ------------------------------------------------------------------
+
+    pub fn clientThread(c: *Client) void {
+        c.srv.handleConnection(c);
+    }
+
+    pub fn handleConnection(self: *Server, c: *Client) void {
+        defer self.cleanupClient(c);
+        var read_buf: [64 * 1024]u8 = undefined;
+        var reader = c.stream.reader(self.io, &read_buf);
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        var out = resp.Out.init(self.gpa, 2);
+        defer out.deinit();
+
+        while (true) {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            const req_opt = resp.readRequest(&reader.interface, arena) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ProtocolError => {
+                    out.clear();
+                    out.proto = c.proto;
+                    out.err("ERR Protocol error") catch {};
+                    self.sendRaw(c, out.bytes());
+                    break;
+                },
+                else => break,
+            };
+            const args = req_opt orelse break;
+            if (args.len == 0) continue;
+
+            out.clear();
+            out.proto = c.proto;
+            self.mutex.lockUncancelable(self.io);
+            commands.dispatchLocked(self, c, args, &out);
+            const closing = c.closing;
+            self.mutex.unlock(self.io);
+            if (out.bytes().len > 0) self.sendRaw(c, out.bytes());
+            if (closing) break;
+            if (c.shutdown) {
+                // SHUTDOWN: reply has been flushed; terminate the process.
+                std.process.exit(0);
+            }
+        }
+    }
+};

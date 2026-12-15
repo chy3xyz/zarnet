@@ -1,0 +1,187 @@
+# Zarnet
+
+**Zarnet** 是 [Microsoft Garnet](https://github.com/microsoft/garnet) 的 **Zig 0.17.1** 重写版：一个兼容 Redis 协议（RESP2 / RESP3）的高性能内存缓存与键值存储服务器，单文件可执行程序，零第三方依赖。
+
+Zarnet 使用 Zig 0.17.1 标准库（`std.Io`、`std.Thread`、`std.Io.Mutex`、`std.StringHashMap` 等）从零实现，保留了 Garnet/Redis 客户端无需修改即可连接的特性。
+
+## 特性
+
+- **Redis 协议兼容**：RESP2 与 RESP3（`HELLO 2/3`、RESP3 空值 `_`、Map `%`、Double `,`），支持数组命令、内联命令（inline command）、管道（pipelining）与二进制安全键值。
+- **155 个命令**：字符串、通用键/过期、列表、哈希、集合、有序集合、发布订阅、事务（MULTI/EXEC/WATCH）、连接与运维命令。
+- **毫秒级过期**：`EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 支持 `NX/XX/GT/LT`，惰性淘汰过期键。
+- **AOF 持久化**：`--appendonly yes` 开启，追加式日志 + 启动回放，自动修正相对过期时间为绝对 `PEXPIREAT`，支持多 DB 回放，崩溃残留的半条记录会被截断。
+- **多客户端并发**：每连接一个线程，全局存储互斥锁保护数据一致性；发布订阅推送通过每客户端输出锁串行化。
+- **无外部依赖**：仅依赖 Zig 0.17.1 标准库，Linux / macOS / Windows 均可编译。
+
+## 构建
+
+需要 **Zig 0.17.1**。
+
+```bash
+# 调试构建
+zig build
+
+# 发布构建（推荐）
+zig build -Doptimize=ReleaseFast
+
+# 运行单元测试
+zig build test --summary all
+
+# 运行端到端集成测试（Python 3，仅标准库）
+python3 tests/integration.py
+```
+
+构建产物：`zig-out/bin/zarnet`。
+
+## 快速开始
+
+```bash
+# 前台启动，默认监听 127.0.0.1:6379
+./zig-out/bin/zarnet
+
+# 自定义端口、开启 AOF、设置密码
+./zig-out/bin/zarnet --port 6380 --bind 0.0.0.0 --dir ./data --appendonly yes --requirepass s3cret
+```
+
+使用任意 Redis 客户端连接（redis-cli、redis-py、ioredis、StackExchange.Redis 等）：
+
+```bash
+redis-cli -p 6379
+127.0.0.1:6379> PING
+PONG
+127.0.0.1:6379> SET greeting "hello zarnet"
+OK
+127.0.0.1:6379> GET greeting
+"hello zarnet"
+127.0.0.1:6379> ZADD board 100 alice 90 bob
+(integer) 2
+127.0.0.1:6379> ZREVRANGE board 0 -1 WITHSCORES
+1) "alice"
+2) "100"
+3) "bob"
+4) "90"
+```
+
+Python 原始 socket 示例：
+
+```python
+import socket
+s = socket.create_connection(("127.0.0.1", 6379))
+s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+print(s.recv(64))  # b'+OK\r\n'
+```
+
+## 命令行参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-p, --port <port>` | `6379` | TCP 监听端口 |
+| `-b, --bind <address>` | `127.0.0.1` | 绑定地址（IPv4 / IPv6 字面量） |
+| `--dir <path>` | `.` | AOF 工作目录 |
+| `--appendonly <yes\|no>` | `no` | 开启/关闭 AOF 持久化 |
+| `--appendfilename <name>` | `appendonly.aof` | AOF 文件名 |
+| `--requirepass <password>` | 无 | 启用 `AUTH` 认证 |
+| `--databases <n>` | `16` | 逻辑数据库数量（`SELECT 0..n-1`） |
+| `-v, --version` | | 打印版本 |
+| `-h, --help` | | 打印帮助 |
+
+运行时也可通过 `CONFIG GET/SET` 读取配置，`CONFIG SET requirepass` 可动态修改密码。
+
+## 命令列表（155 个）
+
+### 字符串（Strings）
+`GET` `SET`（NX/XX/GET/EX/PX/EXAT/PXAT/KEEPTTL） `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SUBSTR` `SETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` `SETBIT` `GETBIT` `BITCOUNT`
+
+### 通用键与过期（Keys）
+`DEL` `UNLINK` `EXISTS` `TOUCH` `TYPE` `KEYS` `SCAN`（MATCH/COUNT/TYPE） `RANDOMKEY` `RENAME` `RENAMENX` `COPY`（DB/REPLACE） `MOVE` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT`（NX/XX/GT/LT） `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` `SELECT`
+
+### 列表（Lists）
+`LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` `LSET` `LREM` `LTRIM` `LPOS`（RANK/COUNT/MAXLEN） `LMOVE` `RPOPLPUSH` `LINSERT`
+
+### 哈希（Hashes）
+`HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HGETALL` `HDEL` `HKEYS` `HVALS` `HLEN` `HEXISTS` `HSTRLEN` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN`
+
+### 集合（Sets）
+`SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SINTERCARD` `SSCAN`
+
+### 有序集合（Sorted Sets）
+`ZADD`（NX/XX/GT/LT/CH/INCR） `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK`（WITHSCORE） `ZRANGE`（BYSCORE/BYLEX/REV/LIMIT/WITHSCORES） `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZLEXCOUNT` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZUNIONSTORE` `ZINTERSTORE`（WEIGHTS/AGGREGATE） `ZRANDMEMBER` `ZSCAN`
+
+### 发布订阅（Pub/Sub）
+`SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB`（CHANNELS/NUMSUB/NUMPAT）
+
+### 事务（Transactions）
+`MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` —— 支持排队期错误触发 `EXECABORT`、执行期错误不影响其它命令、基于键版本号的乐观锁。
+
+### 连接与服务器（Connection / Server）
+`PING` `ECHO` `QUIT` `AUTH` `HELLO` `RESET` `CLIENT`（SETNAME/GETNAME/ID/INFO/LIST/SETINFO/GETREDIR/NO-EVICT/NO-TOUCH/REPLY） `CONFIG`（GET/SET/RESETSTAT/REWRITE） `INFO` `COMMAND`（COUNT/LIST/INFO/DOCS） `TIME` `SAVE` `BGSAVE` `LASTSAVE` `SHUTDOWN` `DEBUG` `MEMORY`（USAGE/DOCTOR/PURGE/STATS） `OBJECT`（ENCODING/REFCOUNT/IDLETIME/FREQ） `ROLE` `WAIT` `LOLWUT`
+
+## 架构速览
+
+```
+                +----------------------------------------------+
+   TCP clients  |  main.zig    accept loop -> thread/client    |
+                +----------------------+-----------------------+
+                                       v
+                +----------------------------------------------+
+                |  server.zig  Server / Client / PubSub / AOF  |
+                |  std.Io.Mutex global store lock              |
+                +----------------------+-----------------------+
+                                       v
+                +----------------------------------------------+
+                |  commands.zig  validation -> MULTI/EXEC ->   |
+                |  handler chain -> stats -> AOF logging       |
+                +----------------------+-----------------------+
+                                       v
+                +----------------------------------------------+
+                |  cmd_*.zig  string / key / list / hash /     |
+                |  set / zset / pubsub / server handlers       |
+                +----------------------+-----------------------+
+                                       v
+                +----------------------------------------------+
+                |  store.zig  Store -> [Database] -> Entry     |
+                |  string | list | set | hash | zset + expiry  |
+                +----------------------------------------------+
+```
+
+- **请求生命周期**：每连接线程使用 `std.Io.net.Stream.Reader` 读取并解析 RESP 请求（请求级 Arena 重置，零碎片累积）→ 加锁 → 校验命令表（`specs.zig`）与参数个数 → 鉴权/订阅模式限制 → 事务排队或执行 → 写入内存回复缓冲区 → 解锁 → 通过连接自己的写缓冲发送。
+- **存储**：16 个逻辑 DB（可配置），每个 DB 为 `StringHashMap(Entry)`；`Entry` 包含类型化 `Value` 与可选毫秒过期时间。所有键、值、集合元素都有明确所有权，`deinit` 递归释放。
+- **事务**：`WATCH` 记录每个键在 `Database.versions` 中的版本号；任何写命令通过 `bumpVersion` 递增；`EXEC` 时版本不一致则返回空数组并放弃执行。
+- **发布订阅**：`Server.pubsub_channels` / `pubsub_patterns` 维护频道/模式到客户端列表的映射；`PUBLISH` 在全局锁内直接向订阅者 socket 写入消息（获取订阅者 `out_mu`，加锁顺序固定为 `server.mutex -> client.out_mu`，不会死锁）。
+- **持久化**：写命令在成功后追加到 AOF；相对时间命令（`SET EX/PX`、`SETEX`、`EXPIRE` 等）转换为规范的 `SET` + `PEXPIREAT` 记录，`SPOP` 转换为 `SREM` 记录，多 DB 写入前自动插入 `SELECT`。启动时完整回放并截断损坏的尾部记录。
+
+更详细的设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 测试
+
+- `zig build test`：11 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、数据结构克隆、命令表唯一性等）。
+- `python3 tests/integration.py`：15 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复、8 线程并发 INCR 等。当前结果：**15 passed, 0 failed**。
+
+## 性能
+
+`bench/bench.py` 使用 100 条命令管道、64 字节值进行单连接回环压测（Apple Silicon，ReleaseFast 构建，示例数据）：
+
+```bash
+./zig-out/bin/zarnet --port 6379 &
+python3 bench/bench.py 6379 50000
+# SET: 50000 ops in 0.082s = 609725 ops/sec (pipeline=100)
+# GET: 50000 ops in 0.063s = 788345 ops/sec (pipeline=100)
+```
+
+吞吐取决于机器与客户端管道深度，建议在自己的环境实测。
+
+## 与 Garnet 的关系 / 当前范围
+
+Zarnet 是行为与目标层面的独立重写：参考了 Garnet 作为 Redis 兼容缓存存储的定位、命令语义和模块划分，但全部代码使用 Zig 0.17.1 编写，未复制 Garnet 的 C# 源码。
+
+当前版本聚焦**单机 Redis 兼容核心**，以下 Garnet 高级能力尚未实现（路线图）：
+
+- 集群分片 / slot 迁移、Garnet 特有的键迁移与复制（replication）
+- TLS、ACL 用户系统、Lua 脚本（EVAL）、Redis Streams、HyperLogLog、GEO
+- RDB 快照、AOF 重写（BGREWRITEAOF）、多线程 IO 与锁分片
+- 内存上限淘汰策略（maxmemory-policy 目前仅返回配置值）
+- 有序集合为「哈希表 + 查询时排序」，适合中等规模数据；超大规模场景可替换为跳表实现
+
+## 许可证
+
+[MIT](LICENSE)。Garnet 本身同样采用 MIT 许可证，版权归属与许可声明见 [NOTICE](NOTICE)。

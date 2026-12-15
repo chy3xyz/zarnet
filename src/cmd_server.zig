@@ -1,0 +1,620 @@
+//! Connection, server administration and introspection commands.
+
+const std = @import("std");
+const c = @import("cmd_common.zig");
+const specs = @import("specs.zig");
+const store = @import("store.zig");
+const util = @import("util.zig");
+
+const Server = c.Server;
+const Client = c.Client;
+const Out = c.Out;
+const Allocator = c.Allocator;
+
+fn upperCopy(buf: []u8, s: []const u8) []const u8 {
+    if (s.len > buf.len) return s;
+    for (s, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
+    return buf[0..s.len];
+}
+
+fn percentEncode(alloc: Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (s) |ch| {
+        if (ch <= 32 or ch == '%' or ch >= 127) {
+            try out.print(alloc, "%{X:0>2}", .{ch});
+        } else {
+            try out.append(alloc, ch);
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn writeCommandInfo(out: *Out, spec: *const specs.Spec) !void {
+    try out.arrayLen(6);
+    try out.bulk(spec.name);
+    try out.int(spec.arity);
+    var count: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, spec.flags, ' ');
+    while (it.next()) |_| count += 1;
+    try out.arrayLen(count);
+    var it2 = std.mem.tokenizeScalar(u8, spec.flags, ' ');
+    while (it2.next()) |flag| try out.simple(flag);
+    try out.int(0);
+    try out.int(0);
+    try out.int(0);
+}
+
+fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Client, section_filter: ?[]const u8) !void {
+    const now = c.nowMs(srv);
+    const uptime_ms = now - srv.start_ms;
+    const uptime_s = @divFloor(uptime_ms, 1000);
+    const want = struct {
+        fn f(filter: ?[]const u8, name: []const u8) bool {
+            const flt = filter orelse return true;
+            if (c.eqi(flt, "all") or c.eqi(flt, "default") or c.eqi(flt, "everything")) return true;
+            return c.eqi(flt, name);
+        }
+    }.f;
+    if (want(section_filter, "Server")) {
+        try buf.print(alloc, "# Server\r\n", .{});
+        try buf.print(alloc, "redis_version:7.2.0\r\n", .{});
+        try buf.print(alloc, "zarnet_version:0.1.0\r\n", .{});
+        try buf.print(alloc, "redis_mode:standalone\r\n", .{});
+        try buf.print(alloc, "arch_bits:{d}\r\n", .{@bitSizeOf(usize)});
+        try buf.print(alloc, "process_id:{d}\r\n", .{std.c.getpid()});
+        try buf.print(alloc, "tcp_port:{d}\r\n", .{srv.cfg.port});
+        try buf.print(alloc, "uptime_in_seconds:{d}\r\n", .{uptime_s});
+        try buf.print(alloc, "uptime_in_days:{d}\r\n", .{@divFloor(uptime_s, 86400)});
+        try buf.print(alloc, "os:Zig {s}\r\n", .{@tagName(@import("builtin").os.tag)});
+    }
+    if (want(section_filter, "Clients")) {
+        try buf.print(alloc, "# Clients\r\n", .{});
+        try buf.print(alloc, "connected_clients:{d}\r\n", .{srv.clients.items.len});
+        try buf.print(alloc, "blocked_clients:0\r\n", .{});
+    }
+    if (want(section_filter, "Memory")) {
+        try buf.print(alloc, "# Memory\r\n", .{});
+        try buf.print(alloc, "used_memory:0\r\n", .{});
+        try buf.print(alloc, "maxmemory:0\r\n", .{});
+        try buf.print(alloc, "maxmemory_policy:noeviction\r\n", .{});
+    }
+    if (want(section_filter, "Persistence")) {
+        try buf.print(alloc, "# Persistence\r\n", .{});
+        try buf.print(alloc, "loading:0\r\n", .{});
+        try buf.print(alloc, "rdb_changes_since_last_save:0\r\n", .{});
+        try buf.print(alloc, "rdb_bgsave_in_progress:0\r\n", .{});
+        try buf.print(alloc, "rdb_last_save_time:{d}\r\n", .{@divFloor(srv.lastsave_ms, 1000)});
+        try buf.print(alloc, "aof_enabled:{d}\r\n", .{if (srv.cfg.appendonly) @as(u8, 1) else @as(u8, 0)});
+        try buf.print(alloc, "aof_rewrite_in_progress:0\r\n", .{});
+        try buf.print(alloc, "aof_last_bgrewrite_status:ok\r\n", .{});
+        try buf.print(alloc, "aof_last_write_status:ok\r\n", .{});
+    }
+    if (want(section_filter, "Stats")) {
+        try buf.print(alloc, "# Stats\r\n", .{});
+        try buf.print(alloc, "total_connections_received:{d}\r\n", .{srv.connections_received});
+        try buf.print(alloc, "total_commands_processed:{d}\r\n", .{srv.commands_processed});
+        try buf.print(alloc, "expired_keys:{d}\r\n", .{srv.expired_keys});
+        try buf.print(alloc, "keyspace_hits:{d}\r\n", .{srv.keyspace_hits});
+        try buf.print(alloc, "keyspace_misses:{d}\r\n", .{srv.keyspace_misses});
+        try buf.print(alloc, "rejected_connections:0\r\n", .{});
+        try buf.print(alloc, "pubsub_channels:{d}\r\n", .{srv.pubsub_channels.count()});
+        try buf.print(alloc, "pubsub_patterns:{d}\r\n", .{srv.pubsub_patterns.count()});
+    }
+    if (want(section_filter, "Replication")) {
+        try buf.print(alloc, "# Replication\r\n", .{});
+        try buf.print(alloc, "role:master\r\n", .{});
+        try buf.print(alloc, "connected_slaves:0\r\n", .{});
+        try buf.print(alloc, "master_repl_offset:0\r\n", .{});
+    }
+    if (want(section_filter, "CPU")) {
+        try buf.print(alloc, "# CPU\r\n", .{});
+        try buf.print(alloc, "used_cpu_sys:0.000000\r\n", .{});
+        try buf.print(alloc, "used_cpu_user:0.000000\r\n", .{});
+    }
+    if (want(section_filter, "Keyspace")) {
+        try buf.print(alloc, "# Keyspace\r\n", .{});
+        var idx: usize = 0;
+        while (idx < srv.store.dbCount()) : (idx += 1) {
+            const db = srv.store.db(@intCast(idx));
+            const live = db.liveCount(now);
+            if (live == 0) continue;
+            var expires: usize = 0;
+            var it = db.entries.iterator();
+            while (it.next()) |e| {
+                if (!e.value_ptr.isExpired(now) and e.value_ptr.expire_at != null) expires += 1;
+            }
+            try buf.print(alloc, "db{d}:keys={d},expires={d},avg_ttl=0\r\n", .{ idx, live, expires });
+        }
+    }
+    _ = cl;
+}
+
+fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
+    if (c.eqi(key, "port")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.port});
+    if (c.eqi(key, "bind")) return try alloc.dupe(u8, srv.cfg.bind);
+    if (c.eqi(key, "dir")) return try alloc.dupe(u8, srv.cfg.dir);
+    if (c.eqi(key, "databases")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.databases});
+    if (c.eqi(key, "appendonly")) return try alloc.dupe(u8, if (srv.cfg.appendonly) "yes" else "no");
+    if (c.eqi(key, "appendfilename")) return try alloc.dupe(u8, srv.cfg.appendfilename);
+    if (c.eqi(key, "requirepass")) return try alloc.dupe(u8, srv.requirepass orelse "");
+    if (c.eqi(key, "maxmemory")) return try alloc.dupe(u8, "0");
+    if (c.eqi(key, "maxmemory-policy")) return try alloc.dupe(u8, "noeviction");
+    if (c.eqi(key, "timeout")) return try alloc.dupe(u8, "0");
+    if (c.eqi(key, "save")) return try alloc.dupe(u8, "");
+    if (c.eqi(key, "appendfsync")) return try alloc.dupe(u8, "everysec");
+    return null;
+}
+
+pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []const u8, out: *Out) !bool {
+    if (c.eqi(cmd, "PING")) {
+        if (args.len > 2) {
+            try out.err("ERR wrong number of arguments for 'ping' command");
+            return true;
+        }
+        if (cl.isInPubSub() and cl.proto < 3) {
+            try out.arrayLen(2);
+            try out.bulk("pong");
+            try out.bulk(if (args.len == 2) args[1] else "");
+            return true;
+        }
+        if (args.len == 2) try out.bulk(args[1]) else try out.simple("PONG");
+        return true;
+    }
+
+    if (c.eqi(cmd, "ECHO")) {
+        try out.bulk(args[1]);
+        return true;
+    }
+
+    if (c.eqi(cmd, "QUIT")) {
+        try out.ok();
+        cl.closing = true;
+        return true;
+    }
+
+    if (c.eqi(cmd, "AUTH")) {
+        const pass = if (args.len == 2) args[1] else blk: {
+            if (!c.eqi(args[1], "default")) {
+                try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+                return true;
+            }
+            break :blk args[2];
+        };
+        if (args.len > 3) {
+            try out.err("ERR wrong number of arguments for 'auth' command");
+            return true;
+        }
+        const required = srv.requirepass orelse {
+            try out.err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?");
+            return true;
+        };
+        if (std.mem.eql(u8, pass, required)) {
+            cl.authed = true;
+            try out.ok();
+        } else {
+            try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+        }
+        return true;
+    }
+
+    if (c.eqi(cmd, "HELLO")) {
+        var new_proto: u8 = cl.proto;
+        var auth_user: ?[]const u8 = null;
+        var auth_pass: ?[]const u8 = null;
+        var setname: ?[]const u8 = null;
+        var i: usize = 1;
+        if (i < args.len) {
+            const p = util.parseInt(args[i]) catch {
+                try out.err("NOPROTO unsupported protocol version");
+                return true;
+            };
+            if (p != 2 and p != 3) {
+                try out.err("NOPROTO unsupported protocol version");
+                return true;
+            }
+            new_proto = @intCast(p);
+            i += 1;
+        }
+        while (i < args.len) {
+            if (c.eqi(args[i], "AUTH") and i + 2 < args.len) {
+                auth_user = args[i + 1];
+                auth_pass = args[i + 2];
+                i += 3;
+            } else if (c.eqi(args[i], "SETNAME") and i + 1 < args.len) {
+                setname = args[i + 1];
+                i += 2;
+            } else {
+                try out.errFmt("ERR Syntax error in HELLO option '{s}'", .{args[i]});
+                return true;
+            }
+        }
+        if (auth_pass) |ap| {
+            const ok = if (srv.requirepass) |req| blk: {
+                if (auth_user) |u| {
+                    if (!c.eqi(u, "default")) break :blk false;
+                }
+                break :blk std.mem.eql(u8, ap, req);
+            } else blk: {
+                // No password configured: AUTH must fail per Redis.
+                break :blk false;
+            };
+            if (!ok) {
+                try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+                return true;
+            }
+            cl.authed = true;
+        }
+        if (!cl.authed) {
+            try out.err("NOAUTH HELLO must be called with the client already authenticated, otherwise the AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
+            return true;
+        }
+        if (setname) |n| {
+            const copy = try srv.gpa.dupe(u8, n);
+            if (cl.name) |old| srv.gpa.free(old);
+            cl.name = copy;
+        }
+        cl.proto = new_proto;
+        out.proto = new_proto;
+        try out.mapLen(7);
+        try out.bulk("server");
+        try out.bulk("redis");
+        try out.bulk("version");
+        try out.bulk("7.2.0");
+        try out.bulk("proto");
+        try out.int(new_proto);
+        try out.bulk("id");
+        try out.int(@intCast(cl.id));
+        try out.bulk("mode");
+        try out.bulk("standalone");
+        try out.bulk("role");
+        try out.bulk("master");
+        try out.bulk("modules");
+        try out.arrayLen(0);
+        return true;
+    }
+
+    if (c.eqi(cmd, "RESET")) {
+        // Discard transaction state.
+        for (cl.multi_queue.items) |q| {
+            for (q.args) |a| srv.gpa.free(a);
+            srv.gpa.free(q.args);
+        }
+        cl.multi_queue.clearRetainingCapacity();
+        cl.in_multi = false;
+        cl.multi_error = false;
+        for (cl.watched.items) |w| srv.gpa.free(w.key);
+        cl.watched.clearRetainingCapacity();
+        while (cl.sub_channels.items.len > 0) {
+            const name = try srv.gpa.dupe(u8, cl.sub_channels.items[0]);
+            defer srv.gpa.free(name);
+            _ = srv.pubsubUnsubscribe(cl, name);
+        }
+        while (cl.sub_patterns.items.len > 0) {
+            const name = try srv.gpa.dupe(u8, cl.sub_patterns.items[0]);
+            defer srv.gpa.free(name);
+            _ = srv.pubsubPunsubscribe(cl, name);
+        }
+        if (cl.name) |n| {
+            srv.gpa.free(n);
+            cl.name = null;
+        }
+        cl.db = 0;
+        cl.proto = 2;
+        cl.authed = srv.requirepass == null;
+        try out.simple("RESET");
+        return true;
+    }
+
+    if (c.eqi(cmd, "CLIENT")) {
+        const sub = args[1];
+        if (c.eqi(sub, "SETNAME") and args.len == 3) {
+            const copy = try srv.gpa.dupe(u8, args[2]);
+            if (cl.name) |old| srv.gpa.free(old);
+            cl.name = copy;
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "GETNAME") and args.len == 2) {
+            if (cl.name) |n| try out.bulk(n) else try out.nil();
+            return true;
+        }
+        if (c.eqi(sub, "ID") and args.len == 2) {
+            try out.int(@intCast(cl.id));
+            return true;
+        }
+        if (c.eqi(sub, "INFO") and args.len == 2) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(srv.gpa);
+            try buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} cmd={s} lib-name= lib-ver=\n", .{
+                cl.id,
+                cl.name orelse "",
+                cl.db,
+                cl.sub_channels.items.len,
+                cl.sub_patterns.items.len,
+                if (cl.in_multi) @as(i64, @intCast(cl.multi_queue.items.len)) else @as(i64, -1),
+                cl.proto,
+                cl.last_cmd orelse "",
+            });
+            try out.bulk(buf.items);
+            return true;
+        }
+        if (c.eqi(sub, "LIST")) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(srv.gpa);
+            const now = c.nowMs(srv);
+            for (srv.clients.items) |other| {
+                try buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} age={d} cmd={s}\n", .{
+                    other.id,
+                    other.name orelse "",
+                    other.db,
+                    other.sub_channels.items.len,
+                    other.sub_patterns.items.len,
+                    if (other.in_multi) @as(i64, @intCast(other.multi_queue.items.len)) else @as(i64, -1),
+                    other.proto,
+                    @divFloor(now - other.connected_at_ms, 1000),
+                    other.last_cmd orelse "",
+                });
+            }
+            try out.bulk(buf.items);
+            return true;
+        }
+        if (c.eqi(sub, "SETINFO") and args.len == 4) {
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "GETREDIR") and args.len == 2) {
+            try out.int(-1);
+            return true;
+        }
+        if ((c.eqi(sub, "NO-EVICT") or c.eqi(sub, "NO-TOUCH")) and args.len == 3) {
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "REPLY") and args.len == 3) {
+            if (c.eqi(args[2], "ON")) {
+                try out.ok();
+            } else if (c.eqi(args[2], "OFF")) {
+                // Not supported precisely; still report OK without suppressing.
+                try out.ok();
+            } else try c.syntaxErr(out);
+            return true;
+        }
+        try out.errFmt("ERR Unknown CLIENT subcommand or wrong number of arguments for '{s}'", .{sub});
+        return true;
+    }
+
+    if (c.eqi(cmd, "CONFIG")) {
+        const sub = args[1];
+        if (c.eqi(sub, "GET") and args.len == 3) {
+            const patterns = args[2..];
+            const ConfigPair = struct { key: []const u8, value: []u8 };
+            var pairs: std.ArrayList(ConfigPair) = .empty;
+            defer {
+                for (pairs.items) |p| srv.gpa.free(p.value);
+                pairs.deinit(srv.gpa);
+            }
+            const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
+            for (all_keys) |k| {
+                var matched = false;
+                for (patterns) |p| {
+                    if (util.globMatch(p, k)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+                if (try configGetPair(srv, srv.gpa, k)) |v| {
+                    try pairs.append(srv.gpa, .{ .key = k, .value = v });
+                }
+            }
+            try out.mapLen(pairs.items.len);
+            for (pairs.items) |p| {
+                try out.bulk(p.key);
+                try out.bulk(p.value);
+            }
+            return true;
+        }
+        if (c.eqi(sub, "SET") and args.len == 4) {
+            const param = args[2];
+            const value = args[3];
+            if (c.eqi(param, "requirepass")) {
+                var new_pass: ?[]u8 = null;
+                if (value.len > 0) new_pass = try srv.gpa.dupe(u8, value);
+                if (srv.requirepass) |old| srv.gpa.free(old);
+                srv.requirepass = new_pass;
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(param, "maxmemory") or c.eqi(param, "timeout") or c.eqi(param, "save") or c.eqi(param, "appendfsync") or c.eqi(param, "maxmemory-policy")) {
+                try out.ok();
+                return true;
+            }
+            try out.errFmt("ERR Unsupported CONFIG parameter: {s}", .{param});
+            return true;
+        }
+        if (c.eqi(sub, "RESETSTAT") and args.len == 2) {
+            srv.commands_processed = 0;
+            srv.connections_received = 0;
+            srv.keyspace_hits = 0;
+            srv.keyspace_misses = 0;
+            srv.expired_keys = 0;
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "REWRITE") and args.len == 2) {
+            try out.ok();
+            return true;
+        }
+        try out.errFmt("ERR Unknown CONFIG subcommand or wrong number of arguments for '{s}'", .{sub});
+        return true;
+    }
+
+    if (c.eqi(cmd, "INFO")) {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(srv.gpa);
+        const filter: ?[]const u8 = if (args.len >= 2) args[1] else null;
+        try infoAppend(&buf, srv.gpa, srv, cl, filter);
+        try out.bulk(buf.items);
+        return true;
+    }
+
+    if (c.eqi(cmd, "COMMAND")) {
+        if (args.len >= 2) {
+            const sub = args[1];
+            if (c.eqi(sub, "COUNT") and args.len == 2) {
+                try out.int(@intCast(specs.count()));
+                return true;
+            }
+            if (c.eqi(sub, "LIST") and args.len == 2) {
+                try out.arrayLen(specs.count());
+                for (specs.specs) |s| try out.bulk(s.name);
+                return true;
+            }
+            if (c.eqi(sub, "INFO")) {
+                try out.arrayLen(args.len - 2);
+                for (args[2..]) |name| {
+                    var buf: [64]u8 = undefined;
+                    const up = upperCopy(&buf, name);
+                    if (specs.find(up)) |s| {
+                        try writeCommandInfo(out, s);
+                    } else try out.nilArray();
+                }
+                return true;
+            }
+            if (c.eqi(sub, "DOCS")) {
+                try out.mapLen(0);
+                return true;
+            }
+            try out.errFmt("ERR Unknown COMMAND subcommand '{s}'", .{sub});
+            return true;
+        }
+        try out.arrayLen(specs.count());
+        for (&specs.specs) |*s| try writeCommandInfo(out, s);
+        return true;
+    }
+
+    if (c.eqi(cmd, "TIME")) {
+        const now = c.nowMs(srv);
+        const secs = @divFloor(now, 1000);
+        const micros = @mod(now, 1000) * 1000;
+        try out.arrayLen(2);
+        try out.bulkFmt("{d}", .{secs});
+        try out.bulkFmt("{d}", .{micros});
+        return true;
+    }
+
+    if (c.eqi(cmd, "SAVE")) {
+        srv.lastsave_ms = c.nowMs(srv);
+        try out.ok();
+        return true;
+    }
+
+    if (c.eqi(cmd, "BGSAVE")) {
+        srv.lastsave_ms = c.nowMs(srv);
+        try out.simple("Background saving started");
+        return true;
+    }
+
+    if (c.eqi(cmd, "LASTSAVE")) {
+        try out.int(@divFloor(srv.lastsave_ms, 1000));
+        return true;
+    }
+
+    if (c.eqi(cmd, "SHUTDOWN")) {
+        if (args.len >= 2 and c.eqi(args[1], "ABORT")) {
+            try out.err("ERR No shutdown in progress");
+            return true;
+        }
+        cl.shutdown = true;
+        try out.ok();
+        return true;
+    }
+
+    if (c.eqi(cmd, "DEBUG")) {
+        try out.ok();
+        return true;
+    }
+
+    if (c.eqi(cmd, "MEMORY")) {
+        const sub = args[1];
+        if (c.eqi(sub, "USAGE") and args.len >= 3) {
+            const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                try out.nil();
+                return true;
+            };
+            var size: i64 = 64;
+            switch (e.value) {
+                .string => |s| size += @intCast(s.len),
+                .list => |*l| for (l.items) |item| {
+                    size += @intCast(item.len + 16);
+                },
+                .set => |*m| size += @intCast(m.count() * 32),
+                .hash => |*m| {
+                    var it = m.iterator();
+                    while (it.next()) |kv| size += @intCast(kv.key_ptr.len + kv.value_ptr.len + 32);
+                },
+                .zset => |*z| size += @intCast(z.count() * 48),
+            }
+            try out.int(size);
+            return true;
+        }
+        if (c.eqi(sub, "DOCTOR")) {
+            try out.bulk("Sam, I have no memory problems");
+            return true;
+        }
+        if (c.eqi(sub, "PURGE")) {
+            try out.ok();
+            return true;
+        }
+        if (c.eqi(sub, "STATS")) {
+            try out.mapLen(0);
+            return true;
+        }
+        try out.errFmt("ERR Unknown MEMORY subcommand '{s}'", .{sub});
+        return true;
+    }
+
+    if (c.eqi(cmd, "OBJECT")) {
+        const sub = args[1];
+        if ((c.eqi(sub, "ENCODING") or c.eqi(sub, "REFCOUNT") or c.eqi(sub, "IDLETIME") or c.eqi(sub, "FREQ")) and args.len == 3) {
+            const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                try out.err("ERR no such key");
+                return true;
+            };
+            if (c.eqi(sub, "ENCODING")) {
+                const enc = switch (e.value) {
+                    .string => "raw",
+                    .list => "quicklist",
+                    .set => "hashtable",
+                    .hash => "hashtable",
+                    .zset => "skiplist",
+                };
+                try out.bulk(enc);
+            } else try out.int(1);
+            return true;
+        }
+        try out.errFmt("ERR Unknown OBJECT subcommand '{s}'", .{sub});
+        return true;
+    }
+
+    if (c.eqi(cmd, "ROLE")) {
+        try out.arrayLen(3);
+        try out.bulk("master");
+        try out.int(0);
+        try out.arrayLen(0);
+        return true;
+    }
+
+    if (c.eqi(cmd, "WAIT")) {
+        try out.int(0);
+        return true;
+    }
+
+    if (c.eqi(cmd, "LOLWUT")) {
+        try out.bulk("Zarnet 0.1.0 (Zig rewrite of Garnet)");
+        return true;
+    }
+
+    return false;
+}

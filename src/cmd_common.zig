@@ -1,0 +1,122 @@
+//! Shared helpers for command handler modules.
+
+const std = @import("std");
+const server = @import("server.zig");
+const store = @import("store.zig");
+const resp = @import("resp.zig");
+const util = @import("util.zig");
+
+pub const Allocator = std.mem.Allocator;
+pub const Server = server.Server;
+pub const Client = server.Client;
+pub const Out = resp.Out;
+
+pub const msg_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";
+pub const msg_integer = "ERR value is not an integer or out of range";
+pub const msg_float = "ERR value is not a valid float";
+pub const msg_syntax = "ERR syntax error";
+
+pub fn wrongType(out: *Out) !void {
+    try out.err(msg_wrongtype);
+}
+pub fn integerErr(out: *Out) !void {
+    try out.err(msg_integer);
+}
+pub fn floatErr(out: *Out) !void {
+    try out.err(msg_float);
+}
+pub fn syntaxErr(out: *Out) !void {
+    try out.err(msg_syntax);
+}
+
+pub fn eqi(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+pub fn dbOf(srv: *Server, c: *Client) *store.Database {
+    return srv.store.db(c.db);
+}
+
+pub fn nowMs(srv: *Server) i64 {
+    return Server.nowMs(srv.io);
+}
+
+/// Convert seconds to milliseconds with overflow checking.
+pub fn secsToMs(s: []const u8) error{ InvalidInteger, Overflow }!i64 {
+    const v = try util.parseInt(s);
+    return std.math.mul(i64, v, 1000) catch error.Overflow;
+}
+
+/// Parse a TTL argument for SET/SETEX; returns error when <= 0.
+pub fn parseTtlMs(s: []const u8, as_seconds: bool, now: i64) error{ InvalidInteger, Overflow, InvalidTtl }!i64 {
+    const v = try util.parseInt(s);
+    if (v <= 0) return error.InvalidTtl;
+    if (as_seconds) {
+        const ms = std.math.mul(i64, v, 1000) catch return error.Overflow;
+        return std.math.add(i64, now, ms) catch return error.Overflow;
+    }
+    return std.math.add(i64, now, v) catch return error.Overflow;
+}
+
+pub fn parseAbsMs(s: []const u8, as_seconds: bool) error{ InvalidInteger, Overflow }!i64 {
+    const v = try util.parseInt(s);
+    if (as_seconds) return std.math.mul(i64, v, 1000) catch error.Overflow;
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Sorted-set ordering helpers
+// ---------------------------------------------------------------------------
+
+pub const ZEntry = struct {
+    member: []const u8,
+    score: f64,
+};
+
+fn zLess(_: void, a: ZEntry, b: ZEntry) bool {
+    if (a.score < b.score) return true;
+    if (a.score > b.score) return false;
+    return std.mem.order(u8, a.member, b.member) == .lt;
+}
+
+/// Collect all members of a sorted set ordered ascending by (score, member).
+/// Caller owns the returned slice (members point into the zset).
+pub fn collectSorted(alloc: Allocator, scores: *const std.StringHashMap(f64)) ![]ZEntry {
+    var list: std.ArrayList(ZEntry) = .empty;
+    errdefer list.deinit(alloc);
+    var it = scores.iterator();
+    while (it.next()) |e| {
+        try list.append(alloc, .{ .member = e.key_ptr.*, .score = e.value_ptr.* });
+    }
+    const slice = try list.toOwnedSlice(alloc);
+    std.mem.sort(ZEntry, slice, {}, zLess);
+    return slice;
+}
+
+pub fn isFinite(f: f64) bool {
+    return !std.math.isNan(f) and !std.math.isInf(f);
+}
+
+// ---------------------------------------------------------------------------
+// Random helpers (uses the OS-backed Io CSPRNG)
+// ---------------------------------------------------------------------------
+
+pub fn randomBelow(srv: *Server, n: usize) usize {
+    if (n <= 1) return 0;
+    var buf: [8]u8 = undefined;
+    std.Io.random(srv.io, &buf);
+    const v = std.mem.readInt(u64, &buf, .big);
+    return @intCast(v % n);
+}
+
+/// Shuffle a slice in place using the Io random source.
+pub fn shuffle(srv: *Server, comptime T: type, items: []T) void {
+    if (items.len < 2) return;
+    var i: usize = items.len - 1;
+    while (i > 0) : (i -= 1) {
+        const j = randomBelow(srv, i + 1);
+        const tmp = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+    }
+}

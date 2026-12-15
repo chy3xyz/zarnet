@@ -1,0 +1,1140 @@
+#!/usr/bin/env python3
+"""End-to-end integration tests for Zarnet using only the Python stdlib.
+
+The script starts a freshly built zig-out/bin/zarnet server on an ephemeral
+port, drives it over raw RESP2/RESP3 sockets, and also exercises AOF restart
+and authentication.
+"""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "zig-out", "bin", "zarnet")
+
+
+class RespError(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, port, timeout=5.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.f = self.sock.makefile("rb")
+
+    def close(self):
+        try:
+            self.f.close()
+        finally:
+            self.sock.close()
+
+    @staticmethod
+    def encode(args):
+        out = [b"*%d\r\n" % len(args)]
+        for a in args:
+            if isinstance(a, str):
+                a = a.encode()
+            elif isinstance(a, int):
+                a = str(a).encode()
+            out.append(b"$%d\r\n" % len(a))
+            out.append(a)
+            out.append(b"\r\n")
+        return b"".join(out)
+
+    def send_raw(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        self.sock.sendall(data)
+
+    def send(self, *args):
+        self.sock.sendall(self.encode(args))
+
+    def read_line(self):
+        line = self.f.readline()
+        if not line:
+            raise ConnectionError("connection closed")
+        if not line.endswith(b"\r\n"):
+            raise ValueError("bad line: %r" % line)
+        return line[:-2]
+
+    def read_reply(self, raise_error=True):
+        line = self.read_line()
+        t = line[:1]
+        rest = line[1:]
+        if t == b"+":
+            return rest.decode("utf-8", "replace")
+        if t == b"-":
+            err = RespError(rest.decode("utf-8", "replace"))
+            if raise_error:
+                raise err
+            return err
+        if t == b":":
+            return int(rest)
+        if t == b"$":
+            n = int(rest)
+            if n == -1:
+                return None
+            data = self.f.read(n)
+            crlf = self.f.read(2)
+            if len(data) != n or crlf != b"\r\n":
+                raise ValueError("bad bulk")
+            return data
+        if t == b"*":
+            n = int(rest)
+            if n == -1:
+                return None
+            return [self.read_reply(False) for _ in range(n)]
+        if t == b"%":
+            n = int(rest)
+            d = {}
+            for _ in range(n):
+                k = self.read_reply(False)
+                v = self.read_reply(False)
+                d[k if not isinstance(k, bytes) else k.decode()] = v
+            return d
+        if t == b"_":
+            return None
+        if t == b",":
+            return float(rest)
+        raise ValueError("unknown reply type: %r" % line)
+
+    def cmd(self, *args):
+        self.send(*args)
+        return self.read_reply()
+
+
+def wait_port(port, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class ServerProc:
+    def __init__(self, workdir, extra=None):
+        self.port = free_port()
+        cmd = [BIN, "--port", str(self.port), "--bind", "127.0.0.1", "--dir", workdir]
+        if extra:
+            cmd += extra
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if not wait_port(self.port):
+            err = self.proc.stderr.read().decode(errors="replace") if self.proc.stderr else ""
+            raise RuntimeError("server did not start: " + err)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if self.proc.stderr:
+            self.proc.stderr.close()
+
+
+FAILURES = []
+PASSED = 0
+
+
+def run_test(name, fn):
+    global PASSED
+    try:
+        fn()
+        PASSED += 1
+        print("ok   -", name)
+    except Exception as e:
+        FAILURES.append((name, e))
+        print("FAIL -", name, ":", repr(e))
+
+
+def eq(actual, expected, msg=""):
+    if actual != expected:
+        raise AssertionError("%r != %r %s" % (actual, expected, msg))
+
+
+def expect_err(fn, contains=None):
+    try:
+        fn()
+    except RespError as e:
+        if contains and contains.lower() not in str(e).lower():
+            raise AssertionError("error %r does not contain %r" % (str(e), contains))
+        return str(e)
+    raise AssertionError("expected RespError")
+
+
+def sc(c, *args):
+    return c.cmd(*args)
+
+
+def b(x):
+    return x if isinstance(x, bytes) else str(x).encode()
+
+
+def s(x):
+    if isinstance(x, bytes):
+        return x.decode()
+    return x
+
+
+# ---------------------------------------------------------------------------
+# Test groups
+# ---------------------------------------------------------------------------
+
+def test_basic_connection(port):
+    c = Client(port)
+    eq(c.cmd("PING"), "PONG")
+    eq(c.cmd("PING", "hello"), b"hello")
+    eq(c.cmd("ECHO", "abc"), b"abc")
+    eq(c.cmd("QUIT"), "OK")
+    c.close()
+    # Inline commands and binary safety.
+    c = Client(port)
+    c.send_raw("PING\r\n")
+    eq(c.read_reply(), "PONG")
+    c.send_raw('SET inline-key "hello world"\r\n')
+    eq(c.read_reply(), "OK")
+    eq(c.cmd("GET", "inline-key"), b"hello world")
+    binval = b"\x00\x01\r\n\xff binary"
+    eq(c.cmd("SET", "bin", binval), "OK")
+    eq(c.cmd("GET", "bin"), binval)
+    # Pipelining.
+    c.send_raw(Client.encode(["SET", "pipe", "1"]) + Client.encode(["INCR", "pipe"]) + Client.encode(["GET", "pipe"]))
+    eq(c.read_reply(), "OK")
+    eq(c.read_reply(), 2)
+    eq(c.read_reply(), b"2")
+    eq(c.cmd("DEL", "inline-key", "bin", "pipe"), 3)
+    c.close()
+
+
+def test_strings(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHALL"), "OK")
+    eq(c.cmd("GET", "missing"), None)
+    eq(c.cmd("SET", "k", "v"), "OK")
+    eq(c.cmd("GET", "k"), b"v")
+    eq(c.cmd("SET", "k", "v2", "NX"), None)
+    eq(c.cmd("SET", "k", "v2", "NX", "GET"), b"v")
+    eq(c.cmd("SET", "k", "v2", "XX"), "OK")
+    eq(c.cmd("SET", "k", "v3", "XX", "GET"), b"v2")
+    eq(c.cmd("GET", "k"), b"v3")
+    eq(c.cmd("SET", "k", "v4"), "OK")
+    eq(c.cmd("SET", "k", "v5", "GET"), b"v4")
+    eq(c.cmd("GET", "k"), b"v5")
+    eq(c.cmd("SETNX", "k", "x"), 0)
+    eq(c.cmd("SETNX", "new", "x"), 1)
+    eq(c.cmd("GET", "new"), b"x")
+    eq(c.cmd("GETSET", "new", "y"), b"x")
+    eq(c.cmd("GET", "new"), b"y")
+    eq(c.cmd("GETDEL", "k"), b"v5")
+    eq(c.cmd("GET", "k"), None)
+    eq(c.cmd("GETDEL", "k"), None)
+    # SET options errors
+    expect_err(lambda: c.cmd("SET", "k", "v", "NX", "XX"), "syntax")
+    expect_err(lambda: c.cmd("SET", "k", "v", "EX", "0"), "invalid expire")
+    expect_err(lambda: c.cmd("SET", "k", "v", "BOGUS"), "syntax")
+    # TTL via SET EX / PX / KEEPTTL
+    eq(c.cmd("SET", "e", "v", "EX", "100"), "OK")
+    ttl = c.cmd("TTL", "e")
+    assert 98 <= ttl <= 100, ttl
+    eq(c.cmd("SET", "e", "v2", "KEEPTTL"), "OK")
+    ttl2 = c.cmd("TTL", "e")
+    assert 95 <= ttl2 <= 100, ttl2
+    eq(c.cmd("SETEX", "e2", "50", "v"), "OK")
+    assert 48 <= c.cmd("TTL", "e2") <= 50
+    eq(c.cmd("PSETEX", "e3", "50000", "v"), "OK")
+    assert 48000 <= c.cmd("PTTL", "e3") <= 50000
+    expect_err(lambda: c.cmd("SETEX", "e4", "0", "v"), "invalid expire")
+    # GETEX
+    eq(c.cmd("GETEX", "e", "PX", "70000"), b"v2")
+    assert 68000 <= c.cmd("PTTL", "e") <= 70000
+    eq(c.cmd("GETEX", "e", "PERSIST"), b"v2")
+    eq(c.cmd("TTL", "e"), -1)
+    eq(c.cmd("GETEX", "e"), b"v2")
+    # APPEND / STRLEN / GETRANGE / SETRANGE
+    eq(c.cmd("APPEND", "app", "Hello"), 5)
+    eq(c.cmd("APPEND", "app", " World"), 11)
+    eq(c.cmd("GET", "app"), b"Hello World")
+    eq(c.cmd("STRLEN", "app"), 11)
+    eq(c.cmd("STRLEN", "nope"), 0)
+    eq(c.cmd("GETRANGE", "app", "0", "4"), b"Hello")
+    eq(c.cmd("GETRANGE", "app", "-5", "-1"), b"World")
+    eq(c.cmd("GETRANGE", "app", "5", "1"), b"")
+    eq(c.cmd("SETRANGE", "app", "6", "Zarnet"), 12)
+    eq(c.cmd("GET", "app"), b"Hello Zarnet")
+    eq(c.cmd("SETRANGE", "pad", "5", "x"), 6)
+    eq(c.cmd("GET", "pad"), b"\x00\x00\x00\x00\x00x")
+    eq(c.cmd("SETRANGE", "app", "0", ""), 12)
+    eq(c.cmd("SETRANGE", "nokey", "0", ""), 0)
+    eq(c.cmd("EXISTS", "nokey"), 0)
+    # MSET / MGET / MSETNX
+    eq(c.cmd("MSET", "a", "1", "b", "2"), "OK")
+    eq(c.cmd("MGET", "a", "b", "nope"), [b"1", b"2", None])
+    eq(c.cmd("MSETNX", "a", "x", "c", "3"), 0)
+    eq(c.cmd("EXISTS", "c"), 0)
+    eq(c.cmd("MSETNX", "c", "3", "d", "4"), 1)
+    eq(c.cmd("GET", "c"), b"3")
+    expect_err(lambda: c.cmd("MSET", "x"), "wrong number")
+    # Counters
+    eq(c.cmd("INCR", "n"), 1)
+    eq(c.cmd("INCRBY", "n", "9"), 10)
+    eq(c.cmd("DECR", "n"), 9)
+    eq(c.cmd("DECRBY", "n", "4"), 5)
+    eq(c.cmd("SET", "notnum", "abc"), "OK")
+    expect_err(lambda: c.cmd("INCR", "notnum"), "not an integer")
+    eq(c.cmd("SET", "big", str(2**63 - 1)), "OK")
+    expect_err(lambda: c.cmd("INCR", "big"), "overflow")
+    eq(c.cmd("INCRBYFLOAT", "f", "0.1"), b"0.1")
+    eq(c.cmd("INCRBYFLOAT", "f", "0.2"), b"0.3")
+    eq(c.cmd("INCRBYFLOAT", "f", "-0.3"), b"0")
+    expect_err(lambda: c.cmd("INCRBYFLOAT", "f", "inf"), "NaN")
+    # Bits
+    eq(c.cmd("SETBIT", "bits", "7", "1"), 0)
+    eq(c.cmd("GETBIT", "bits", "7"), 1)
+    eq(c.cmd("GETBIT", "bits", "0"), 0)
+    eq(c.cmd("SETBIT", "bits", "7", "0"), 1)
+    eq(c.cmd("SETBIT", "bits", "0", "1"), 0)
+    eq(c.cmd("SETBIT", "bits", "1", "1"), 0)
+    eq(c.cmd("BITCOUNT", "bits"), 2)
+    eq(c.cmd("SET", "bytes", "foobar"), "OK")
+    eq(c.cmd("BITCOUNT", "bytes"), 26)
+    eq(c.cmd("BITCOUNT", "bytes", "0", "0"), 4)
+    eq(c.cmd("BITCOUNT", "bytes", "1", "1"), 6)
+    expect_err(lambda: c.cmd("SETBIT", "bits", "1", "2"), "bit is not")
+    # Wrong type
+    eq(c.cmd("LPUSH", "mylist", "x"), 1)
+    expect_err(lambda: c.cmd("GET", "mylist"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("INCR", "mylist"), "WRONGTYPE")
+    c.close()
+
+
+def test_expiry(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("EXPIRE", "nope", "10"), 0)
+    eq(c.cmd("TTL", "nope"), -2)
+    eq(c.cmd("SET", "x", "1"), "OK")
+    eq(c.cmd("TTL", "x"), -1)
+    eq(c.cmd("EXPIRE", "x", "100"), 1)
+    assert 98 <= c.cmd("TTL", "x") <= 100
+    assert 98000 <= c.cmd("PTTL", "x") <= 100000
+    t = int(time.time())
+    exp = c.cmd("EXPIRETIME", "x")
+    assert abs(exp - (t + 100)) <= 2, (exp, t)
+    eq(c.cmd("PERSIST", "x"), 1)
+    eq(c.cmd("PERSIST", "x"), 0)
+    eq(c.cmd("TTL", "x"), -1)
+    # NX/XX/GT/LT
+    eq(c.cmd("EXPIRE", "x", "100", "XX"), 0)
+    eq(c.cmd("EXPIRE", "x", "100", "NX"), 1)
+    eq(c.cmd("EXPIRE", "x", "50", "GT"), 0)
+    eq(c.cmd("EXPIRE", "x", "200", "GT"), 1)
+    eq(c.cmd("EXPIRE", "x", "50", "LT"), 1)
+    expect_err(lambda: c.cmd("EXPIRE", "x", "10", "NX", "XX"), "not compatible")
+    # Actual expiry
+    eq(c.cmd("PEXPIRE", "x", "80"), 1)
+    time.sleep(0.15)
+    eq(c.cmd("GET", "x"), None)
+    eq(c.cmd("TTL", "x"), -2)
+    eq(c.cmd("EXISTS", "x"), 0)
+    # Past absolute expiration deletes immediately
+    eq(c.cmd("SET", "y", "1"), "OK")
+    eq(c.cmd("EXPIREAT", "y", "1"), 1)
+    eq(c.cmd("EXISTS", "y"), 0)
+    eq(c.cmd("SET", "z", "1"), "OK")
+    eq(c.cmd("PEXPIREAT", "z", str(int(time.time() * 1000) + 60000)), 1)
+    assert c.cmd("PTTL", "z") > 0
+    eq(c.cmd("PEXPIRETIME", "z") > int(time.time() * 1000), True)
+    # SET with EXAT
+    eq(c.cmd("SET", "w", "1", "EXAT", str(int(time.time()) + 120)), "OK")
+    assert 115 <= c.cmd("TTL", "w") <= 120
+    c.close()
+
+
+def test_key_commands(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("SET", "k1", "v1"), "OK")
+    eq(c.cmd("SET", "k2", "v2"), "OK")
+    eq(c.cmd("EXISTS", "k1", "k2", "nope", "k1"), 3)
+    eq(c.cmd("TOUCH", "k1", "nope"), 1)
+    eq(c.cmd("TYPE", "k1"), "string")
+    eq(c.cmd("TYPE", "nope"), "none")
+    eq(sorted(c.cmd("KEYS", "*")), [b"k1", b"k2"])
+    eq(sorted(c.cmd("KEYS", "k?")), [b"k1", b"k2"])
+    eq(c.cmd("KEYS", "z*"), [])
+    eq(c.cmd("RENAME", "k1", "k3"), "OK")
+    eq(c.cmd("GET", "k3"), b"v1")
+    eq(c.cmd("EXISTS", "k1"), 0)
+    expect_err(lambda: c.cmd("RENAME", "missing", "x"), "no such key")
+    eq(c.cmd("RENAMENX", "k3", "k2"), 0)
+    eq(c.cmd("RENAMENX", "k3", "k4"), 1)
+    eq(c.cmd("GET", "k4"), b"v1")
+    eq(c.cmd("COPY", "k4", "k5"), 1)
+    eq(c.cmd("GET", "k5"), b"v1")
+    eq(c.cmd("COPY", "k4", "k5"), 0)
+    eq(c.cmd("COPY", "k4", "k5", "REPLACE"), 1)
+    eq(c.cmd("COPY", "k4", "k5", "REPLACE", "DB", "1"), 1)
+    eq(c.cmd("SELECT", "1"), "OK")
+    eq(c.cmd("GET", "k5"), b"v1")
+    eq(c.cmd("SELECT", "0"), "OK")
+    eq(c.cmd("MOVE", "k5", "2"), 1)
+    eq(c.cmd("EXISTS", "k5"), 0)
+    eq(c.cmd("SELECT", "2"), "OK")
+    eq(c.cmd("GET", "k5"), b"v1")
+    eq(c.cmd("DBSIZE"), 1)
+    eq(c.cmd("SELECT", "0"), "OK")
+    expect_err(lambda: c.cmd("MOVE", "k4", "99"), "out of range")
+    expect_err(lambda: c.cmd("SELECT", "999"), "out of range")
+    # COPY of compound types preserves TTL
+    eq(c.cmd("RPUSH", "L", "a", "b"), 2)
+    eq(c.cmd("EXPIRE", "L", "100"), 1)
+    eq(c.cmd("COPY", "L", "L2"), 1)
+    eq(c.cmd("LRANGE", "L2", "0", "-1"), [b"a", b"b"])
+    assert 90 <= c.cmd("TTL", "L2") <= 100
+    # SCAN iteration
+    eq(c.cmd("FLUSHDB"), "OK")
+    names = ["scan:%03d" % i for i in range(25)]
+    for n in names:
+        c.cmd("SET", n, "1")
+    eq(c.cmd("LPUSH", "otherlist", "y"), 1)
+    eq(c.cmd("LPUSH", "scanlist", "x"), 1)
+    seen = []
+    cur = b"0"
+    while True:
+        res = c.cmd("SCAN", cur, "MATCH", "scan:*", "COUNT", "7")
+        cur = res[0]
+        seen.extend(s(x) for x in res[1])
+        if s(cur) == "0":
+            break
+    eq(sorted(seen), sorted(names))
+    res = c.cmd("SCAN", "0", "TYPE", "list")
+    eq(sorted(s(x) for x in res[1]), ["otherlist", "scanlist"])
+    rk = c.cmd("RANDOMKEY")
+    assert rk in [b"otherlist", b"scanlist"] or s(rk).startswith("scan:")
+    # DEL / UNLINK
+    eq(c.cmd("DEL", "otherlist", "scanlist", "nope"), 2)
+    eq(c.cmd("UNLINK", "scan:000"), 1)
+    eq(c.cmd("FLUSHALL"), "OK")
+    eq(c.cmd("DBSIZE"), 0)
+    c.close()
+
+
+def test_lists(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("LPUSH", "l", "a", "b", "c"), 3)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"c", b"b", b"a"])
+    eq(c.cmd("RPUSH", "l", "d", "e"), 5)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"c", b"b", b"a", b"d", b"e"])
+    eq(c.cmd("LLEN", "l"), 5)
+    eq(c.cmd("LINDEX", "l", "0"), b"c")
+    eq(c.cmd("LINDEX", "l", "-1"), b"e")
+    eq(c.cmd("LINDEX", "l", "10"), None)
+    eq(c.cmd("LRANGE", "l", "1", "3"), [b"b", b"a", b"d"])
+    eq(c.cmd("LRANGE", "l", "-2", "-1"), [b"d", b"e"])
+    eq(c.cmd("LRANGE", "l", "10", "20"), [])
+    eq(c.cmd("LSET", "l", "1", "B"), "OK")
+    eq(c.cmd("LINDEX", "l", "1"), b"B")
+    expect_err(lambda: c.cmd("LSET", "l", "99", "x"), "index out of range")
+    expect_err(lambda: c.cmd("LSET", "missing", "0", "x"), "no such key")
+    eq(c.cmd("LINSERT", "l", "BEFORE", "B", "X"), 6)
+    eq(c.cmd("LINSERT", "l", "AFTER", "B", "Y"), 7)
+    eq(c.cmd("LINSERT", "l", "BEFORE", "zzz", "Q"), -1)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"c", b"X", b"B", b"Y", b"a", b"d", b"e"])
+    eq(c.cmd("LPOP", "l"), b"c")
+    eq(c.cmd("RPOP", "l"), b"e")
+    eq(c.cmd("LPOP", "l", "2"), [b"X", b"B"])
+    eq(c.cmd("RPOP", "l", "1"), [b"d"])
+    eq(c.cmd("LPOP", "l", "0"), [])
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"Y", b"a"])
+    eq(c.cmd("LPUSHX", "missing", "v"), 0)
+    eq(c.cmd("RPUSHX", "l", "d", "d"), 4)
+    eq(c.cmd("LPUSHX", "l", "start"), 5)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"start", b"Y", b"a", b"d", b"d"])
+    eq(c.cmd("LREM", "l", "2", "d"), 2)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"start", b"Y", b"a"])
+    eq(c.cmd("RPUSH", "l", "d", "d"), 5)
+    eq(c.cmd("LREM", "l", "-1", "d"), 1)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"start", b"Y", b"a", b"d"])
+    eq(c.cmd("LREM", "l", "0", "d"), 1)
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"start", b"Y", b"a"])
+    eq(c.cmd("LTRIM", "l", "0", "0"), "OK")
+    eq(c.cmd("LRANGE", "l", "0", "-1"), [b"start"])
+    eq(c.cmd("LTRIM", "l", "5", "10"), "OK")
+    eq(c.cmd("EXISTS", "l"), 0)
+    c.cmd("SET", "str", "v")
+    expect_err(lambda: c.cmd("LPUSH", "str", "x"), "WRONGTYPE")
+    # LPOS
+    eq(c.cmd("RPUSH", "pos", "a", "b", "c", "b", "a", "b"), 6)
+    eq(c.cmd("LPOS", "pos", "b"), 1)
+    eq(c.cmd("LPOS", "pos", "b", "RANK", "2"), 3)
+    eq(c.cmd("LPOS", "pos", "b", "RANK", "-1"), 5)
+    eq(c.cmd("LPOS", "pos", "b", "COUNT", "0"), [1, 3, 5])
+    eq(c.cmd("LPOS", "pos", "b", "RANK", "-1", "COUNT", "2"), [5, 3])
+    eq(c.cmd("LPOS", "pos", "zzz"), None)
+    eq(c.cmd("LPOS", "pos", "zzz", "COUNT", "0"), [])
+    # LMOVE / RPOPLPUSH
+    eq(c.cmd("RPUSH", "src", "1", "2", "3"), 3)
+    eq(c.cmd("LMOVE", "src", "dst", "LEFT", "RIGHT"), b"1")
+    eq(c.cmd("LMOVE", "src", "dst", "RIGHT", "LEFT"), b"3")
+    eq(c.cmd("LRANGE", "src", "0", "-1"), [b"2"])
+    eq(c.cmd("LRANGE", "dst", "0", "-1"), [b"3", b"1"])
+    eq(c.cmd("RPOPLPUSH", "src", "dst"), b"2")
+    eq(c.cmd("EXISTS", "src"), 0)
+    eq(c.cmd("LRANGE", "dst", "0", "-1"), [b"2", b"3", b"1"])
+    eq(c.cmd("RPOPLPUSH", "dst", "dst"), b"1")
+    eq(c.cmd("LRANGE", "dst", "0", "-1"), [b"1", b"2", b"3"])
+    eq(c.cmd("LMOVE", "missing", "dst", "LEFT", "LEFT"), None)
+    # pop to empty deletes key
+    eq(c.cmd("RPUSH", "tmp", "only"), 1)
+    eq(c.cmd("LPOP", "tmp"), b"only")
+    eq(c.cmd("EXISTS", "tmp"), 0)
+    eq(c.cmd("LPOP", "tmp", "2"), None)
+    expect_err(lambda: c.cmd("LMOVE", "dst", "str", "LEFT", "LEFT"), "WRONGTYPE")
+    c.close()
+
+
+def test_hashes(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("HSET", "h", "a", "1", "b", "2"), 2)
+    eq(c.cmd("HSET", "h", "a", "10", "c", "3"), 1)
+    eq(c.cmd("HGET", "h", "a"), b"10")
+    eq(c.cmd("HGET", "h", "missing"), None)
+    eq(c.cmd("HMGET", "h", "a", "missing", "c"), [b"10", None, b"3"])
+    eq(c.cmd("HLEN", "h"), 3)
+    eq(c.cmd("HEXISTS", "h", "b"), 1)
+    eq(c.cmd("HEXISTS", "h", "z"), 0)
+    eq(c.cmd("HSTRLEN", "h", "a"), 2)
+    eq(sorted(c.cmd("HKEYS", "h")), [b"a", b"b", b"c"])
+    eq(sorted(c.cmd("HVALS", "h")), [b"10", b"2", b"3"])
+    all = c.cmd("HGETALL", "h")
+    eq(dict(zip(all[0::2], all[1::2])), {b"a": b"10", b"b": b"2", b"c": b"3"})
+    eq(c.cmd("HSETNX", "h", "a", "99"), 0)
+    eq(c.cmd("HSETNX", "h", "d", "4"), 1)
+    eq(c.cmd("HMSET", "h", "e", "5", "f", "6"), "OK")
+    eq(c.cmd("HDEL", "h", "a", "a", "nope"), 1)
+    eq(c.cmd("HSET", "h", "num", "10"), 1)
+    eq(c.cmd("HINCRBY", "h", "num", "5"), 15)
+    eq(c.cmd("HINCRBY", "h", "num", "-3"), 12)
+    eq(c.cmd("HSET", "h", "str", "abc"), 1)
+    expect_err(lambda: c.cmd("HINCRBY", "h", "str", "1"), "not an integer")
+    eq(c.cmd("HINCRBYFLOAT", "h", "num", "0.5"), b"12.5")
+    eq(c.cmd("HINCRBYFLOAT", "h", "newf", "1.25"), b"1.25")
+    # HRANDFIELD
+    eq(c.cmd("HRANDFIELD", "missing"), None)
+    eq(c.cmd("HRANDFIELD", "missing", "3"), [])
+    f = c.cmd("HRANDFIELD", "h")
+    assert f in c.cmd("HKEYS", "h")
+    two = c.cmd("HRANDFIELD", "h", "2")
+    eq(len(two), 2)
+    eq(len(set(two)), 2)
+    wv = c.cmd("HRANDFIELD", "h", "2", "WITHVALUES")
+    eq(len(wv), 4)
+    rep = c.cmd("HRANDFIELD", "h", "-10")
+    eq(len(rep), 10)
+    # HSCAN
+    seen = {}
+    cur = b"0"
+    while True:
+        res = c.cmd("HSCAN", "h", cur, "COUNT", "2")
+        cur = res[0]
+        flat = res[1]
+        for i in range(0, len(flat), 2):
+            seen[flat[i]] = flat[i + 1]
+        if s(cur) == "0":
+            break
+    eq(seen, dict(zip(c.cmd("HGETALL", "h")[0::2], c.cmd("HGETALL", "h")[1::2])))
+    # Delete all fields deletes key
+    all_fields = c.cmd("HKEYS", "h")
+    eq(c.cmd("HDEL", "h", *all_fields), len(all_fields))
+    eq(c.cmd("EXISTS", "h"), 0)
+    eq(c.cmd("HLEN", "h"), 0)
+    eq(c.cmd("HGETALL", "h"), [])
+    expect_err(lambda: c.cmd("HGET", "nope_type_err", "f") if False else c.cmd("HSET", "str2", "f"), "wrong number")
+    c.cmd("SET", "strkey", "v")
+    expect_err(lambda: c.cmd("HGET", "strkey", "f"), "WRONGTYPE")
+    c.close()
+
+
+def test_sets(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("SADD", "s", "a", "b", "c"), 3)
+    eq(c.cmd("SADD", "s", "a", "d"), 1)
+    eq(c.cmd("SCARD", "s"), 4)
+    eq(sorted(c.cmd("SMEMBERS", "s")), [b"a", b"b", b"c", b"d"])
+    eq(c.cmd("SISMEMBER", "s", "a"), 1)
+    eq(c.cmd("SISMEMBER", "s", "z"), 0)
+    eq(c.cmd("SMISMEMBER", "s", "a", "z", "b"), [1, 0, 1])
+    eq(c.cmd("SREM", "s", "a", "z"), 1)
+    eq(c.cmd("SCARD", "s"), 3)
+    eq(c.cmd("SADD", "s2", "b", "c", "e"), 3)
+    eq(sorted(c.cmd("SINTER", "s", "s2")), [b"b", b"c"])
+    eq(sorted(c.cmd("SUNION", "s", "s2")), [b"b", b"c", b"d", b"e"])
+    eq(sorted(c.cmd("SDIFF", "s", "s2")), [b"d"])
+    eq(sorted(c.cmd("SDIFF", "s2", "s")), [b"e"])
+    eq(sorted(c.cmd("SINTER", "s", "missing")), [])
+    eq(sorted(c.cmd("SINTER", "missing", "s2")), [])
+    eq(sorted(c.cmd("SUNION", "missing", "s2")), [b"b", b"c", b"e"])
+    eq(c.cmd("SINTERSTORE", "dest", "s", "s2"), 2)
+    eq(sorted(c.cmd("SMEMBERS", "dest")), [b"b", b"c"])
+    eq(c.cmd("SUNIONSTORE", "dest", "s", "s2"), 4)
+    eq(sorted(c.cmd("SMEMBERS", "dest")), [b"b", b"c", b"d", b"e"])
+    eq(c.cmd("SDIFFSTORE", "dest", "s", "s2"), 1)
+    eq(c.cmd("SMEMBERS", "dest"), [b"d"])
+    eq(c.cmd("SINTERSTORE", "dest", "s", "missing"), 0)
+    eq(c.cmd("EXISTS", "dest"), 0)
+    eq(c.cmd("SINTERCARD", "2", "s", "s2"), 2)
+    eq(c.cmd("SINTERCARD", "2", "s", "s2", "LIMIT", "1"), 1)
+    # SMOVE
+    eq(c.cmd("SMOVE", "s", "s2", "d"), 1)
+    eq(c.cmd("SISMEMBER", "s2", "d"), 1)
+    eq(c.cmd("SISMEMBER", "s", "d"), 0)
+    eq(c.cmd("SMOVE", "s", "s2", "zzz"), 0)
+    eq(c.cmd("SMOVE", "missing", "s2", "b"), 0)
+    # SPOP
+    eq(c.cmd("SADD", "pop", "x", "y", "z"), 3)
+    one = c.cmd("SPOP", "pop")
+    assert one in [b"x", b"y", b"z"]
+    eq(c.cmd("SCARD", "pop"), 2)
+    two = c.cmd("SPOP", "pop", "2")
+    eq(len(two), 2)
+    eq(c.cmd("EXISTS", "pop"), 0)
+    eq(c.cmd("SPOP", "pop"), None)
+    eq(c.cmd("SPOP", "pop", "2"), [])
+    # SRANDMEMBER
+    eq(c.cmd("SADD", "r", "1", "2", "3"), 3)
+    assert c.cmd("SRANDMEMBER", "r") in [b"1", b"2", b"3"]
+    eq(len(c.cmd("SRANDMEMBER", "r", "2")), 2)
+    eq(len(set(c.cmd("SRANDMEMBER", "r", "5"))), 3)
+    eq(len(c.cmd("SRANDMEMBER", "r", "-5")), 5)
+    eq(c.cmd("SRANDMEMBER", "r", "0"), [])
+    eq(c.cmd("SRANDMEMBER", "missing"), None)
+    eq(c.cmd("SRANDMEMBER", "missing", "2"), [])
+    # SSCAN
+    cur = b"0"
+    found = set()
+    while True:
+        res = c.cmd("SSCAN", "r", cur, "MATCH", "*", "COUNT", "1")
+        cur = res[0]
+        found.update(s(x) for x in res[1])
+        if s(cur) == "0":
+            break
+    eq(found, {"1", "2", "3"})
+    c.cmd("SET", "skey", "v")
+    expect_err(lambda: c.cmd("SMEMBERS", "skey"), "WRONGTYPE")
+    c.close()
+
+
+def test_zsets(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("ZADD", "z", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "z", "4", "a", "5", "d"), 1)
+    eq(c.cmd("ZADD", "z", "10", "a"), 0)
+    eq(c.cmd("ZADD", "z", "CH", "10", "a", "20", "e"), 1)
+    eq(c.cmd("ZCARD", "z"), 5)
+    eq(c.cmd("ZSCORE", "z", "b"), b"2")
+    eq(c.cmd("ZSCORE", "z", "missing"), None)
+    eq(c.cmd("ZMSCORE", "z", "a", "missing", "b"), [b"10", None, b"2"])
+    eq(c.cmd("ZADD", "z", "NX", "99", "b"), 0)
+    eq(c.cmd("ZSCORE", "z", "b"), b"2")
+    eq(c.cmd("ZADD", "z", "XX", "GT", "CH", "1", "b"), 0)
+    eq(c.cmd("ZSCORE", "z", "b"), b"2")
+    eq(c.cmd("ZADD", "z", "XX", "GT", "CH", "50", "b"), 1)
+    eq(c.cmd("ZSCORE", "z", "b"), b"50")
+    eq(c.cmd("ZADD", "z", "XX", "LT", "CH", "40", "b"), 1)
+    eq(c.cmd("ZADD", "z", "INCR", "5", "b"), b"45")
+    eq(c.cmd("ZADD", "z", "NX", "INCR", "5", "b"), None)
+    eq(c.cmd("ZSCORE", "z", "b"), b"45")
+    expect_err(lambda: c.cmd("ZADD", "z", "NX", "XX", "1", "m"), "not compatible")
+    expect_err(lambda: c.cmd("ZADD", "z", "GT", "NX", "1", "m"), "not compatible")
+    expect_err(lambda: c.cmd("ZADD", "z", "notafloat", "m"), "not a valid float")
+    # Ordered queries
+    eq(c.cmd("ZADD", "o", "1", "one", "2", "two", "3", "three", "4", "four"), 4)
+    eq(c.cmd("ZRANGE", "o", "0", "-1"), [b"one", b"two", b"three", b"four"])
+    eq(c.cmd("ZRANGE", "o", "1", "2"), [b"two", b"three"])
+    eq(c.cmd("ZREVRANGE", "o", "0", "-1"), [b"four", b"three", b"two", b"one"])
+    eq(c.cmd("ZRANGE", "o", "0", "-1", "WITHSCORES"), [b"one", b"1", b"two", b"2", b"three", b"3", b"four", b"4"])
+    eq(c.cmd("ZRANGE", "o", "1", "3", "REV"), [b"three", b"two", b"one"])
+    eq(c.cmd("ZRANGE", "o", "0", "1", "REV"), [b"four", b"three"])
+    eq(c.cmd("ZRANK", "o", "three"), 2)
+    eq(c.cmd("ZREVRANK", "o", "three"), 1)
+    eq(c.cmd("ZRANK", "o", "missing"), None)
+    eq(c.cmd("ZRANK", "o", "three", "WITHSCORE"), [2, b"3"])
+    # Bounds
+    eq(c.cmd("ZCOUNT", "o", "2", "3"), 2)
+    eq(c.cmd("ZCOUNT", "o", "(2", "3"), 1)
+    eq(c.cmd("ZCOUNT", "o", "-inf", "+inf"), 4)
+    eq(c.cmd("ZCOUNT", "o", "3", "2"), 0)
+    eq(c.cmd("ZRANGEBYSCORE", "o", "2", "3"), [b"two", b"three"])
+    eq(c.cmd("ZRANGEBYSCORE", "o", "2", "3", "WITHSCORES"), [b"two", b"2", b"three", b"3"])
+    eq(c.cmd("ZRANGEBYSCORE", "o", "-inf", "+inf", "LIMIT", "1", "2"), [b"two", b"three"])
+    eq(c.cmd("ZRANGE", "o", "3", "2", "BYSCORE", "REV", "LIMIT", "0", "2"), [b"three", b"two"])
+    eq(c.cmd("ZRANGE", "o", "(1", "+inf", "BYSCORE"), [b"two", b"three", b"four"])
+    eq(c.cmd("ZREVRANGEBYSCORE", "o", "3", "2"), [b"three", b"two"])
+    eq(c.cmd("ZREVRANGEBYSCORE", "o", "+inf", "-inf", "LIMIT", "0", "2"), [b"four", b"three"])
+    # Lex
+    eq(c.cmd("ZADD", "lex", "0", "a", "0", "b", "0", "c", "0", "d"), 4)
+    eq(c.cmd("ZRANGEBYLEX", "lex", "-", "+"), [b"a", b"b", b"c", b"d"])
+    eq(c.cmd("ZRANGEBYLEX", "lex", "[b", "(d"), [b"b", b"c"])
+    eq(c.cmd("ZRANGEBYLEX", "lex", "-", "+", "LIMIT", "1", "2"), [b"b", b"c"])
+    eq(c.cmd("ZREVRANGEBYLEX", "lex", "+", "-"), [b"d", b"c", b"b", b"a"])
+    eq(c.cmd("ZLEXCOUNT", "lex", "[b", "[c"), 2)
+    eq(c.cmd("ZLEXCOUNT", "lex", "-", "+"), 4)
+    expect_err(lambda: c.cmd("ZRANGEBYLEX", "lex", "b", "+"), "not valid string range")
+    # ZINCRBY
+    eq(c.cmd("ZINCRBY", "o", "1.5", "one"), b"2.5")
+    eq(c.cmd("ZSCORE", "o", "one"), b"2.5")
+    eq(c.cmd("ZINCRBY", "newz", "3", "m"), b"3")
+    # ZPOPMIN / ZPOPMAX
+    eq(c.cmd("ZPOPMIN", "o"), [b"two", b"2"])
+    eq(c.cmd("ZPOPMAX", "o"), [b"four", b"4"])
+    eq(c.cmd("ZPOPMIN", "o", "5"), [b"one", b"2.5", b"three", b"3"])
+    eq(c.cmd("EXISTS", "o"), 0)
+    eq(c.cmd("ZPOPMIN", "o"), [])
+    # ZREM / range removals
+    eq(c.cmd("ZADD", "r", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e"), 5)
+    eq(c.cmd("ZREM", "r", "a", "zzz"), 1)
+    eq(c.cmd("ZREMRANGEBYRANK", "r", "0", "0"), 1)
+    eq(c.cmd("ZREMRANGEBYSCORE", "r", "4", "5"), 2)
+    eq(c.cmd("ZRANGE", "r", "0", "-1"), [b"c"])
+    eq(c.cmd("ZREMRANGEBYLEX", "r", "[c", "[c"), 1)
+    eq(c.cmd("EXISTS", "r"), 0)
+    # ZUNIONSTORE / ZINTERSTORE
+    eq(c.cmd("ZADD", "z1", "1", "a", "2", "b"), 2)
+    eq(c.cmd("ZADD", "z2", "3", "b", "4", "c"), 2)
+    eq(c.cmd("ZUNIONSTORE", "zu", "2", "z1", "z2"), 3)
+    eq(c.cmd("ZRANGE", "zu", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"4", b"b", b"5"])
+    eq(c.cmd("ZUNIONSTORE", "zu", "2", "z1", "z2", "WEIGHTS", "2", "3", "AGGREGATE", "SUM"), 3)
+    eq(c.cmd("ZSCORE", "zu", "b"), b"13")
+    eq(c.cmd("ZSCORE", "zu", "a"), b"2")
+    eq(c.cmd("ZUNIONSTORE", "zu", "2", "z1", "z2", "AGGREGATE", "MIN"), 3)
+    eq(c.cmd("ZSCORE", "zu", "b"), b"2")
+    eq(c.cmd("ZUNIONSTORE", "zu", "2", "z1", "z2", "AGGREGATE", "MAX"), 3)
+    eq(c.cmd("ZSCORE", "zu", "b"), b"3")
+    eq(c.cmd("ZINTERSTORE", "zi", "2", "z1", "z2"), 1)
+    eq(c.cmd("ZRANGE", "zi", "0", "-1", "WITHSCORES"), [b"b", b"5"])
+    eq(c.cmd("ZINTERSTORE", "zi", "2", "z1", "missing"), 0)
+    eq(c.cmd("EXISTS", "zi"), 0)
+    # ZRANDMEMBER
+    eq(c.cmd("ZRANDMEMBER", "z1"), b"a") if c.cmd("ZCARD", "z1") == 1 else None
+    r = c.cmd("ZRANDMEMBER", "z1", "2")
+    eq(sorted(r), [b"a", b"b"])
+    rw = c.cmd("ZRANDMEMBER", "z1", "2", "WITHSCORES")
+    eq(len(rw), 4)
+    eq(c.cmd("ZRANDMEMBER", "nope"), None)
+    # duplicate members with same score in ordering by member
+    eq(c.cmd("ZADD", "dup", "1", "b", "1", "a", "1", "c"), 3)
+    eq(c.cmd("ZRANGE", "dup", "0", "-1"), [b"a", b"b", b"c"])
+    # Wrong type
+    c.cmd("SET", "s1", "v")
+    expect_err(lambda: c.cmd("ZSCORE", "s1", "a"), "WRONGTYPE")
+    c.close()
+
+
+def test_pubsub(port):
+    sub = Client(port)
+    sub2 = Client(port)
+    pub = Client(port)
+    sub.send("SUBSCRIBE", "news", "sports")
+    eq([sub.read_reply(), sub.read_reply()], [[b"subscribe", b"news", 1], [b"subscribe", b"sports", 2]])
+    eq(sub2.cmd("PSUBSCRIBE", "news.*"), [b"psubscribe", b"news.*", 1])
+    eq(pub.cmd("PUBLISH", "news", "hello"), 1)
+    eq(sub.read_reply(), [b"message", b"news", b"hello"])
+    eq(pub.cmd("PUBLISH", "news.tech", "zig"), 1)
+    eq(sub2.read_reply(), [b"pmessage", b"news.*", b"news.tech", b"zig"])
+    eq(pub.cmd("PUBLISH", "nobody", "x"), 0)
+    eq(sorted(pub.cmd("PUBSUB", "CHANNELS")), [b"news", b"sports"])
+    eq(pub.cmd("PUBSUB", "CHANNELS", "news*"), [b"news"])
+    eq(pub.cmd("PUBSUB", "NUMSUB", "news", "none"), [b"news", 1, b"none", 0])
+    eq(pub.cmd("PUBSUB", "NUMPAT"), 1)
+    # Restricted commands in subscriber mode (RESP2)
+    expect_err(lambda: sub.cmd("GET", "x"), "only")
+    # PING allowed in subscribe mode
+    eq(pub.cmd("PING"), "PONG")
+    # Unsubscribe
+    eq(sub.cmd("UNSUBSCRIBE", "news"), [b"unsubscribe", b"news", 1])
+    eq(pub.cmd("PUBLISH", "news", "after"), 0)
+    eq(sub.cmd("UNSUBSCRIBE"), [b"unsubscribe", b"sports", 0])
+    eq(sub.cmd("UNSUBSCRIBE"), [b"unsubscribe", None, 0])
+    eq(sub2.cmd("PUNSUBSCRIBE"), [b"punsubscribe", b"news.*", 0])
+    eq(sub.cmd("PING"), "PONG")
+    # RESP3 allows normal commands while subscribed and pushes messages
+    sub3 = Client(port)
+    hello = sub3.cmd("HELLO", "3")
+    eq(hello["proto"], 3)
+    ack = sub3.cmd("SUBSCRIBE", "ch3")
+    eq(ack, [b"subscribe", b"ch3", 1])
+    eq(pub.cmd("PUBLISH", "ch3", "payload"), 1)
+    eq(sub3.read_reply(), [b"message", b"ch3", b"payload"])
+    eq(sub3.cmd("SET", "resp3key", "v"), "OK")
+    eq(sub3.cmd("GET", "resp3key"), b"v")
+    eq(sub3.cmd("GET", "missing3"), None)
+    eq(sub3.cmd("PUNSUBSCRIBE"), [b"punsubscribe", None, 1])
+    sub3.close()
+    # PUNSUBSCRIBE with no pattern when none subscribed
+    eq(pub.cmd("PUNSUBSCRIBE"), [b"punsubscribe", None, 0])
+    sub.close()
+    sub2.close()
+    pub.close()
+
+
+def test_transactions(port):
+    c = Client(port)
+    other = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+    eq(c.cmd("MULTI"), "OK")
+    expect_err(lambda: c.cmd("MULTI"), "nested")
+    eq(c.cmd("SET", "t", "1"), "QUEUED")
+    eq(c.cmd("INCR", "t"), "QUEUED")
+    eq(c.cmd("GET", "t"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK", 2, b"2"])
+    eq(c.cmd("GET", "t"), b"2")
+    eq(c.cmd("DISCARD"), "OK") if False else expect_err(lambda: c.cmd("DISCARD"), "without MULTI")
+    expect_err(lambda: c.cmd("EXEC"), "without MULTI")
+    # DISCARD
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "t", "discarded"), "QUEUED")
+    eq(c.cmd("DISCARD"), "OK")
+    eq(c.cmd("GET", "t"), b"2")
+    # Errors at queue time abort EXEC
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "t", "x"), "QUEUED")
+    expect_err(lambda: c.cmd("NOSUCHCMD"), "unknown")
+    expect_err(lambda: c.cmd("EXEC"), "EXECABORT")
+    eq(c.cmd("GET", "t"), b"2")
+    # Runtime error inside EXEC does not abort other commands
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "t", "abc"), "QUEUED")
+    eq(c.cmd("INCR", "t"), "QUEUED")
+    eq(c.cmd("SET", "t2", "ok"), "QUEUED")
+    res = c.cmd("EXEC")
+    eq(res[0], "OK")
+    assert isinstance(res[1], RespError), res[1]
+    eq(res[2], "OK")
+    # WATCH success
+    eq(c.cmd("SET", "w", "1"), "OK")
+    eq(c.cmd("WATCH", "w"), "OK")
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "w", "2"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("GET", "w"), b"2")
+    # WATCH abort due to other client
+    eq(c.cmd("WATCH", "w"), "OK")
+    eq(other.cmd("SET", "w", "3"), "OK")
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "w", "4"), "QUEUED")
+    eq(c.cmd("EXEC"), None)
+    eq(c.cmd("GET", "w"), b"3")
+    # UNWATCH
+    eq(c.cmd("WATCH", "w"), "OK")
+    eq(c.cmd("UNWATCH"), "OK")
+    eq(other.cmd("SET", "w", "5"), "OK")
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("GET", "w"), "QUEUED")
+    eq(c.cmd("EXEC"), [b"5"])
+    expect_err(lambda: c.cmd("WATCH", "w") if c.cmd("MULTI") == "OK" and c.cmd("WATCH", "w") else None, "inside MULTI")
+    c.cmd("DISCARD")
+    c.close()
+    other.close()
+
+
+def test_server_commands(port):
+    c = Client(port)
+    t = c.cmd("TIME")
+    eq(len(t), 2)
+    ts = int(t[0])
+    assert abs(ts - int(time.time())) <= 2
+    eq(c.cmd("COMMAND", "COUNT") > 100, True)
+    names = c.cmd("COMMAND", "LIST")
+    assert b"GET" in names and b"SET" in names and b"ZADD" in names
+    info = c.cmd("COMMAND", "INFO", "GET", "NOSUCH")
+    eq(info[0][0], b"GET")
+    eq(info[0][1], 2)
+    eq(info[1], None)
+    eq(isinstance(c.cmd("COMMAND", "DOCS"), list), True)
+    assert len(c.cmd("COMMAND")) == c.cmd("COMMAND", "COUNT")
+    eq(c.cmd("CLIENT", "SETNAME", "tester"), "OK")
+    eq(c.cmd("CLIENT", "GETNAME"), b"tester")
+    cid = c.cmd("CLIENT", "ID")
+    assert isinstance(cid, int) and cid > 0
+    ci = s(c.cmd("CLIENT", "INFO"))
+    assert "name=tester" in ci and ("id=%d" % cid) in ci
+    cl = s(c.cmd("CLIENT", "LIST"))
+    assert "name=tester" in cl and "id=%d" % cid in cl
+    eq(c.cmd("CLIENT", "SETINFO", "LIB-NAME", "test"), "OK")
+    eq(c.cmd("CLIENT", "GETREDIR"), -1)
+    cg = c.cmd("CONFIG", "GET", "port")
+    eq(cg, [b"port", b(str(port))])
+    cg = c.cmd("CONFIG", "GET", "appendonly")
+    eq(cg, [b"appendonly", b"no"])
+    cg = c.cmd("CONFIG", "GET", "dir")
+    eq(cg[0], b"dir")
+    many = c.cmd("CONFIG", "GET", "*")
+    eq(len(many) % 2, 0)
+    assert b"databases" in many
+    eq(c.cmd("CONFIG", "SET", "save", ""), "OK")
+    eq(c.cmd("CONFIG", "SET", "requirepass", ""), "OK")
+    eq(c.cmd("CONFIG", "RESETSTAT"), "OK")
+    eq(c.cmd("CONFIG", "REWRITE"), "OK")
+    expect_err(lambda: c.cmd("CONFIG", "SET", "nonsense", "1"), "unsupported")
+    inf = s(c.cmd("INFO"))
+    for key in ["redis_version", "tcp_port", "connected_clients", "role:master", "db0:keys", "aof_enabled"]:
+        assert key in inf, (key, inf)
+    inf_s = s(c.cmd("INFO", "Server"))
+    assert "redis_version" in inf_s and "connected_clients" not in inf_s
+    inf_k = s(c.cmd("INFO", "Keyspace"))
+    assert "db0:keys" in inf_k
+    eq(c.cmd("SAVE"), "OK")
+    eq(c.cmd("BGSAVE"), "Background saving started")
+    assert abs(c.cmd("LASTSAVE") - int(time.time())) <= 3
+    eq(c.cmd("ROLE"), [b"master", 0, []])
+    eq(c.cmd("WAIT", "0", "0"), 0)
+    eq(c.cmd("DEBUG", "JMAP"), "OK")
+    eq(c.cmd("MEMORY", "DOCTOR"), b"Sam, I have no memory problems")
+    eq(c.cmd("MEMORY", "PURGE"), "OK")
+    c.cmd("SET", "memkey", "x" * 100)
+    assert c.cmd("MEMORY", "USAGE", "memkey") > 100
+    eq(c.cmd("OBJECT", "ENCODING", "memkey"), b"raw")
+    expect_err(lambda: c.cmd("OBJECT", "ENCODING", "no-such-key"), "no such key")
+    # unknown command and arity errors
+    e = expect_err(lambda: c.cmd("FOOBAR", "1"), "unknown command")
+    assert "FOOBAR" in e
+    expect_err(lambda: c.cmd("GET"), "wrong number")
+    expect_err(lambda: c.cmd("SET", "k"), "wrong number")
+    # RESP3 HELLO
+    h = c.cmd("HELLO", "3")
+    eq(h["server"], b"redis")
+    eq(h["proto"], 3)
+    eq(h["mode"], b"standalone")
+    eq(h["role"], b"master")
+    eq(c.cmd("GET", "missing"), None)
+    c.cmd("SET", "h3", "v")
+    eq(c.cmd("HGETALL", "nohash"), {})
+    c.cmd("HSET", "h4", "a", "1", "b", "2")
+    eq(c.cmd("HGETALL", "h4"), {"a": b"1", "b": b"2"})
+    out = c.cmd("HELLO", "2")
+    assert isinstance(out, list)
+    eq(len(out), 14)
+    c.cmd("HELLO", "3")
+    eq(c.cmd("RESET"), "RESET")
+    eq(c.cmd("GET", "h3"), b"v")
+    c.close()
+
+
+def test_auth():
+    d = tempfile.mkdtemp(prefix="zarnet-auth-")
+    srv = ServerProc(d, ["--requirepass", "s3cret"])
+    try:
+        c = Client(srv.port)
+        expect_err(lambda: c.cmd("GET", "x"), "NOAUTH")
+        expect_err(lambda: c.cmd("PING"), "NOAUTH")
+        expect_err(lambda: c.cmd("AUTH", "wrong"), "WRONGPASS")
+        eq(c.cmd("AUTH", "s3cret"), "OK")
+        eq(c.cmd("PING"), "PONG")
+        eq(c.cmd("SET", "a", "1"), "OK")
+        # AUTH with default username
+        c2 = Client(srv.port)
+        eq(c2.cmd("AUTH", "default", "s3cret"), "OK")
+        eq(c2.cmd("GET", "a"), b"1")
+        # HELLO AUTH
+        c3 = Client(srv.port)
+        h = c3.cmd("HELLO", "3", "AUTH", "default", "s3cret", "SETNAME", "cli")
+        eq(h["proto"], 3)
+        eq(c3.cmd("CLIENT", "GETNAME"), b"cli")
+        eq(c3.cmd("GET", "a"), b"1")
+        c4 = Client(srv.port)
+        expect_err(lambda: c4.cmd("HELLO", "3"), "NOAUTH")
+        expect_err(lambda: c4.cmd("HELLO", "3", "AUTH", "default", "bad"), "WRONGPASS")
+        # CONFIG SET requirepass runtime change
+        eq(c.cmd("CONFIG", "SET", "requirepass", "newpass"), "OK")
+        c5 = Client(srv.port)
+        expect_err(lambda: c5.cmd("AUTH", "s3cret"), "WRONGPASS")
+        eq(c5.cmd("AUTH", "newpass"), "OK")
+        # RESET deauthenticates
+        eq(c5.cmd("RESET"), "RESET")
+        expect_err(lambda: c5.cmd("GET", "a"), "NOAUTH")
+        for x in (c, c2, c3, c4, c5):
+            x.close()
+    finally:
+        srv.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_aof_persistence():
+    d = tempfile.mkdtemp(prefix="zarnet-aof-")
+    srv = ServerProc(d, ["--appendonly", "yes"])
+    try:
+        c = Client(srv.port)
+        eq(c.cmd("SET", "k1", "v1"), "OK")
+        eq(c.cmd("SET", "k2", "v2", "PX", "60000"), "OK")
+        eq(c.cmd("SETEX", "k3", "120", "v3"), "OK")
+        eq(c.cmd("RPUSH", "list", "a", "b", "c"), 3)
+        eq(c.cmd("HSET", "hash", "f1", "1", "f2", "2"), 2)
+        eq(c.cmd("SADD", "set", "x", "y"), 2)
+        eq(c.cmd("ZADD", "zset", "1", "m1", "2.5", "m2"), 2)
+        eq(c.cmd("INCR", "counter"), 1)
+        eq(c.cmd("INCRBY", "counter", "5"), 6)
+        eq(c.cmd("EXPIRE", "k1", "100"), 1)
+        eq(c.cmd("PERSIST", "k1"), 1)
+        eq(c.cmd("SETRANGE", "tombstone", "0", "abc"), 3)
+        eq(c.cmd("DEL", "tombstone"), 1)
+        eq(c.cmd("SPOP", "set"), b"x") if False else None
+        popped = c.cmd("SPOP", "set")
+        assert popped in [b"x", b"y"]
+        eq(c.cmd("SELECT", "1"), "OK")
+        eq(c.cmd("SET", "db1key", "db1val"), "OK")
+        eq(c.cmd("FLUSHDB"), "OK")
+        eq(c.cmd("SET", "db1kept", "yes"), "OK")
+        eq(c.cmd("SELECT", "0"), "OK")
+        eq(c.cmd("EXPIRE", "k2", "80"), 1)
+        # Give the OS a moment to accept writes, then terminate abruptly.
+        time.sleep(0.1)
+        c.close()
+        srv.proc.kill()
+        srv.proc.wait()
+    finally:
+        srv.stop()
+
+    srv2 = ServerProc(d, ["--appendonly", "yes"])
+    try:
+        c = Client(srv2.port)
+        eq(c.cmd("GET", "k1"), b"v1")
+        eq(c.cmd("GET", "k2"), b"v2")
+        assert 70 <= c.cmd("TTL", "k2") <= 80, c.cmd("TTL", "k2")
+        eq(c.cmd("GET", "k3"), b"v3")
+        assert 110 <= c.cmd("TTL", "k3") <= 120
+        eq(c.cmd("LRANGE", "list", "0", "-1"), [b"a", b"b", b"c"])
+        allh = c.cmd("HGETALL", "hash")
+        eq(dict(zip(allh[0::2], allh[1::2])), {b"f1": b"1", b"f2": b"2"})
+        eq(c.cmd("SCARD", "set"), 1)
+        eq(c.cmd("ZRANGE", "zset", "0", "-1", "WITHSCORES"), [b"m1", b"1", b"m2", b"2.5"])
+        eq(c.cmd("GET", "counter"), b"6")
+        eq(c.cmd("EXISTS", "tombstone"), 0)
+        eq(c.cmd("TTL", "k1"), -1)
+        eq(c.cmd("SELECT", "1"), "OK")
+        eq(c.cmd("GET", "db1key"), None)
+        eq(c.cmd("GET", "db1kept"), b"yes")
+        eq(c.cmd("SELECT", "0"), "OK")
+        # New writes continue appending after replay.
+        eq(c.cmd("SET", "after-restart", "ok"), "OK")
+        c.close()
+    finally:
+        srv2.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_concurrency(port):
+    c = Client(port)
+    c.cmd("FLUSHDB")
+    c.cmd("SET", "shared", "0")
+    c.close()
+    errors = []
+    def worker():
+        try:
+            cl = Client(port)
+            for _ in range(50):
+                cl.cmd("INCR", "shared")
+            cl.close()
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    eq(errors, [])
+    c = Client(port)
+    eq(c.cmd("GET", "shared"), b"400")
+    # Concurrent different ops
+    c.cmd("DEL", "h")
+    def hworker(i):
+        try:
+            cl = Client(port)
+            for j in range(30):
+                cl.cmd("HSET", "h", "f%d_%d" % (i, j), "v")
+            cl.close()
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=hworker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    eq(errors, [])
+    eq(c.cmd("HLEN", "h"), 180)
+    c.close()
+
+
+def test_shutdown(port):
+    # Use a dedicated server so we don't kill the shared test instance.
+    d = tempfile.mkdtemp(prefix="zarnet-shut-")
+    srv = ServerProc(d, [])
+    try:
+        c = Client(srv.port)
+        eq(c.cmd("SHUTDOWN"), "OK")
+        c.close()
+        srv.proc.wait(timeout=5)
+        assert srv.proc.returncode == 0
+    finally:
+        srv.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def main():
+    if not os.path.exists(BIN):
+        print("binary not found:", BIN)
+        sys.exit(2)
+    workdir = tempfile.mkdtemp(prefix="zarnet-test-")
+    srv = ServerProc(workdir, [])
+    try:
+        port = srv.port
+        run_test("basic connection / RESP / inline / pipeline", lambda: test_basic_connection(port))
+        run_test("strings", lambda: test_strings(port))
+        run_test("expiry", lambda: test_expiry(port))
+        run_test("key commands", lambda: test_key_commands(port))
+        run_test("lists", lambda: test_lists(port))
+        run_test("hashes", lambda: test_hashes(port))
+        run_test("sets", lambda: test_sets(port))
+        run_test("sorted sets", lambda: test_zsets(port))
+        run_test("pub/sub", lambda: test_pubsub(port))
+        run_test("transactions / WATCH", lambda: test_transactions(port))
+        run_test("server commands", lambda: test_server_commands(port))
+        run_test("concurrency", lambda: test_concurrency(port))
+    finally:
+        srv.stop()
+        shutil.rmtree(workdir, ignore_errors=True)
+    run_test("authentication", test_auth)
+    run_test("AOF persistence across restart", test_aof_persistence)
+    run_test("SHUTDOWN", lambda: test_shutdown(0))
+    print()
+    print("%d passed, %d failed" % (PASSED, len(FAILURES)))
+    if FAILURES:
+        for name, e in FAILURES:
+            print("  FAILED:", name, "->", repr(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
