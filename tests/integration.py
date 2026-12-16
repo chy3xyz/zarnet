@@ -225,6 +225,76 @@ def test_basic_connection(port):
     c.close()
 
 
+def test_protocol_framing(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHALL"), "OK")
+
+    # Fragmented multibulk request: split header, bulk header and payload across writes.
+    payload = Client.encode(["SET", "frag", "split-value"])
+    c.send_raw(payload[:1])
+    time.sleep(0.02)
+    c.send_raw(payload[1:9])
+    time.sleep(0.02)
+    c.send_raw(payload[9:])
+    eq(c.read_reply(), "OK")
+    eq(c.cmd("GET", "frag"), b"split-value")
+
+    # Pipelined second command split across two sends.
+    cmd1 = Client.encode(["SET", "p1", "a"])
+    cmd2 = Client.encode(["GET", "p1"])
+    c.send_raw(cmd1 + cmd2[:5])
+    eq(c.read_reply(), "OK")
+    time.sleep(0.02)
+    c.send_raw(cmd2[5:])
+    eq(c.read_reply(), b"a")
+
+    # Inline commands with blank/whitespace-only lines in front.
+    c.send_raw(b"\r\n\n   \nPING\r\n")
+    eq(c.read_reply(), "PONG")
+    c.send_raw(b'SET inline2 "a b"\r\n')
+    eq(c.read_reply(), "OK")
+    eq(c.cmd("GET", "inline2"), b"a b")
+
+    # Empty arrays are consumed without producing a reply.
+    c.send_raw(b"*0\r\n*-1\r\n" + Client.encode(["PING"]))
+    eq(c.read_reply(), "PONG")
+
+    # Blank-line flood is discarded incrementally (more bytes than the initial buffer).
+    c.send_raw(b"\r\n" * 40000 + Client.encode(["PING"]))
+    eq(c.read_reply(), "PONG")
+
+    # Large bulk value forces receive-buffer growth past the pool max class.
+    big = (b"0123456789abcdef" * (100 * 1024))  # 1.6 MiB
+    eq(c.cmd("SET", "big", big), "OK")
+    eq(c.cmd("STRLEN", "big"), len(big))
+    eq(c.cmd("GET", "big"), big)
+    eq(c.cmd("DEL", "big"), 1)
+    # Buffer shrinks back after the large request and keeps serving.
+    eq(c.cmd("PING"), "PONG")
+
+    # Malformed protocol: error reply followed by connection close.
+    bad = Client(port)
+    bad.send_raw(b"*2\r\n$3\r\nGET\r\n:1\r\n")
+    err = bad.read_reply(raise_error=False)
+    eq(isinstance(err, RespError), True)
+    assert "Protocol error" in str(err), err
+    try:
+        bad.read_reply()
+        raise AssertionError("expected connection close after protocol error")
+    except (ConnectionError, OSError):
+        pass
+    bad.close()
+
+    # Oversized bulk declaration is rejected immediately.
+    bad2 = Client(port)
+    bad2.send_raw(b"*1\r\n$536870913\r\n")
+    err2 = bad2.read_reply(raise_error=False)
+    eq(isinstance(err2, RespError), True)
+    assert "Protocol error" in str(err2), err2
+    bad2.close()
+    c.close()
+
+
 def test_strings(port):
     c = Client(port)
     eq(c.cmd("FLUSHALL"), "OK")
@@ -1148,6 +1218,7 @@ def main():
     try:
         port = srv.port
         run_test("basic connection / RESP / inline / pipeline", lambda: test_basic_connection(port))
+        run_test("protocol framing / growth / errors", lambda: test_protocol_framing(port))
         run_test("strings", lambda: test_strings(port))
         run_test("expiry", lambda: test_expiry(port))
         run_test("key commands", lambda: test_key_commands(port))

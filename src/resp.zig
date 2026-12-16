@@ -1,4 +1,5 @@
-//! RESP2 / RESP3 wire protocol: request parser and reply encoder.
+//! RESP2 / RESP3 reply encoder and command encoder. Request parsing lives in
+//! protocol/request.zig.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -128,57 +129,6 @@ pub fn encodeCommand(alloc: Allocator, args: []const []const u8) ![]u8 {
         try buf.appendSlice(alloc, "\r\n");
     }
     return try buf.toOwnedSlice(alloc);
-}
-
-fn parseCount(s: []const u8) error{ProtocolError}!i64 {
-    if (s.len == 0) return error.ProtocolError;
-    return std.fmt.parseInt(i64, s, 10) catch error.ProtocolError;
-}
-
-/// Reads one request from a buffered stream reader. Returned argument slices
-/// are allocated from `arena` (bulk payloads) and stay valid until the arena is
-/// reset. Returns null on a clean EOF.
-pub fn readRequest(reader: *std.Io.Reader, arena: Allocator) !?[][]const u8 {
-    while (true) {
-        const raw_line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => return null,
-            else => return err,
-        };
-        var line = raw_line;
-        if (line.len > 0 and line[line.len - 1] == '\n') line = line[0 .. line.len - 1];
-        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (line.len == 0) continue;
-
-        if (line[0] == '*') {
-            const count = try parseCount(line[1..]);
-            if (count <= 0) return &.{};
-            if (count > 1_048_576) return error.ProtocolError;
-            const args = try arena.alloc([]const u8, @intCast(count));
-            for (args) |*slot| {
-                const hdr_raw = try reader.takeDelimiterInclusive('\n');
-                var hdr = hdr_raw;
-                if (hdr.len > 0 and hdr[hdr.len - 1] == '\n') hdr = hdr[0 .. hdr.len - 1];
-                if (hdr.len > 0 and hdr[hdr.len - 1] == '\r') hdr = hdr[0 .. hdr.len - 1];
-                if (hdr.len == 0 or hdr[0] != '$') return error.ProtocolError;
-                const blen = try parseCount(hdr[1..]);
-                if (blen < 0 or blen > max_bulk_len) return error.ProtocolError;
-                const len: usize = @intCast(blen);
-                const data = try arena.alloc(u8, len);
-                if (len > 0) try reader.readSliceAll(data);
-                var crlf: [2]u8 = undefined;
-                try reader.readSliceAll(&crlf);
-                if (crlf[0] != '\r' or crlf[1] != '\n') return error.ProtocolError;
-                slot.* = data;
-            }
-            return args;
-        }
-
-        // Inline command: split with Redis quoting rules. The line slice points
-        // into the reader buffer, splitInline copies tokens into the arena.
-        const tokens = try @import("util.zig").splitInline(arena, line);
-        if (tokens.len == 0) continue;
-        return tokens;
-    }
 }
 
 test "encodeCommand produces RESP array" {

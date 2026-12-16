@@ -1,6 +1,6 @@
 # Zarnet 架构说明
 
-本文档描述 Zarnet 0.1.0 的模块边界、数据所有权、并发模型、协议处理与持久化流程。
+本文档描述 Zarnet 0.1.0 的模块边界、数据所有权、并发模型、协议处理与持久化流程，并记录 M1 网络/协议基础设施第一批实现（内存预算与缓冲池、零拷贝增量解析、池化接收缓冲、编译期命令表索引）。
 
 > 与 Garnet 全面对齐的目标架构、Zig 0.17.1 最佳实践映射、差距矩阵与分阶段路线图见 [ALIGNED_ARCHITECTURE.md](ALIGNED_ARCHITECTURE.md)。
 
@@ -16,9 +16,9 @@
 | 文件 | 职责 |
 | --- | --- |
 | `src/main.zig` | 解析 CLI、创建 Server、打开 AOF、监听 TCP、accept 后为每个连接创建 Client 并启动线程 |
-| `src/server.zig` | `Server`、`Client`、`Config`、`Aof` 定义；连接循环；客户端注册与销毁；Pub/Sub 注册表与发布投递；AOF 追加、解析与回放 |
+| `src/server.zig` | `Server`、`Client`、`Config`、`Aof` 定义；持有内存预算与缓冲池；基于接收缓冲与增量解析器的连接循环；客户端注册与销毁；Pub/Sub 注册表与发布投递；AOF 追加、解析与回放 |
 | `src/commands.zig` | 命令调度管线：命令名大写化与查表、arity 校验、认证、订阅模式限制、MULTI 排队、EXEC/WATCH、统计与自动 AOF |
-| `src/specs.zig` | 155 条命令元数据（名称、arity、flags、是否手工写 AOF）；同时服务于 `COMMAND` 自省 |
+| `src/specs.zig` | 155 条命令元数据（名称、arity、flags、是否手工写 AOF）；编译期排序索引 + 二分查找 O(log n) + 编译期查重；同时服务于 `COMMAND` 自省 |
 | `src/cmd_common.zig` | 错误消息常量、TTL 解析、排序集合收集与排序、随机与洗牌辅助函数 |
 | `src/cmd_string.zig` | 字符串命令与位操作、数值增减 |
 | `src/cmd_key.zig` | 通用键命令、过期、KEYS/SCAN、RENAME/COPY/MOVE、SELECT/FLUSH |
@@ -28,7 +28,11 @@
 | `src/cmd_zset.zig` | 有序集合命令、范围/字典/分值查询、ZUNIONSTORE/ZINTERSTORE |
 | `src/cmd_pubsub.zig` | SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB |
 | `src/cmd_server.zig` | PING/ECHO/QUIT、AUTH/HELLO/RESET、CLIENT、CONFIG、INFO、COMMAND、TIME、SAVE 等 |
-| `src/resp.zig` | RESP 请求解析（multibulk 与 inline）与 `Out` 回复编码器（RESP2/RESP3） |
+| `src/resp.zig` | RESP2/RESP3 回复编码器 `Out` 与命令编码 `encodeCommand`（请求解析已迁至 `protocol/request.zig`） |
+| `src/common/memory_budget.zig` | 无锁原子内存预算记账（已用/峰值/可选上限）；供网络缓冲、后续 AOF/对象堆共用 |
+| `src/common/buffer_pool.zig` | 2 的幂大小类（256 B–1 MiB）缓冲区池，每类独立 `std.Io.Mutex` 空闲链与缓存上限；大块直通分配；预算记账 |
+| `src/protocol/request.zig` | 增量零拷贝 RESP 解析器：multibulk 参数指向输入缓冲，inline 分词进 Arena；返回 `need_more(NeedMore{hint,consumed})`/`command`/`protocol_error` |
+| `src/net/recv_buffer.zig` | 每连接池化接收缓冲：保留数据增长（单步 ≤8×、受 `max_frame_len` 限制）、compaction、空闲收缩回初始大小 |
 | `src/store.zig` | `Store`、`Database`、`Entry`、`Value`（string/list/set/hash/zset）、`ZSet`、版本号与集合操作辅助 |
 | `src/util.zig` | glob 匹配、整数/浮点解析、浮点格式化、范围归一化、inline 分词 |
 | `src/tests.zig` | 单元测试聚合入口 |
@@ -37,21 +41,31 @@
 
 ```
 Client thread:
-  reader = stream.reader(io, &read_buf)
+  recv = RecvBuffer.init(&server.buffer_pool, 64 KiB, max_frame_len)
   loop:
-    arena.reset(.retain_capacity)
-    args = resp.readRequest(&reader.interface, arena)   // bulk 拷贝进 arena；inline 分词
-    lock(server.mutex)
-      out.clear(); out.proto = client.proto
-      commands.dispatchLocked(server, client, args, &out)
-    unlock(server.mutex)
-    server.sendRaw(client, out.bytes())                 // 加 client.out_mu，写 socket
-    if client.shutdown -> std.process.exit(0)
+    while recv.len() > 0:
+      arena.reset(.retain_capacity)
+      parsed = request.parse(arena, recv.data())       // 零拷贝：multibulk 参数指向 recv.buf
+      switch parsed:
+        need_more(nm)   -> 若 nm.consumed > 0 则 recv.consume(nm.consumed); break
+        protocol_error  -> 回复 -ERR Protocol error 并关闭
+        command         -> recv.consume(consumed)
+          lock(server.mutex)
+            out.clear(); out.proto = client.proto
+            commands.dispatchLocked(server, client, args, &out)
+          unlock(server.mutex)
+          server.sendRaw(client, out.bytes())          // 加 client.out_mu，写 socket
+          if client.shutdown -> std.process.exit(0)
+    if recv.len() == 0: recv.shrinkIfIdle() else recv.compact()
+    if writable().len == 0: recv.growTo(recv.len() + 1)
+    n = stream.read(io, &iov); if n == 0 -> EOF
+    recv.didRead(n)
 ```
 
 关键点：
 
-- **读阶段不持锁**：socket 阻塞读取发生在全局锁之外。
+- **读阶段不持锁**：socket 阻塞读取发生在全局锁之外；接收缓冲来自 `BufferPool`（初始 64 KiB），仅在写满时按已收字节倍增（单步不超过 8 倍且不超过 `max_frame_len` = 1 GiB），不在仅收到声明长度的头部时预分配整帧；处理完大请求且缓冲排空后收缩回初始大小。
+- **参数生命周期**：multibulk 参数切片指向接收缓冲，仅在本次 `dispatchLocked` 调用期间有效；跨命令保留状态（MULTI 队列、WATCH 键、订阅名、CLIENT 名称等）由所有者复制；inline 分词从请求级 Arena 分配。
 - **写回复在锁外**：命令层只把 RESP 字节追加到内存缓冲区，解锁后再写 socket；慢客户端不会阻塞其它客户端执行命令。
 - **Pub/Sub 推送例外**：`PUBLISH` 在持锁期间直接向每个订阅者的 socket 写消息（获取目标 `out_mu`）。加锁顺序始终是 `server.mutex → client.out_mu`；客户端线程正常回复时只拿自己的 `out_mu` 且不持有全局锁，因此无死锁。
 - **错误隔离**：`dispatchLocked` 捕获处理函数返回的内部错误（如 OOM），回滚本次追加的部分回复并返回 `-ERR internal error: ...`，连接保持可用。
@@ -109,11 +123,12 @@ Server
 - **每连接一线程**：`std.Thread.spawn(.{}, Server.clientThread, .{client})` 后 `detach()`；线程结束时 `cleanupClient` 负责注销客户端、移除订阅、释放所有私有状态并关闭 socket。
 - **全局锁**：`Server.mutex: std.Io.Mutex` 保护整个 Store、Pub/Sub 注册表、客户端注册表、统计计数与 AOF 写入。所有命令语义原子化，`INCR`、`MULTI/EXEC`、`WATCH` 无需额外细粒度锁。
 - **客户端输出锁**：`Client.out_mu` 保护对单个 socket 的并发写（正常回复与其它线程的 Pub/Sub 推送）。
-- **分配器**：主进程使用 `std.process.Init.gpa`（线程安全、Debug 下带泄漏检查）；每个连接线程使用独立 `ArenaAllocator` 处理请求临时数据，`.retain_capacity` 复用。
+- **分配器与内存预算**：主进程使用 `std.process.Init.gpa`（线程安全、Debug 下带泄漏检查）；`Server` 持有 `memory_budget`（原子记账，上限 0 表示不限）与 `buffer_pool`（小缓冲按 2 的幂大小类缓存并保持预算记账，大块由预算记账后直通分配器、释放即归还）；每个连接线程使用独立 `ArenaAllocator` 处理请求临时参数，`.retain_capacity` 复用。
+- **当前限制**：M1 第一批仍保留全局 `Server.mutex` 保证命令原子性；分片/键锁与异步发送队列将在 M1 第二批替换。
 
 ## 7. RESP 协议实现（resp.zig）
 
-- **请求解析**：`readRequest` 只接受 multibulk（`*N` + N 个 `$len` 块）与 inline 命令；使用 `std.Io.Reader.takeDelimiterInclusive('\n')` 读取整行并手动剥离 `\n/\r`，严格校验每个 bulk 末尾的 `\r\n` 与长度上限（512 MB）。空行、空数组被跳过；格式错误返回 `error.ProtocolError`，连接回复 `-ERR Protocol error` 后关闭。
+- **请求解析（`protocol/request.zig`）**：增量解析器接受 multibulk（`*N` + N 个 `$len` 块）与 inline 命令。采用两遍扫描：先完成全部校验并计算帧边界（不分配），完整后才分配参数指针数组；multibulk 参数切片直接指向接收缓冲（零拷贝），inline 使用 `util.splitInline` 分词并从请求级 Arena 分配。严格校验长度上限（数组 1,048,576、单个 bulk 512 MB、帧上限 1 GiB，对齐 Redis client-query-buffer-limit 默认值）、`\r\n` 终止符与头部格式；空行/空数组被跳过；不完整输入返回 `need_more`（携带已可丢弃的前导空行 `consumed` 与已知 payload 长度提示 `hint`）；格式错误返回 `protocol_error`，连接回复 `-ERR Protocol error` 后关闭。
 - **回复编码器 `Out`**：`proto=2` 或 `3`。RESP3 下 `nil`/`nilArray` 输出 `_`，`mapLen(n)` 输出 `%n`（RESP2 退化为 `*2n`），`double` 输出 `,` 类型。`HELLO 3` 与 `RESET` 会同步切换 `Out.proto`。
 - **内联分词**：`util.splitInline` 支持单/双引号、`\n \r \t \b \a \xHH` 转义。
 
@@ -150,8 +165,9 @@ Server
 
 ## 11. 测试策略
 
-- **单元测试**（`zig build test`）：`util`（glob、解析、浮点格式化）、`resp`（编码/parse 辅助）、`store`（过期、版本、深拷贝）、`specs`（名称唯一）。
-- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 16 组场景，包括：
+- **单元测试**（`zig build test`，共 27 项）：`util`（glob、解析、浮点格式化）、`resp`（回复编码）、`store`（过期、版本、深拷贝）、`specs`（名称唯一与二分查找）、`common/memory_budget`（预算上限/峰值/并发）、`common/buffer_pool`（大小类复用/预算/并发/大块直通）、`protocol/request`（零拷贝、逐字节分片、管线、inline、空数组、协议错误、超长头部）、`net/recv_buffer`（consume/compact/grow/shrink 与上限）。
+- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 17 组场景，包括：
+  - 协议分片到达、跨发送管道、空白行内联命令、空数组跳过、1.6 MiB 大值接收缓冲增长与空闲收缩、协议错误回复后断开
   - 内联命令、管道、二进制值
   - 所有数据类型的主要命令与边界（负索引、空容器删键、错误类型、arity）
   - 过期（相对/绝对/条件选项/真实等待淘汰）
@@ -164,7 +180,7 @@ Server
 
 ## 12. 后续路线
 
-1. **性能**：读写锁/分片存储、无锁连接队列、零拷贝 RESP 写出、有序集合改为跳表。
+1. **性能与并发**：已完成池化接收缓冲、零拷贝请求解析与命令表二分查找；下一步分片/键锁替换全局 `Server.mutex`、异步发送队列、零拷贝 RESP 写出、有序集合改为跳表。
 2. **持久化**：AOF 重写（BGREWRITEAOF）、RDB/快照、可配置 fsync 策略、复制与主从同步。
 3. **Garnet 高级特性**：集群分片与键迁移、Checkpoint、共享内存日志（Tsavorite 风格混合日志）、多线程存储引擎。
 4. **生态完整度**：Lua EVAL、Streams、ACL 多用户、TLS、内存淘汰策略、命令键位置元数据（COMMAND GETKEYS）。

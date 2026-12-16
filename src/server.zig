@@ -7,6 +7,10 @@ const store = @import("store.zig");
 const resp = @import("resp.zig");
 const commands = @import("commands.zig");
 const util = @import("util.zig");
+const memory_budget_mod = @import("common/memory_budget.zig");
+const buffer_pool_mod = @import("common/buffer_pool.zig");
+const request = @import("protocol/request.zig");
+const recv_buffer_mod = @import("net/recv_buffer.zig");
 
 const log = std.log.scoped(.zarnet);
 
@@ -73,6 +77,8 @@ pub const Server = struct {
     cfg: Config,
     requirepass: ?[]u8 = null,
     mutex: std.Io.Mutex = .init,
+    memory_budget: *memory_budget_mod.MemoryBudget,
+    buffer_pool: buffer_pool_mod.BufferPool,
     store: store.Store,
     clients: std.ArrayList(*Client) = .empty,
     next_client_id: u64 = 1,
@@ -100,12 +106,19 @@ pub const Server = struct {
         errdefer if (pass) |p| gpa.free(p);
         var st = try store.Store.init(gpa, cfg.databases);
         errdefer st.deinit();
+        const budget = try gpa.create(memory_budget_mod.MemoryBudget);
+        budget.* = .{};
+        errdefer gpa.destroy(budget);
+        var pool = try buffer_pool_mod.BufferPool.init(gpa, io, .{ .budget = budget });
+        errdefer pool.deinit();
         const now = nowMs(io);
         self.* = .{
             .gpa = gpa,
             .io = io,
             .cfg = cfg,
             .requirepass = pass,
+            .memory_budget = budget,
+            .buffer_pool = pool,
             .store = st,
             .start_ms = now,
             .lastsave_ms = now,
@@ -123,6 +136,8 @@ pub const Server = struct {
         if (self.requirepass) |p| gpa.free(p);
         self.clients.deinit(gpa);
         self.store.deinit();
+        self.buffer_pool.deinit();
+        gpa.destroy(self.memory_budget);
         gpa.destroy(self);
     }
 
@@ -510,44 +525,80 @@ pub const Server = struct {
         c.srv.handleConnection(c);
     }
 
+    fn replyProtocolError(self: *Server, c: *Client, out: *resp.Out) void {
+        out.clear();
+        out.proto = c.proto;
+        out.err("ERR Protocol error") catch {};
+        self.sendRaw(c, out.bytes());
+    }
+
     pub fn handleConnection(self: *Server, c: *Client) void {
         defer self.cleanupClient(c);
-        var read_buf: [64 * 1024]u8 = undefined;
-        var reader = c.stream.reader(self.io, &read_buf);
+        var recv = recv_buffer_mod.RecvBuffer.init(
+            &self.buffer_pool,
+            64 * 1024,
+            request.max_frame_len,
+        ) catch |err| {
+            log.warn("failed to allocate connection buffer: {s}", .{@errorName(err)});
+            return;
+        };
+        defer recv.deinit();
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         var out = resp.Out.init(self.gpa, 2);
         defer out.deinit();
 
         while (true) {
-            _ = arena_state.reset(.retain_capacity);
-            const arena = arena_state.allocator();
-            const req_opt = resp.readRequest(&reader.interface, arena) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ProtocolError => {
-                    out.clear();
-                    out.proto = c.proto;
-                    out.err("ERR Protocol error") catch {};
-                    self.sendRaw(c, out.bytes());
-                    break;
-                },
-                else => break,
-            };
-            const args = req_opt orelse break;
-            if (args.len == 0) continue;
-
-            out.clear();
-            out.proto = c.proto;
-            self.mutex.lockUncancelable(self.io);
-            commands.dispatchLocked(self, c, args, &out);
-            const closing = c.closing;
-            self.mutex.unlock(self.io);
-            if (out.bytes().len > 0) self.sendRaw(c, out.bytes());
-            if (closing) break;
-            if (c.shutdown) {
-                // SHUTDOWN: reply has been flushed; terminate the process.
-                std.process.exit(0);
+            // Drain all complete requests already buffered before reading more.
+            while (recv.len() > 0) {
+                _ = arena_state.reset(.retain_capacity);
+                const arena = arena_state.allocator();
+                const parsed = request.parse(arena, recv.data()) catch {
+                    log.warn("failed to parse request: out of memory", .{});
+                    return;
+                };
+                switch (parsed) {
+                    .need_more => |nm| {
+                        // Drop complete leading blank lines so they cannot
+                        // accumulate; grow only from received bytes below.
+                        if (nm.consumed > 0) recv.consume(nm.consumed);
+                        break;
+                    },
+                    .protocol_error => {
+                        self.replyProtocolError(c, &out);
+                        return;
+                    },
+                    .command => |cmd| {
+                        recv.consume(cmd.consumed);
+                        if (cmd.args.len == 0) continue;
+                        out.clear();
+                        out.proto = c.proto;
+                        self.mutex.lockUncancelable(self.io);
+                        commands.dispatchLocked(self, c, cmd.args, &out);
+                        const closing = c.closing;
+                        self.mutex.unlock(self.io);
+                        if (out.bytes().len > 0) self.sendRaw(c, out.bytes());
+                        if (closing) return;
+                        if (c.shutdown) std.process.exit(0);
+                    },
+                }
             }
+
+            if (recv.len() == 0) {
+                recv.shrinkIfIdle();
+            } else {
+                recv.compact();
+            }
+            if (recv.writable().len == 0) {
+                recv.growTo(recv.len() + 1) catch {
+                    self.replyProtocolError(c, &out);
+                    return;
+                };
+            }
+            var iov = [_][]u8{recv.writable()};
+            const n = (&c.stream).read(self.io, &iov) catch break;
+            if (n == 0) break;
+            recv.didRead(n);
         }
     }
 };

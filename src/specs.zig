@@ -201,10 +201,42 @@ pub const specs = [_]Spec{
     .{ .name = "LOLWUT", .arity = -1 },
 };
 
+/// Indices into specs sorted by command name, computed at compile time.
+/// The compile-time check below rejects duplicate names.
+const sorted_indices: [specs.len]usize = blk: {
+    @setEvalBranchQuota(100000);
+    var idx: [specs.len]usize = undefined;
+    for (&idx, 0..) |*slot, i| slot.* = i;
+    var i: usize = 1;
+    while (i < idx.len) : (i += 1) {
+        const v = idx[i];
+        var j = i;
+        while (j > 0 and std.mem.order(u8, specs[idx[j - 1]].name, specs[v].name) == .gt) : (j -= 1) {
+            idx[j] = idx[j - 1];
+        }
+        idx[j] = v;
+    }
+    i = 1;
+    while (i < idx.len) : (i += 1) {
+        if (std.mem.eql(u8, specs[idx[i - 1]].name, specs[idx[i]].name)) {
+            @compileError("duplicate command name in specs: " ++ specs[idx[i]].name);
+        }
+    }
+    break :blk idx;
+};
+
+// Note: callers pass an already uppercased command name.
 pub fn find(name: []const u8) ?*const Spec {
-    // Callers pass an already uppercased command name.
-    for (&specs) |*s| {
-        if (std.mem.eql(u8, s.name, name)) return s;
+    var lo: usize = 0;
+    var hi: usize = specs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const s = &specs[sorted_indices[mid]];
+        switch (std.mem.order(u8, name, s.name)) {
+            .lt => hi = mid,
+            .gt => lo = mid + 1,
+            .eq => return s,
+        }
     }
     return null;
 }
@@ -221,4 +253,14 @@ test "spec table has unique names and valid arities" {
             if (std.mem.eql(u8, s.name, specs[j].name)) return error.TestUnexpectedResult;
         }
     }
+}
+
+test "spec lookup finds every command and rejects unknown names" {
+    for (specs) |s| {
+        const found = find(s.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(s.name, found.name);
+        try std.testing.expectEqual(s.arity, found.arity);
+    }
+    try std.testing.expect(find("NOTACOMMAND") == null);
+    try std.testing.expect(find("get") == null); // callers uppercase first
 }

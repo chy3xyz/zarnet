@@ -1057,6 +1057,14 @@ pub const Routing = union(enum) {
   4. 基准：多客户端吞吐不低于 M0 单连接基线且并发扩展；单连接不退化超过 10%（记录数据）；
   5. 交叉编译矩阵通过；`zig build test` 新增模块单测全绿。
 - 退出标准：网关基准对比表存档；`docs/ARCHITECTURE.md` 更新或由本方案接管现状描述。
+- **实施进度（第一批，已完成）**：
+  - `src/common/memory_budget.zig`：无锁原子预算记账、峰值、可选上限，含并发预留/释放单测；
+  - `src/common/buffer_pool.zig`：2 的幂大小类（256 B–1 MiB）、每类 `std.Io.Mutex` 空闲链、缓存上限、预算记账、大块直通，含复用/预算/并发单测；
+  - `src/protocol/request.zig`：两遍扫描增量零拷贝解析（multibulk 参数切片指向接收缓冲，inline 走 `util.splitInline`），返回 `need_more`（可丢弃前导空行 `consumed` + 帧长提示 `hint`）、`command`（含 `consumed`）或 `protocol_error`，覆盖逐字节分片、管线、空数组/空行、长度上限与畸形帧单测；
+  - `src/net/recv_buffer.zig`：池化接收缓冲，支持数据保留、compaction、仅在写满时按已收字节倍增（单步 ≤8×，上限 `max_frame_len`=1 GiB，不在仅收到头部时预分配整帧）与空闲收缩；
+  - `src/server.zig`：连接循环切换到自管接收缓冲 + 增量解析器，请求参数仅在本次命令执行期间有效；`src/specs.zig` 改为编译期排序索引 + 二分查找并编译期查重；
+  - 验证：`zig build test` 27/27；`tests/integration.py` 17/17（新增协议分片/大值/协议错误组）；redis-py RESP2/3 通过；三个交叉编译目标通过；Debug 构建集成测试通过；ReleaseFast pipeline=100 基准 SET≈65.7 万、GET≈79.3 万 ops/s（对比 M0 基线约 61 万/79 万，无退化）；
+  - 待完成（M1 第二批）：消除全局 `Server.mutex`（分片/键锁 + `GarnetApi`/`StorageSession`）、`Sender` 有界异步发送队列与慢客户端策略、`CommandFlags/KeySpec/CommandId` 编译期元数据与静态分派、多客户端并发正确性与扩展基准。
 
 ### M2：存储引擎 v1（Tsavorite 风格）
 
