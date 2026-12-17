@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const c = @import("cmd_common.zig");
-const store = @import("store.zig");
 const util = @import("util.zig");
 const specs = @import("specs.zig");
 
@@ -10,31 +9,6 @@ const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
 const CommandId = specs.CommandId;
-
-fn lessStr(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
-fn collectKeys(srv: *Server, db: *store.Database, now: i64, pattern: []const u8, type_filter: ?[]const u8) ![][]const u8 {
-    var list: std.ArrayList([]const u8) = .empty;
-    errdefer list.deinit(srv.gpa);
-    for (db.shards) |*shard| {
-        var it = shard.entries.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.isExpired(now)) continue;
-            if (pattern.len != 1 or pattern[0] != '*') {
-                if (!util.globMatch(pattern, e.key_ptr.*)) continue;
-            }
-            if (type_filter) |tf| {
-                if (!c.eqi(e.value_ptr.value.typeName(), tf)) continue;
-            }
-            try list.append(srv.gpa, e.key_ptr.*);
-        }
-    }
-    const owned = try list.toOwnedSlice(srv.gpa);
-    std.mem.sort([]const u8, owned, {}, lessStr);
-    return owned;
-}
 
 fn lowerCmd(id: CommandId) []const u8 {
     return switch (id) {
@@ -181,10 +155,11 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .KEYS => {
-            const keys = try collectKeys(srv, db, now, args[1], null);
-            defer srv.gpa.free(keys);
-            try out.arrayLen(keys.len);
-            for (keys) |k| try out.bulk(k);
+            var kout: c.KeysOutput = .{};
+            try api.listKeys(&sess, srv.gpa, args[1], null, &kout);
+            defer srv.gpa.free(kout.keys);
+            try out.arrayLen(kout.keys.len);
+            for (kout.keys) |key| try out.bulk(key);
             return true;
         },
 
@@ -216,8 +191,10 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 }
             }
-            const keys = try collectKeys(srv, db, now, pattern, type_filter);
-            defer srv.gpa.free(keys);
+            var kout: c.KeysOutput = .{};
+            try api.listKeys(&sess, srv.gpa, pattern, type_filter, &kout);
+            defer srv.gpa.free(kout.keys);
+            const keys = kout.keys;
             const start: usize = @intCast(cursor);
             if (start >= keys.len) {
                 try out.arrayLen(2);
@@ -237,19 +214,14 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .RANDOMKEY => {
-            var list: std.ArrayList([]const u8) = .empty;
-            defer list.deinit(srv.gpa);
-            for (db.shards) |*shard| {
-                var it = shard.entries.iterator();
-                while (it.next()) |e| {
-                    if (!e.value_ptr.isExpired(now)) try list.append(srv.gpa, e.key_ptr.*);
-                }
-            }
-            if (list.items.len == 0) {
+            var kout: c.KeysOutput = .{};
+            try api.listKeys(&sess, srv.gpa, "*", null, &kout);
+            defer srv.gpa.free(kout.keys);
+            if (kout.keys.len == 0) {
                 try out.nil();
             } else {
-                const idx = c.randomBelow(srv, list.items.len);
-                try out.bulk(list.items[idx]);
+                const idx = c.randomBelow(srv, kout.keys.len);
+                try out.bulk(kout.keys[idx]);
             }
             return true;
         },
@@ -258,26 +230,14 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             const src = args[1];
             const dst = args[2];
             const nx = id == .RENAMENX;
-            if (db.getEntry(src, now) == null) {
-                try out.err("ERR no such key");
-                return true;
+            switch (try api.renameKey(&sess, src, dst, nx)) {
+                .not_found => try out.err("ERR no such key"),
+                .already_exists => try out.int(0),
+                .created, .updated => {
+                    if (nx) try out.int(1) else try out.ok();
+                },
+                else => unreachable,
             }
-            if (std.mem.eql(u8, src, dst)) {
-                if (nx) try out.int(0) else try out.ok();
-                return true;
-            }
-            if (db.getEntry(dst, now) != null and nx) {
-                try out.int(0);
-                return true;
-            }
-            {
-                var moved = db.takeEntry(src).?;
-                errdefer moved.deinit(srv.gpa);
-                try db.putEntry(dst, moved);
-            }
-            db.bumpVersion(src);
-            db.bumpVersion(dst);
-            if (nx) try out.int(1) else try out.ok();
             return true;
         },
 
@@ -310,20 +270,12 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR source and destination objects are the same");
                 return true;
             }
-            const src_entry = db.getEntry(src, now) orelse {
-                try out.int(0);
-                return true;
-            };
-            const dest_db = srv.store.db(@intCast(dest_db_idx));
-            if (!replace and dest_db.getEntry(dst, now) != null) {
-                try out.int(0);
-                return true;
+            var dest_sess = c.openSessionAt(srv, @intCast(dest_db_idx), now);
+            switch (try api.copyKey(&sess, &dest_sess, src, dst, replace)) {
+                .not_found, .already_exists => try out.int(0),
+                .created, .updated => try out.int(1),
+                else => unreachable,
             }
-            var cloned = try src_entry.value.clone(srv.gpa);
-            errdefer cloned.deinit(srv.gpa);
-            try dest_db.putEntry(dst, .{ .value = cloned, .expire_at = src_entry.expire_at });
-            dest_db.bumpVersion(dst);
-            try out.int(1);
             return true;
         },
 
@@ -341,24 +293,12 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR source and destination objects are the same");
                 return true;
             }
-            const dest_db = srv.store.db(@intCast(n));
-            const src_entry = db.getEntry(key, now) orelse {
-                try out.int(0);
-                return true;
-            };
-            _ = src_entry;
-            if (dest_db.getEntry(key, now) != null) {
-                try out.int(0);
-                return true;
+            var dest_sess = c.openSessionAt(srv, @intCast(n), now);
+            switch (try api.moveKey(&sess, &dest_sess, key)) {
+                .not_found, .already_exists => try out.int(0),
+                .created, .updated => try out.int(1),
+                else => unreachable,
             }
-            {
-                var moved = db.takeEntry(key).?;
-                errdefer moved.deinit(srv.gpa);
-                try dest_db.putEntry(key, moved);
-            }
-            db.bumpVersion(key);
-            dest_db.bumpVersion(key);
-            try out.int(1);
             return true;
         },
 
@@ -414,7 +354,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .DBSIZE => {
-            try out.int(@intCast(db.liveCount(now)));
+            try out.int(@intCast(api.liveCount(&sess)));
             return true;
         },
 

@@ -2,29 +2,13 @@
 
 const std = @import("std");
 const c = @import("cmd_common.zig");
-const store = @import("store.zig");
 const util = @import("util.zig");
 const specs = @import("specs.zig");
 
 const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
-const Allocator = c.Allocator;
 const CommandId = specs.CommandId;
-
-fn storeString(srv: *Server, db: *store.Database, key: []const u8, value: []const u8, expire_at: ?i64) !void {
-    const copy = try srv.gpa.dupe(u8, value);
-    errdefer srv.gpa.free(copy);
-    try db.putEntry(key, .{ .value = .{ .string = copy }, .expire_at = expire_at });
-    db.bumpVersion(key);
-}
-
-fn replaceString(srv: *Server, db: *store.Database, key: []const u8, entry: *store.Entry, new_value: []const u8) !void {
-    const copy = try srv.gpa.dupe(u8, new_value);
-    srv.gpa.free(entry.value.string);
-    entry.value.string = copy;
-    db.bumpVersion(key);
-}
 
 fn logSet(srv: *Server, cl: *Client, key: []const u8, value: []const u8, expire_at: ?i64, orig_args: []const []const u8) void {
     if (expire_at) |t| {
@@ -38,7 +22,6 @@ fn logSet(srv: *Server, cl: *Client, key: []const u8, value: []const u8, expire_
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
-    const db = c.dbOf(srv, cl);
     const now = c.nowMs(srv);
     var sess = c.openSession(srv, cl, now);
     const api = c.GarnetApi;
@@ -341,23 +324,30 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         .APPEND => {
             const key = args[1];
             const value = args[2];
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .string => |*s| {
-                        const new_len = s.len + value.len;
-                        const buf = try srv.gpa.alloc(u8, new_len);
-                        @memcpy(buf[0..s.len], s.*);
-                        @memcpy(buf[s.len..], value);
-                        srv.gpa.free(s.*);
-                        s.* = buf;
-                        db.bumpVersion(key);
-                        try out.int(@intCast(new_len));
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else {
-                try storeString(srv, db, key, value, null);
-                try out.int(@intCast(value.len));
+            var old: c.StringOutput = .{};
+            switch (api.readString(&sess, key, &old)) {
+                .found => {
+                    const new_len = std.math.add(usize, old.value.len, value.len) catch {
+                        try out.err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+                        return true;
+                    };
+                    if (new_len > resp_max) {
+                        try out.err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+                        return true;
+                    }
+                    const buf = try srv.gpa.alloc(u8, new_len);
+                    defer srv.gpa.free(buf);
+                    @memcpy(buf[0..old.value.len], old.value);
+                    @memcpy(buf[old.value.len..], value);
+                    _ = try api.upsertString(&sess, key, .{ .value = buf, .expire_at_ms = old.expire_at_ms });
+                    try out.int(@intCast(new_len));
+                },
+                .not_found => {
+                    _ = try api.upsertString(&sess, key, .{ .value = value });
+                    try out.int(@intCast(value.len));
+                },
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
             }
             return true;
         },
@@ -415,44 +405,36 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
                 return true;
             }
-            const existing = db.getEntry(key, now);
-            if (existing) |e| {
-                switch (e.value) {
-                    .string => |*s| {
-                        if (value.len == 0) {
-                            try out.int(@intCast(s.len));
-                            return true;
-                        }
-                        if (offset + value.len <= s.len) {
-                            @memcpy(s.*[offset .. offset + value.len], value);
-                            db.bumpVersion(key);
-                            try out.int(@intCast(s.len));
-                            return true;
-                        }
-                        const new_len = @max(s.len, needed);
-                        const buf = try srv.gpa.alloc(u8, new_len);
-                        @memset(buf, 0);
-                        @memcpy(buf[0..s.len], s.*);
-                        @memcpy(buf[offset .. offset + value.len], value);
-                        srv.gpa.free(s.*);
-                        s.* = buf;
-                        db.bumpVersion(key);
-                        try out.int(@intCast(new_len));
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else {
-                if (value.len == 0) {
-                    try out.int(0);
-                    return true;
-                }
-                const buf = try srv.gpa.alloc(u8, needed);
-                @memset(buf, 0);
-                @memcpy(buf[offset .. offset + value.len], value);
-                errdefer srv.gpa.free(buf);
-                try db.putEntry(key, .{ .value = .{ .string = buf } });
-                db.bumpVersion(key);
-                try out.int(@intCast(needed));
+            var old: c.StringOutput = .{};
+            switch (api.readString(&sess, key, &old)) {
+                .found => {
+                    if (value.len == 0) {
+                        try out.int(@intCast(old.value.len));
+                        return true;
+                    }
+                    const new_len = @max(old.value.len, needed);
+                    const buf = try srv.gpa.alloc(u8, new_len);
+                    defer srv.gpa.free(buf);
+                    @memset(buf, 0);
+                    @memcpy(buf[0..old.value.len], old.value);
+                    @memcpy(buf[offset .. offset + value.len], value);
+                    _ = try api.upsertString(&sess, key, .{ .value = buf, .expire_at_ms = old.expire_at_ms });
+                    try out.int(@intCast(new_len));
+                },
+                .not_found => {
+                    if (value.len == 0) {
+                        try out.int(0);
+                        return true;
+                    }
+                    const buf = try srv.gpa.alloc(u8, needed);
+                    defer srv.gpa.free(buf);
+                    @memset(buf, 0);
+                    @memcpy(buf[offset .. offset + value.len], value);
+                    _ = try api.upsertString(&sess, key, .{ .value = buf });
+                    try out.int(@intCast(needed));
+                },
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
             }
             return true;
         },
@@ -498,19 +480,22 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             const key = args[1];
             var cur: f64 = 0;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .string => |s| {
-                        cur = util.parseFloat(s) catch {
-                            try c.floatErr(out);
-                            return true;
-                        };
-                    },
-                    else => {
-                        try c.wrongType(out);
+            var expire_at: ?i64 = null;
+            var old: c.StringOutput = .{};
+            switch (api.readString(&sess, key, &old)) {
+                .found => {
+                    cur = util.parseFloat(old.value) catch {
+                        try c.floatErr(out);
                         return true;
-                    },
-                }
+                    };
+                    expire_at = old.expire_at_ms;
+                },
+                .not_found => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                else => unreachable,
             }
             const next = cur + inc;
             if (!c.isFinite(next)) {
@@ -519,11 +504,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             var buf: [64]u8 = undefined;
             const s = util.formatFloat(&buf, next);
-            if (db.getEntry(key, now)) |e| {
-                try replaceString(srv, db, key, e, s);
-            } else {
-                try storeString(srv, db, key, s, null);
-            }
+            _ = try api.upsertString(&sess, key, .{ .value = s, .expire_at_ms = expire_at });
             try out.bulk(s);
             return true;
         },
@@ -550,37 +531,27 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             const byte_idx = offset / 8;
             const shift: u3 = @intCast(7 - (offset % 8));
             var old_bit: i64 = 0;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .string => |*s| {
-                        if (byte_idx < s.len) {
-                            old_bit = if ((s.*[byte_idx] >> shift) & 1 != 0) 1 else 0;
-                            if (bitval == 1) s.*[byte_idx] |= (@as(u8, 1) << shift) else s.*[byte_idx] &= ~(@as(u8, 1) << shift);
-                        } else {
-                            const new_len = byte_idx + 1;
-                            const buf = try srv.gpa.alloc(u8, new_len);
-                            @memset(buf, 0);
-                            @memcpy(buf[0..s.len], s.*);
-                            if (bitval == 1) buf[byte_idx] |= (@as(u8, 1) << shift);
-                            srv.gpa.free(s.*);
-                            s.* = buf;
-                        }
-                        db.bumpVersion(key);
-                    },
-                    else => {
-                        try c.wrongType(out);
-                        return true;
-                    },
-                }
-            } else {
-                const new_len = byte_idx + 1;
-                const buf = try srv.gpa.alloc(u8, new_len);
-                @memset(buf, 0);
-                if (bitval == 1) buf[byte_idx] |= (@as(u8, 1) << shift);
-                errdefer srv.gpa.free(buf);
-                try db.putEntry(key, .{ .value = .{ .string = buf } });
-                db.bumpVersion(key);
+            var old: c.StringOutput = .{};
+            switch (api.readString(&sess, key, &old)) {
+                .found => {
+                    if (byte_idx < old.value.len) {
+                        old_bit = if ((old.value[byte_idx] >> shift) & 1 != 0) 1 else 0;
+                    }
+                },
+                .not_found => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                else => unreachable,
             }
+            const new_len = @max(old.value.len, byte_idx + 1);
+            const buf = try srv.gpa.alloc(u8, new_len);
+            defer srv.gpa.free(buf);
+            @memset(buf, 0);
+            if (old.value.len > 0) @memcpy(buf[0..old.value.len], old.value);
+            if (bitval == 1) buf[byte_idx] |= (@as(u8, 1) << shift) else buf[byte_idx] &= ~(@as(u8, 1) << shift);
+            _ = try api.upsertString(&sess, key, .{ .value = buf, .expire_at_ms = old.expire_at_ms });
             try out.int(old_bit);
             return true;
         },
@@ -608,59 +579,60 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .BITCOUNT => {
-            const e = db.getEntry(args[1], now);
-            if (e) |ent| {
-                switch (ent.value) {
-                    .string => |s| {
-                        var start: i64 = 0;
-                        var stop: i64 = @as(i64, @intCast(s.len)) - 1;
-                        var bit_mode = false;
-                        if (args.len >= 4) {
-                            start = util.parseInt(args[2]) catch {
-                                try c.integerErr(out);
-                                return true;
-                            };
-                            stop = util.parseInt(args[3]) catch {
-                                try c.integerErr(out);
-                                return true;
-                            };
-                            if (args.len >= 5) {
-                                if (c.eqi(args[4], "BIT")) {
-                                    bit_mode = true;
-                                } else if (c.eqi(args[4], "BYTE")) {
-                                    bit_mode = false;
-                                } else {
-                                    try c.syntaxErr(out);
-                                    return true;
-                                }
-                            }
-                        } else if (args.len == 3) {
-                            try c.syntaxErr(out);
+            var val: c.StringOutput = .{};
+            switch (api.readString(&sess, args[1], &val)) {
+                .found => {
+                    const s = val.value;
+                    var start: i64 = 0;
+                    var stop: i64 = @as(i64, @intCast(s.len)) - 1;
+                    var bit_mode = false;
+                    if (args.len >= 4) {
+                        start = util.parseInt(args[2]) catch {
+                            try c.integerErr(out);
                             return true;
-                        }
-                        var count: i64 = 0;
-                        if (bit_mode) {
-                            const total_bits = s.len * 8;
-                            const r = util.normalizeRange(start, stop, total_bits);
-                            if (!r.empty) {
-                                var bi = r.start;
-                                while (bi <= r.stop) : (bi += 1) {
-                                    const byte_idx = bi / 8;
-                                    const shift: u3 = @intCast(7 - (bi % 8));
-                                    if ((s[byte_idx] >> shift) & 1 != 0) count += 1;
-                                }
-                            }
-                        } else {
-                            const r = util.normalizeRange(start, stop, s.len);
-                            if (!r.empty) {
-                                for (s[r.start .. r.stop + 1]) |byte| count += @popCount(byte);
+                        };
+                        stop = util.parseInt(args[3]) catch {
+                            try c.integerErr(out);
+                            return true;
+                        };
+                        if (args.len >= 5) {
+                            if (c.eqi(args[4], "BIT")) {
+                                bit_mode = true;
+                            } else if (c.eqi(args[4], "BYTE")) {
+                                bit_mode = false;
+                            } else {
+                                try c.syntaxErr(out);
+                                return true;
                             }
                         }
-                        try out.int(count);
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else try out.int(0);
+                    } else if (args.len == 3) {
+                        try c.syntaxErr(out);
+                        return true;
+                    }
+                    var count: i64 = 0;
+                    if (bit_mode) {
+                        const total_bits = s.len * 8;
+                        const r = util.normalizeRange(start, stop, total_bits);
+                        if (!r.empty) {
+                            var bi = r.start;
+                            while (bi <= r.stop) : (bi += 1) {
+                                const byte_idx = bi / 8;
+                                const shift: u3 = @intCast(7 - (bi % 8));
+                                if ((s[byte_idx] >> shift) & 1 != 0) count += 1;
+                            }
+                        }
+                    } else {
+                        const r = util.normalizeRange(start, stop, s.len);
+                        if (!r.empty) {
+                            for (s[r.start .. r.stop + 1]) |byte| count += @popCount(byte);
+                        }
+                    }
+                    try out.int(count);
+                },
+                .not_found => try out.int(0),
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
+            }
             return true;
         },
 

@@ -368,6 +368,12 @@ def test_strings(port):
     eq(c.cmd("SETRANGE", "app", "0", ""), 12)
     eq(c.cmd("SETRANGE", "nokey", "0", ""), 0)
     eq(c.cmd("EXISTS", "nokey"), 0)
+    # APPEND/SETRANGE preserve an existing TTL.
+    eq(c.cmd("SET", "app:ttl", "ab", "EX", "100"), "OK")
+    eq(c.cmd("APPEND", "app:ttl", "cd"), 4)
+    eq(c.cmd("SETRANGE", "app:ttl", "1", "ZZ"), 4)
+    eq(c.cmd("GET", "app:ttl"), b"aZZd")
+    assert 90 <= c.cmd("TTL", "app:ttl") <= 100
     # MSET / MGET / MSETNX
     eq(c.cmd("MSET", "a", "1", "b", "2"), "OK")
     eq(c.cmd("MGET", "a", "b", "nope"), [b"1", b"2", None])
@@ -391,6 +397,11 @@ def test_strings(port):
     eq(c.cmd("INCRBYFLOAT", "f", "0.2"), b"0.3")
     eq(c.cmd("INCRBYFLOAT", "f", "-0.3"), b"0")
     expect_err(lambda: c.cmd("INCRBYFLOAT", "f", "inf"), "NaN")
+    eq(c.cmd("SET", "f:ttl", "1.5", "EX", "100"), "OK")
+    eq(c.cmd("INCRBYFLOAT", "f:ttl", "0.5"), b"2")
+    assert 90 <= c.cmd("TTL", "f:ttl") <= 100
+    eq(c.cmd("SET", "notfloat", "abc"), "OK")
+    expect_err(lambda: c.cmd("INCRBYFLOAT", "notfloat", "1.5"), "not a valid float")
     # Bits
     eq(c.cmd("SETBIT", "bits", "7", "1"), 0)
     eq(c.cmd("GETBIT", "bits", "7"), 1)
@@ -404,10 +415,19 @@ def test_strings(port):
     eq(c.cmd("BITCOUNT", "bytes", "0", "0"), 4)
     eq(c.cmd("BITCOUNT", "bytes", "1", "1"), 6)
     expect_err(lambda: c.cmd("SETBIT", "bits", "1", "2"), "bit is not")
+    eq(c.cmd("SET", "bit:ttl", "a", "EX", "100"), "OK")
+    eq(c.cmd("SETBIT", "bit:ttl", "0", "1"), 0)
+    eq(c.cmd("GETBIT", "bit:ttl", "0"), 1)
+    assert 90 <= c.cmd("TTL", "bit:ttl") <= 100
     # Wrong type
     eq(c.cmd("LPUSH", "mylist", "x"), 1)
     expect_err(lambda: c.cmd("GET", "mylist"), "WRONGTYPE")
     expect_err(lambda: c.cmd("INCR", "mylist"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("APPEND", "mylist", "x"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("SETRANGE", "mylist", "0", "x"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("SETBIT", "mylist", "0", "1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("BITCOUNT", "mylist"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("INCRBYFLOAT", "mylist", "1.5"), "WRONGTYPE")
     c.close()
 
 
@@ -481,14 +501,22 @@ def test_key_commands(port):
     eq(c.cmd("GET", "k3"), b"v1")
     eq(c.cmd("EXISTS", "k1"), 0)
     expect_err(lambda: c.cmd("RENAME", "missing", "x"), "no such key")
+    expect_err(lambda: c.cmd("RENAMENX", "missing", "x"), "no such key")
+    eq(c.cmd("RENAME", "k2", "k2"), "OK")
+    eq(c.cmd("RENAMENX", "k2", "k2"), 0)
     eq(c.cmd("RENAMENX", "k3", "k2"), 0)
     eq(c.cmd("RENAMENX", "k3", "k4"), 1)
     eq(c.cmd("GET", "k4"), b"v1")
+    eq(c.cmd("COPY", "missing", "k9"), 0)
+    eq(c.cmd("EXISTS", "k9"), 0)
     eq(c.cmd("COPY", "k4", "k5"), 1)
     eq(c.cmd("GET", "k5"), b"v1")
     eq(c.cmd("COPY", "k4", "k5"), 0)
     eq(c.cmd("COPY", "k4", "k5", "REPLACE"), 1)
     eq(c.cmd("COPY", "k4", "k5", "REPLACE", "DB", "1"), 1)
+    eq(c.cmd("SET", "cp:ttl", "v", "EX", "100"), "OK")
+    eq(c.cmd("COPY", "cp:ttl", "cp:ttl2"), 1)
+    assert 90 <= c.cmd("TTL", "cp:ttl2") <= 100
     eq(c.cmd("SELECT", "1"), "OK")
     eq(c.cmd("GET", "k5"), b"v1")
     eq(c.cmd("SELECT", "0"), "OK")
@@ -506,6 +534,15 @@ def test_key_commands(port):
     eq(c.cmd("COPY", "L", "L2"), 1)
     eq(c.cmd("LRANGE", "L2", "0", "-1"), [b"a", b"b"])
     assert 90 <= c.cmd("TTL", "L2") <= 100
+    # MOVE of compound types preserves TTL
+    eq(c.cmd("RPUSH", "mvL", "a", "b"), 2)
+    eq(c.cmd("EXPIRE", "mvL", "100"), 1)
+    eq(c.cmd("MOVE", "mvL", "1"), 1)
+    eq(c.cmd("EXISTS", "mvL"), 0)
+    eq(c.cmd("SELECT", "1"), "OK")
+    eq(c.cmd("LRANGE", "mvL", "0", "-1"), [b"a", b"b"])
+    assert 90 <= c.cmd("TTL", "mvL") <= 100
+    eq(c.cmd("SELECT", "0"), "OK")
     # SCAN iteration
     eq(c.cmd("FLUSHDB"), "OK")
     names = ["scan:%03d" % i for i in range(25)]
@@ -531,6 +568,7 @@ def test_key_commands(port):
     eq(c.cmd("UNLINK", "scan:000"), 1)
     eq(c.cmd("FLUSHALL"), "OK")
     eq(c.cmd("DBSIZE"), 0)
+    eq(c.cmd("RANDOMKEY"), None)
     c.close()
 
 

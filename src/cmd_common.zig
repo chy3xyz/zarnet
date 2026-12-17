@@ -18,6 +18,7 @@ pub const GarnetApi = garnet_api.Default;
 pub const StringOutput = garnet_api.StringOutput;
 pub const StringUpsert = garnet_api.StringUpsert;
 pub const KeyInfo = garnet_api.KeyInfo;
+pub const KeysOutput = garnet_api.KeysOutput;
 pub const Status = garnet_api.Status;
 
 pub const msg_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";

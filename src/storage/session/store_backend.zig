@@ -15,6 +15,7 @@ const StringOutput = api_types.StringOutput;
 const StringUpsert = api_types.StringUpsert;
 const ValueType = api_types.ValueType;
 const KeyInfo = api_types.KeyInfo;
+const KeysOutput = api_types.KeysOutput;
 
 pub const StoreBackend = struct {
     /// Reads a string value. `out.value` borrows from the store and stays
@@ -129,7 +130,126 @@ pub const StoreBackend = struct {
     pub fn watchVersion(sess: *const StorageSession, key: []const u8) u64 {
         return sess.db().watchVersion(key, sess.now());
     }
+
+    /// Enumerate live keys matching a glob pattern and optional value type
+    /// name, sorted lexicographically. Returned key slices borrow store memory
+    /// and remain valid while the caller holds the shard locks covering all
+    /// shards; out.keys is allocated with alloc and owned by the caller.
+    pub fn listKeys(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        pattern: []const u8,
+        type_filter: ?[]const u8,
+        out: *KeysOutput,
+    ) ApiError!void {
+        const db = sess.db();
+        const now = sess.now();
+        var list: std.ArrayList([]const u8) = .empty;
+        errdefer list.deinit(alloc);
+        for (db.shards) |*shard| {
+            var it = shard.entries.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.isExpired(now)) continue;
+                if (pattern.len != 1 or pattern[0] != '*') {
+                    if (!util.globMatch(pattern, e.key_ptr.*)) continue;
+                }
+                if (type_filter) |tf| {
+                    if (!std.ascii.eqlIgnoreCase(e.value_ptr.value.typeName(), tf)) continue;
+                }
+                try list.append(alloc, e.key_ptr.*);
+            }
+        }
+        const owned = try list.toOwnedSlice(alloc);
+        std.mem.sort([]const u8, owned, {}, lessKey);
+        out.* = .{ .keys = owned };
+    }
+
+    /// Count live (non-expired) keys in the session database.
+    pub fn liveCount(sess: *const StorageSession) usize {
+        return sess.db().liveCount(sess.now());
+    }
+
+    /// Rename src to dst. Returns .not_found when src is absent,
+    /// .already_exists for nx when src == dst or dst is present, and
+    /// .created/.updated otherwise. Versions are bumped only when an entry
+    /// actually moves; renaming onto itself is a no-op.
+    pub fn renameKey(
+        sess: *const StorageSession,
+        src: []const u8,
+        dst: []const u8,
+        nx: bool,
+    ) ApiError!Status {
+        const db = sess.db();
+        const now = sess.now();
+        _ = db.getEntry(src, now) orelse return .not_found;
+        if (std.mem.eql(u8, src, dst)) {
+            return if (nx) .already_exists else .updated;
+        }
+        const dst_exists = db.getEntry(dst, now) != null;
+        if (dst_exists and nx) return .already_exists;
+        var moved = db.takeEntry(src).?;
+        errdefer moved.deinit(sess.store.alloc);
+        try db.putEntry(dst, moved);
+        db.bumpVersion(src);
+        db.bumpVersion(dst);
+        return if (dst_exists) .updated else .created;
+    }
+
+    /// Copy src in src_sess to dst in dst_sess. Deep-copies compound values
+    /// and preserves the source TTL; only the destination version is bumped.
+    /// Returns .not_found when src is absent, .already_exists when dst is
+    /// present and replace is false, and .created/.updated otherwise.
+    pub fn copyKey(
+        src_sess: *const StorageSession,
+        dst_sess: *const StorageSession,
+        src: []const u8,
+        dst: []const u8,
+        replace: bool,
+    ) ApiError!Status {
+        const src_db = src_sess.db();
+        const dst_db = dst_sess.db();
+        const alloc = src_sess.store.alloc;
+        const src_entry = src_db.getEntry(src, src_sess.now()) orelse return .not_found;
+        const expire_at = src_entry.expire_at;
+        // Clone before touching the destination database: a destination
+        // lookup may lazily purge an expired entry and rehash the shard,
+        // invalidating src_entry.
+        var cloned = try src_entry.value.clone(alloc);
+        errdefer cloned.deinit(alloc);
+        const dst_exists = dst_db.getEntry(dst, dst_sess.now()) != null;
+        if (dst_exists and !replace) {
+            cloned.deinit(alloc);
+            return .already_exists;
+        }
+        try dst_db.putEntry(dst, .{ .value = cloned, .expire_at = expire_at });
+        dst_db.bumpVersion(dst);
+        return if (dst_exists) .updated else .created;
+    }
+
+    /// Move key from src_sess to dst_sess. Returns .not_found when absent in
+    /// source, .already_exists when present in destination, and .created after
+    /// moving the entry and bumping both versions.
+    pub fn moveKey(
+        src_sess: *const StorageSession,
+        dst_sess: *const StorageSession,
+        key: []const u8,
+    ) ApiError!Status {
+        const src_db = src_sess.db();
+        const dst_db = dst_sess.db();
+        _ = src_db.getEntry(key, src_sess.now()) orelse return .not_found;
+        if (dst_db.getEntry(key, dst_sess.now()) != null) return .already_exists;
+        var moved = src_db.takeEntry(key).?;
+        errdefer moved.deinit(src_sess.store.alloc);
+        try dst_db.putEntry(key, moved);
+        src_db.bumpVersion(key);
+        dst_db.bumpVersion(key);
+        return .created;
+    }
 };
+
+fn lessKey(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
 
 fn valueTypeOf(value: store_mod.Value) ValueType {
     return switch (value) {

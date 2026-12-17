@@ -21,6 +21,7 @@ pub const ValueType = api_types.ValueType;
 pub const StringOutput = api_types.StringOutput;
 pub const StringUpsert = api_types.StringUpsert;
 pub const KeyInfo = api_types.KeyInfo;
+pub const KeysOutput = api_types.KeysOutput;
 
 pub fn GarnetApi(comptime Backend: type) type {
     return struct {
@@ -58,6 +59,47 @@ pub fn GarnetApi(comptime Backend: type) type {
 
         pub fn watchVersion(sess: *const StorageSession, key: []const u8) u64 {
             return Backend.watchVersion(sess, key);
+        }
+
+        pub fn listKeys(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            pattern: []const u8,
+            type_filter: ?[]const u8,
+            out: *KeysOutput,
+        ) ApiError!void {
+            return Backend.listKeys(sess, alloc, pattern, type_filter, out);
+        }
+
+        pub fn liveCount(sess: *const StorageSession) usize {
+            return Backend.liveCount(sess);
+        }
+
+        pub fn renameKey(
+            sess: *const StorageSession,
+            src: []const u8,
+            dst: []const u8,
+            nx: bool,
+        ) ApiError!Status {
+            return Backend.renameKey(sess, src, dst, nx);
+        }
+
+        pub fn copyKey(
+            src_sess: *const StorageSession,
+            dst_sess: *const StorageSession,
+            src: []const u8,
+            dst: []const u8,
+            replace: bool,
+        ) ApiError!Status {
+            return Backend.copyKey(src_sess, dst_sess, src, dst, replace);
+        }
+
+        pub fn moveKey(
+            src_sess: *const StorageSession,
+            dst_sess: *const StorageSession,
+            key: []const u8,
+        ) ApiError!Status {
+            return Backend.moveKey(src_sess, dst_sess, key);
         }
     };
 }
@@ -213,4 +255,143 @@ test "garnet api concurrent increments are serialized by shard locks" {
     var out = StringOutput{};
     try std.testing.expectEqual(Status.found, Default.readString(&sess, "counter", &out));
     try std.testing.expectEqualStrings("2000", out.value);
+}
+
+fn expectListedKeys(
+    sess: *const StorageSession,
+    alloc: std.mem.Allocator,
+    pattern: []const u8,
+    type_filter: ?[]const u8,
+    expected: []const []const u8,
+) !void {
+    var out = KeysOutput{};
+    defer alloc.free(out.keys);
+    try Default.listKeys(sess, alloc, pattern, type_filter, &out);
+    try std.testing.expectEqual(expected.len, out.keys.len);
+    for (expected, out.keys) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "garnet api listKeys filters, sorts and skips expired keys" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addAll();
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    _ = try Default.upsertString(&sess, "k:b", .{ .value = "2" });
+    _ = try Default.upsertString(&sess, "k:a", .{ .value = "1" });
+    _ = try Default.upsertString(&sess, "other", .{ .value = "o" });
+    _ = try Default.upsertString(&sess, "gone", .{ .value = "x", .expire_at_ms = 1500 });
+    try st.db(0).putEntry("h", .{ .value = .{ .hash = std.StringHashMap([]u8).init(alloc) } });
+
+    try std.testing.expectEqual(@as(usize, 5), Default.liveCount(&sess));
+    try expectListedKeys(&sess, alloc, "*", null, &.{ "gone", "h", "k:a", "k:b", "other" });
+    try expectListedKeys(&sess, alloc, "k:*", null, &.{ "k:a", "k:b" });
+    try expectListedKeys(&sess, alloc, "nope*", null, &.{});
+    try expectListedKeys(&sess, alloc, "*", "hash", &.{"h"});
+    try expectListedKeys(&sess, alloc, "*", "STRING", &.{ "gone", "k:a", "k:b", "other" });
+
+    // Expired keys are filtered without being purged by listKeys.
+    sess.setNow(1600);
+    try std.testing.expectEqual(@as(usize, 4), Default.liveCount(&sess));
+    try expectListedKeys(&sess, alloc, "*", null, &.{ "h", "k:a", "k:b", "other" });
+}
+
+test "garnet api rename copy move preserve ttl and version semantics" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addAll();
+    g.lock();
+    defer g.unlock();
+
+    var s0 = StorageSession.init(&st, 0, 1000);
+    var s1 = StorageSession.init(&st, 1, 1000);
+    var out = StringOutput{};
+
+    // renameKey: missing source, self-rename no-op, nx conflicts, move with TTL.
+    _ = try Default.upsertString(&s0, "src", .{ .value = "value", .expire_at_ms = 9000 });
+    const dst_before = Default.watchVersion(&s0, "dst");
+    try std.testing.expectEqual(Status.not_found, try Default.renameKey(&s0, "missing", "x", false));
+    const src_v = Default.watchVersion(&s0, "src");
+    try std.testing.expectEqual(Status.updated, try Default.renameKey(&s0, "src", "src", false));
+    try std.testing.expectEqual(Status.already_exists, try Default.renameKey(&s0, "src", "src", true));
+    try std.testing.expectEqual(src_v, Default.watchVersion(&s0, "src"));
+    try std.testing.expectEqual(Status.created, try Default.renameKey(&s0, "src", "dst", false));
+    try std.testing.expect(!Default.exists(&s0, "src"));
+    try std.testing.expect(Default.watchVersion(&s0, "src") != src_v);
+    try std.testing.expect(Default.watchVersion(&s0, "dst") != dst_before);
+    try std.testing.expectEqual(Status.found, Default.readString(&s0, "dst", &out));
+    try std.testing.expectEqualStrings("value", out.value);
+    try std.testing.expectEqual(@as(?i64, 9000), out.expire_at_ms);
+
+    _ = try Default.upsertString(&s0, "other", .{ .value = "o" });
+    try std.testing.expectEqual(Status.already_exists, try Default.renameKey(&s0, "other", "dst", true));
+    try std.testing.expectEqual(Status.updated, try Default.renameKey(&s0, "other", "dst", false));
+    try std.testing.expect(!Default.exists(&s0, "other"));
+    try std.testing.expectEqual(Status.found, Default.readString(&s0, "dst", &out));
+    try std.testing.expectEqualStrings("o", out.value);
+    try std.testing.expectEqual(@as(?i64, null), out.expire_at_ms);
+
+    // copyKey: cross-db copy keeps TTL and does not bump the source version.
+    _ = try Default.upsertString(&s0, "src2", .{ .value = "v2", .expire_at_ms = 8000 });
+    const src2_v = Default.watchVersion(&s0, "src2");
+    const copy_dst_v = Default.watchVersion(&s1, "copy1");
+    try std.testing.expectEqual(Status.not_found, try Default.copyKey(&s0, &s1, "missing", "copy1", false));
+    try std.testing.expectEqual(Status.created, try Default.copyKey(&s0, &s1, "src2", "copy1", false));
+    try std.testing.expectEqual(src2_v, Default.watchVersion(&s0, "src2"));
+    try std.testing.expect(Default.watchVersion(&s1, "copy1") != copy_dst_v);
+    try std.testing.expectEqual(Status.found, Default.readString(&s1, "copy1", &out));
+    try std.testing.expectEqualStrings("v2", out.value);
+    try std.testing.expectEqual(@as(?i64, 8000), out.expire_at_ms);
+    try std.testing.expectEqual(Status.already_exists, try Default.copyKey(&s0, &s1, "src2", "copy1", false));
+    _ = try Default.upsertString(&s0, "src2", .{ .value = "v2b", .expire_at_ms = 8000 });
+    try std.testing.expectEqual(Status.updated, try Default.copyKey(&s0, &s1, "src2", "copy1", true));
+    try std.testing.expectEqual(Status.found, Default.readString(&s1, "copy1", &out));
+    try std.testing.expectEqualStrings("v2b", out.value);
+    try std.testing.expectEqual(@as(?i64, 8000), out.expire_at_ms);
+
+    // copyKey deep-copies compound values.
+    var list_val: std.ArrayList([]u8) = .empty;
+    try list_val.append(alloc, try alloc.dupe(u8, "a"));
+    try list_val.append(alloc, try alloc.dupe(u8, "b"));
+    try st.db(0).putEntry("clist", .{ .value = .{ .list = list_val }, .expire_at = 6000 });
+    try std.testing.expectEqual(Status.created, try Default.copyKey(&s0, &s1, "clist", "clist_copy", false));
+    try std.testing.expectEqual(ValueType.list, Default.valueType(&s1, "clist_copy"));
+    try std.testing.expectEqual(ValueType.list, Default.valueType(&s0, "clist"));
+    switch (st.db(1).getEntry("clist_copy", 1000).?.value) {
+        .list => |l| {
+            try std.testing.expectEqual(@as(usize, 2), l.items.len);
+            try std.testing.expectEqualStrings("a", l.items[0]);
+            try std.testing.expectEqualStrings("b", l.items[1]);
+        },
+        else => try std.testing.expect(false),
+    }
+
+    // moveKey: moves across databases, bumps both versions, rejects conflicts.
+    _ = try Default.upsertString(&s0, "mv", .{ .value = "m", .expire_at_ms = 7000 });
+    const mv_v0 = Default.watchVersion(&s0, "mv");
+    const mv_dst_v0 = Default.watchVersion(&s1, "mv");
+    try std.testing.expectEqual(Status.not_found, try Default.moveKey(&s0, &s1, "missing"));
+    try std.testing.expectEqual(Status.created, try Default.moveKey(&s0, &s1, "mv"));
+    try std.testing.expect(!Default.exists(&s0, "mv"));
+    try std.testing.expect(Default.watchVersion(&s0, "mv") != mv_v0);
+    try std.testing.expect(Default.watchVersion(&s1, "mv") != mv_dst_v0);
+    try std.testing.expectEqual(Status.found, Default.readString(&s1, "mv", &out));
+    try std.testing.expectEqualStrings("m", out.value);
+    try std.testing.expectEqual(@as(?i64, 7000), out.expire_at_ms);
+    try std.testing.expectEqual(Status.not_found, try Default.moveKey(&s0, &s1, "mv"));
+    _ = try Default.upsertString(&s0, "mv", .{ .value = "second" });
+    try std.testing.expectEqual(Status.already_exists, try Default.moveKey(&s0, &s1, "mv"));
+    try std.testing.expect(Default.exists(&s0, "mv"));
 }

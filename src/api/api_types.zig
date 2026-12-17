@@ -12,6 +12,9 @@ pub const Status = enum {
     invalid_value,
     /// Integer operation exceeded the i64 range (distinct from invalid_value).
     overflow,
+    /// Destination key already exists for a create-only operation such as
+    /// RENAMENX or COPY without REPLACE.
+    already_exists,
 };
 
 /// Narrow error set for storage API operations. Allocation failure is the
@@ -60,4 +63,12 @@ pub const StringUpsert = struct {
 pub const KeyInfo = struct {
     value_type: ValueType = .none,
     expire_at_ms: ?i64 = null,
+};
+
+/// Borrowed list of keys returned by key enumeration. The key slices point
+/// into storage and stay valid only while the caller still holds the shard
+/// locks covering the enumerated keys; the outer slice is allocated with the
+/// allocator passed to the API call and must be freed by the caller.
+pub const KeysOutput = struct {
+    keys: [][]const u8 = &.{},
 };
