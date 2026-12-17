@@ -327,14 +327,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             var old: c.StringOutput = .{};
             switch (api.readString(&sess, key, &old)) {
                 .found => {
-                    const new_len = std.math.add(usize, old.value.len, value.len) catch {
-                        try out.err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
-                        return true;
-                    };
-                    if (new_len > resp_max) {
-                        try out.err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
-                        return true;
-                    }
+                    const new_len = old.value.len + value.len;
                     const buf = try srv.gpa.alloc(u8, new_len);
                     defer srv.gpa.free(buf);
                     @memcpy(buf[0..old.value.len], old.value);
