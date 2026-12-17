@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const striped = @import("sync/striped_lock.zig");
+const util = @import("util.zig");
 
 /// How a command locates the keys it reads or writes.
 pub const KeyMode = enum {
@@ -77,10 +78,15 @@ pub const Spec = struct {
                     if (d < args.len) guard.addKey(args[d]);
                 }
                 if (self.key.numkeys_at >= args.len) return;
-                const n = std.fmt.parseInt(usize, args[self.key.numkeys_at], 10) catch return;
+                // Match the command handlers' integer parsing (util.parseInt)
+                // so every accepted numkeys spelling is locked. Invalid or
+                // non-positive values make the handler error before touching
+                // the store, so locking nothing there is safe.
+                const n = util.parseInt(args[self.key.numkeys_at]) catch return;
+                if (n <= 0) return;
                 if (self.key.keys_start >= args.len) return;
                 const avail = args.len - self.key.keys_start;
-                const key_count = @min(n, avail);
+                const key_count: usize = if (n >= @as(i64, @intCast(avail))) avail else @intCast(n);
                 var i: usize = 0;
                 while (i < key_count) : (i += 1) {
                     guard.addKey(args[self.key.keys_start + i]);
@@ -439,6 +445,14 @@ test "key specs extract only real key arguments" {
         expected.addKey(p0);
         expected.addKey(p1);
         try std.testing.expectEqual(expected.want, g.want);
+        // Leading plus is accepted by the handler's parser and must lock too.
+        var g3 = locks.guard();
+        s.addKeyLocks(&g3, &.{ "SINTERCARD", "+2", p0, p1, "LIMIT", p2 });
+        try std.testing.expectEqual(expected.want, g3.want);
+        // Non-positive numkeys is rejected by the handler before store access.
+        var g4 = locks.guard();
+        s.addKeyLocks(&g4, &.{ "SINTERCARD", "-1", p0, p1 });
+        try std.testing.expectEqual(@as(usize, 0), g4.wantedCount());
     }
     {
         // FLUSHDB locks all shards.
