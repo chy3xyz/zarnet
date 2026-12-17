@@ -328,6 +328,16 @@ def test_strings(port):
     eq(c.cmd("SET", "e", "v2", "KEEPTTL"), "OK")
     ttl2 = c.cmd("TTL", "e")
     assert 95 <= ttl2 <= 100, ttl2
+    # SET KEEPTTL overwrites non-string values through GarnetApi overwrite/keyInfo.
+    eq(c.cmd("RPUSH", "keep:list", "a"), 1)
+    eq(c.cmd("EXPIRE", "keep:list", "100"), 1)
+    eq(c.cmd("SET", "keep:list", "str", "KEEPTTL"), "OK")
+    eq(c.cmd("GET", "keep:list"), b"str")
+    assert 90 <= c.cmd("TTL", "keep:list") <= 100
+    # SET over a non-string with GET returns WRONGTYPE without overwriting.
+    eq(c.cmd("RPUSH", "get:list", "a"), 1)
+    expect_err(lambda: c.cmd("SET", "get:list", "v", "GET"), "WRONGTYPE")
+    eq(c.cmd("LRANGE", "get:list", "0", "-1"), [b"a"])
     eq(c.cmd("SETEX", "e2", "50", "v"), "OK")
     assert 48 <= c.cmd("TTL", "e2") <= 50
     eq(c.cmd("PSETEX", "e3", "50000", "v"), "OK")
@@ -339,6 +349,9 @@ def test_strings(port):
     eq(c.cmd("GETEX", "e", "PERSIST"), b"v2")
     eq(c.cmd("TTL", "e"), -1)
     eq(c.cmd("GETEX", "e"), b"v2")
+    eq(c.cmd("GETEX", "getex:missing"), None)
+    eq(c.cmd("GETEX", "getex:missing", "EX", "30"), None)
+    eq(c.cmd("EXISTS", "getex:missing"), 0)
     # APPEND / STRLEN / GETRANGE / SETRANGE
     eq(c.cmd("APPEND", "app", "Hello"), 5)
     eq(c.cmd("APPEND", "app", " World"), 11)
@@ -369,6 +382,8 @@ def test_strings(port):
     eq(c.cmd("DECR", "n"), 9)
     eq(c.cmd("DECRBY", "n", "4"), 5)
     eq(c.cmd("SET", "notnum", "abc"), "OK")
+    expect_err(lambda: c.cmd("INCR", "notnum"), "not an integer")
+    eq(c.cmd("SET", "notnum", "1_0"), "OK")
     expect_err(lambda: c.cmd("INCR", "notnum"), "not an integer")
     eq(c.cmd("SET", "big", str(2**63 - 1)), "OK")
     expect_err(lambda: c.cmd("INCR", "big"), "overflow")
@@ -419,6 +434,17 @@ def test_expiry(port):
     eq(c.cmd("EXPIRE", "x", "200", "GT"), 1)
     eq(c.cmd("EXPIRE", "x", "50", "LT"), 1)
     expect_err(lambda: c.cmd("EXPIRE", "x", "10", "NX", "XX"), "not compatible")
+    # A key with no expiry counts as +infinity for GT/LT.
+    eq(c.cmd("SET", "noexp", "1"), "OK")
+    eq(c.cmd("EXPIRE", "noexp", "100", "GT"), 0)
+    eq(c.cmd("EXPIRE", "noexp", "100", "LT"), 1)
+    assert 98 <= c.cmd("TTL", "noexp") <= 100
+    # PERSIST/TTL work on non-string keys via keyInfo.
+    eq(c.cmd("RPUSH", "persist:list", "a", "b"), 2)
+    eq(c.cmd("EXPIRE", "persist:list", "100"), 1)
+    eq(c.cmd("PERSIST", "persist:list"), 1)
+    eq(c.cmd("TTL", "persist:list"), -1)
+    eq(c.cmd("PERSIST", "persist:list"), 0)
     # Actual expiry
     eq(c.cmd("PEXPIRE", "x", "80"), 1)
     time.sleep(0.15)

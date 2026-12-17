@@ -21,12 +21,15 @@ def bench(port, total=100000, pipeline=100, value=b"x" * 64):
     # Warm up
     s.sendall(encode(["SET", "bench:key", value]))
     read_line(f)
+    # Pre-encode one pipelined operation so client-side Python work does not
+    # bottleneck the measured server throughput.
+    set_one = encode(["SET", "bench:key", value])
+    get_one = encode(["GET", "bench:key"])
     start = time.perf_counter()
     done = 0
     while done < total:
         n = min(pipeline, total - done)
-        payload = b"".join(encode(["SET", "bench:key", value]) for _ in range(n))
-        s.sendall(payload)
+        s.sendall(set_one * n)
         for _ in range(n):
             read_line(f)
         done += n
@@ -36,8 +39,7 @@ def bench(port, total=100000, pipeline=100, value=b"x" * 64):
     done = 0
     while done < total:
         n = min(pipeline, total - done)
-        payload = b"".join(encode(["GET", "bench:key"]) for _ in range(n))
-        s.sendall(payload)
+        s.sendall(get_one * n)
         for _ in range(n):
             hdr = read_line(f)
             ln = int(hdr[1:].strip())

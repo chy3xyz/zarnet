@@ -6,6 +6,179 @@ const std = @import("std");
 const striped = @import("sync/striped_lock.zig");
 const util = @import("util.zig");
 
+/// Packed bit set parsed at compile time from Spec.flags strings.
+pub const CommandFlags = packed struct(u32) {
+    write: bool = false,
+    readonly: bool = false,
+    denyoom: bool = false,
+    admin: bool = false,
+    pubsub: bool = false,
+    noscript: bool = false,
+    blocking: bool = false,
+    fast: bool = false,
+    _reserved: u24 = 0,
+};
+
+/// Dense command identifier. Field order and values match specs indices;
+/// the comptime block after specs verifies both stay in lockstep.
+pub const CommandId = enum(u8) {
+    GET = 0,
+    SET = 1,
+    SETNX = 2,
+    SETEX = 3,
+    PSETEX = 4,
+    GETSET = 5,
+    GETDEL = 6,
+    GETEX = 7,
+    MGET = 8,
+    MSET = 9,
+    MSETNX = 10,
+    APPEND = 11,
+    STRLEN = 12,
+    GETRANGE = 13,
+    SUBSTR = 14,
+    SETRANGE = 15,
+    INCR = 16,
+    DECR = 17,
+    INCRBY = 18,
+    DECRBY = 19,
+    INCRBYFLOAT = 20,
+    SETBIT = 21,
+    GETBIT = 22,
+    BITCOUNT = 23,
+    DEL = 24,
+    UNLINK = 25,
+    EXISTS = 26,
+    TOUCH = 27,
+    TYPE = 28,
+    KEYS = 29,
+    SCAN = 30,
+    RANDOMKEY = 31,
+    RENAME = 32,
+    RENAMENX = 33,
+    COPY = 34,
+    MOVE = 35,
+    EXPIRE = 36,
+    PEXPIRE = 37,
+    EXPIREAT = 38,
+    PEXPIREAT = 39,
+    TTL = 40,
+    PTTL = 41,
+    EXPIRETIME = 42,
+    PEXPIRETIME = 43,
+    PERSIST = 44,
+    DBSIZE = 45,
+    FLUSHDB = 46,
+    FLUSHALL = 47,
+    SELECT = 48,
+    LPUSH = 49,
+    RPUSH = 50,
+    LPUSHX = 51,
+    RPUSHX = 52,
+    LPOP = 53,
+    RPOP = 54,
+    LLEN = 55,
+    LRANGE = 56,
+    LINDEX = 57,
+    LSET = 58,
+    LREM = 59,
+    LTRIM = 60,
+    LPOS = 61,
+    LMOVE = 62,
+    RPOPLPUSH = 63,
+    LINSERT = 64,
+    HSET = 65,
+    HMSET = 66,
+    HSETNX = 67,
+    HGET = 68,
+    HMGET = 69,
+    HGETALL = 70,
+    HDEL = 71,
+    HKEYS = 72,
+    HVALS = 73,
+    HLEN = 74,
+    HEXISTS = 75,
+    HSTRLEN = 76,
+    HINCRBY = 77,
+    HINCRBYFLOAT = 78,
+    HRANDFIELD = 79,
+    HSCAN = 80,
+    SADD = 81,
+    SREM = 82,
+    SMEMBERS = 83,
+    SISMEMBER = 84,
+    SMISMEMBER = 85,
+    SCARD = 86,
+    SPOP = 87,
+    SRANDMEMBER = 88,
+    SMOVE = 89,
+    SINTER = 90,
+    SUNION = 91,
+    SDIFF = 92,
+    SINTERSTORE = 93,
+    SUNIONSTORE = 94,
+    SDIFFSTORE = 95,
+    SINTERCARD = 96,
+    SSCAN = 97,
+    ZADD = 98,
+    ZREM = 99,
+    ZSCORE = 100,
+    ZMSCORE = 101,
+    ZCARD = 102,
+    ZCOUNT = 103,
+    ZRANK = 104,
+    ZREVRANK = 105,
+    ZRANGE = 106,
+    ZREVRANGE = 107,
+    ZRANGEBYSCORE = 108,
+    ZREVRANGEBYSCORE = 109,
+    ZRANGEBYLEX = 110,
+    ZREVRANGEBYLEX = 111,
+    ZLEXCOUNT = 112,
+    ZINCRBY = 113,
+    ZPOPMIN = 114,
+    ZPOPMAX = 115,
+    ZREMRANGEBYRANK = 116,
+    ZREMRANGEBYSCORE = 117,
+    ZREMRANGEBYLEX = 118,
+    ZUNIONSTORE = 119,
+    ZINTERSTORE = 120,
+    ZRANDMEMBER = 121,
+    ZSCAN = 122,
+    SUBSCRIBE = 123,
+    UNSUBSCRIBE = 124,
+    PSUBSCRIBE = 125,
+    PUNSUBSCRIBE = 126,
+    PUBLISH = 127,
+    PUBSUB = 128,
+    MULTI = 129,
+    EXEC = 130,
+    DISCARD = 131,
+    WATCH = 132,
+    UNWATCH = 133,
+    PING = 134,
+    ECHO = 135,
+    QUIT = 136,
+    AUTH = 137,
+    HELLO = 138,
+    RESET = 139,
+    CLIENT = 140,
+    CONFIG = 141,
+    INFO = 142,
+    COMMAND = 143,
+    TIME = 144,
+    SAVE = 145,
+    BGSAVE = 146,
+    LASTSAVE = 147,
+    SHUTDOWN = 148,
+    DEBUG = 149,
+    MEMORY = 150,
+    OBJECT = 151,
+    ROLE = 152,
+    WAIT = 153,
+    LOLWUT = 154,
+};
+
 /// How a command locates the keys it reads or writes.
 pub const KeyMode = enum {
     /// Command never touches the keyspace.
@@ -276,44 +449,87 @@ pub const specs = [_]Spec{
     .{ .name = "LOLWUT", .arity = -1, .key = k_none },
 };
 
-/// Indices into specs sorted by command name, computed at compile time.
-/// The compile-time check below rejects duplicate names.
-const sorted_indices: [specs.len]usize = blk: {
-    @setEvalBranchQuota(100000);
-    var idx: [specs.len]usize = undefined;
-    for (&idx, 0..) |*slot, i| slot.* = i;
-    var i: usize = 1;
-    while (i < idx.len) : (i += 1) {
-        const v = idx[i];
-        var j = i;
-        while (j > 0 and std.mem.order(u8, specs[idx[j - 1]].name, specs[v].name) == .gt) : (j -= 1) {
-            idx[j] = idx[j - 1];
+/// Compile-time parse of Spec.flags strings into packed flags. Unknown flag
+/// tokens or duplicate command names fail compilation.
+const spec_flags: [specs.len]CommandFlags = blk: {
+    @setEvalBranchQuota(200000);
+    var parsed: [specs.len]CommandFlags = undefined;
+    for (specs, 0..) |s, i| {
+        var f: CommandFlags = .{};
+        var tokens = std.mem.tokenizeScalar(u8, s.flags, ' ');
+        while (tokens.next()) |tok| {
+            if (std.mem.eql(u8, tok, "write")) {
+                f.write = true;
+            } else if (std.mem.eql(u8, tok, "readonly")) {
+                f.readonly = true;
+            } else if (std.mem.eql(u8, tok, "denyoom")) {
+                f.denyoom = true;
+            } else if (std.mem.eql(u8, tok, "admin")) {
+                f.admin = true;
+            } else if (std.mem.eql(u8, tok, "pubsub")) {
+                f.pubsub = true;
+            } else if (std.mem.eql(u8, tok, "noscript")) {
+                f.noscript = true;
+            } else if (std.mem.eql(u8, tok, "blocking")) {
+                f.blocking = true;
+            } else if (std.mem.eql(u8, tok, "fast")) {
+                f.fast = true;
+            } else {
+                @compileError("unknown command flag in specs: " ++ tok);
+            }
         }
-        idx[j] = v;
-    }
-    i = 1;
-    while (i < idx.len) : (i += 1) {
-        if (std.mem.eql(u8, specs[idx[i - 1]].name, specs[idx[i]].name)) {
-            @compileError("duplicate command name in specs: " ++ specs[idx[i]].name);
+        parsed[i] = f;
+        var j: usize = i + 1;
+        while (j < specs.len) : (j += 1) {
+            if (std.mem.eql(u8, s.name, specs[j].name)) {
+                @compileError("duplicate command name in specs: " ++ s.name);
+            }
         }
     }
-    break :blk idx;
+    break :blk parsed;
 };
 
-// Note: callers pass an already uppercased command name.
-pub fn find(name: []const u8) ?*const Spec {
-    var lo: usize = 0;
-    var hi: usize = specs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const s = &specs[sorted_indices[mid]];
-        switch (std.mem.order(u8, name, s.name)) {
-            .lt => hi = mid,
-            .gt => lo = mid + 1,
-            .eq => return s,
+comptime {
+    if (specs.len != @typeInfo(CommandId).@"enum".field_names.len) {
+        @compileError("CommandId field count does not match specs");
+    }
+    for (specs, 0..) |s, i| {
+        const id: CommandId = @fromBackingInt(@intCast(@as(u8, @intCast(i))));
+        if (!std.mem.eql(u8, s.name, @tagName(id))) {
+            @compileError("CommandId/specs mismatch: " ++ s.name);
         }
     }
-    return null;
+}
+
+/// Static string map from uppercase command name to CommandId (O(1) probe
+/// within equal-length buckets). Callers must uppercase the raw input first.
+const command_map = std.StaticStringMap(CommandId).initEnum();
+
+pub const Resolved = struct {
+    id: CommandId,
+    spec: *const Spec,
+    flags: CommandFlags,
+};
+
+/// Resolve an already uppercased command name to its id, spec and flags.
+pub fn lookup(name: []const u8) ?Resolved {
+    const id = command_map.get(name) orelse return null;
+    const idx: usize = @backingInt(id);
+    return .{ .id = id, .spec = &specs[idx], .flags = spec_flags[idx] };
+}
+
+pub fn specOf(id: CommandId) *const Spec {
+    return &specs[@backingInt(id)];
+}
+
+pub fn flagsOf(id: CommandId) CommandFlags {
+    return spec_flags[@backingInt(id)];
+}
+
+/// Compatibility helper for callers that only need the spec.
+pub fn find(name: []const u8) ?*const Spec {
+    const resolved = lookup(name) orelse return null;
+    return resolved.spec;
 }
 
 pub fn count() usize {
@@ -494,4 +710,42 @@ test "spec lookup finds every command and rejects unknown names" {
     }
     try std.testing.expect(find("NOTACOMMAND") == null);
     try std.testing.expect(find("get") == null); // callers uppercase first
+}
+
+test "static lookup agrees with specs order and string flags" {
+    for (specs, 0..) |s, i| {
+        const resolved = lookup(s.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(CommandId, @fromBackingInt(@intCast(@as(u8, @intCast(i))))), resolved.id);
+        try std.testing.expect(resolved.spec == &specs[i]);
+        try std.testing.expectEqual(s.isWrite(), resolved.flags.write);
+        try std.testing.expectEqual(s.isPubSub(), resolved.flags.pubsub);
+        try std.testing.expectEqual(std.mem.indexOf(u8, s.flags, "readonly") != null, resolved.flags.readonly);
+        try std.testing.expectEqual(std.mem.indexOf(u8, s.flags, "denyoom") != null, resolved.flags.denyoom);
+        try std.testing.expectEqual(std.mem.indexOf(u8, s.flags, "admin") != null, resolved.flags.admin);
+        try std.testing.expectEqual(std.mem.indexOf(u8, s.flags, "noscript") != null, resolved.flags.noscript);
+        try std.testing.expectEqual(std.mem.indexOf(u8, s.flags, "fast") != null, resolved.flags.fast);
+        try std.testing.expect(!resolved.flags.blocking);
+        try std.testing.expect(specOf(resolved.id) == resolved.spec);
+        try std.testing.expectEqual(resolved.flags, flagsOf(resolved.id));
+    }
+    try std.testing.expect(lookup("get") == null);
+    try std.testing.expect(lookup("NOTACOMMAND") == null);
+    try std.testing.expect(lookup("GET").?.flags.readonly);
+    try std.testing.expect(!lookup("GET").?.flags.write);
+    try std.testing.expect(lookup("SET").?.flags.write);
+    try std.testing.expect(lookup("SET").?.flags.denyoom);
+    try std.testing.expect(!lookup("SET").?.flags.fast);
+    try std.testing.expect(lookup("SUBSCRIBE").?.flags.pubsub);
+    try std.testing.expect(lookup("CLIENT").?.flags.admin);
+    // Flag spelling is substring based for isWrite/isPubSub; ensure no command
+    // relies on a substring that is not a real flag token.
+    var set_count: usize = 0;
+    for (specs) |s| {
+        var toks = std.mem.tokenizeScalar(u8, s.flags, ' ');
+        while (toks.next()) |tok| {
+            if (lookup(s.name).?.flags.write and std.mem.eql(u8, tok, "write")) set_count += 1;
+            try std.testing.expect(tok.len > 0);
+        }
+    }
+    try std.testing.expect(set_count > 50);
 }

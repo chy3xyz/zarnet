@@ -10,6 +10,8 @@ pub const Status = enum {
     deleted,
     wrong_type,
     invalid_value,
+    /// Integer operation exceeded the i64 range (distinct from invalid_value).
+    overflow,
 };
 
 /// Narrow error set for storage API operations. Allocation failure is the
@@ -45,7 +47,17 @@ pub const StringOutput = struct {
 };
 
 /// Input for upserting a string value. The backend copies the bytes.
+/// When overwrite is false an existing non-string value yields .wrong_type;
+/// when true (Redis SET/SETEX semantics) any existing value is replaced.
 pub const StringUpsert = struct {
     value: []const u8,
+    expire_at_ms: ?i64 = null,
+    overwrite: bool = false,
+};
+
+/// Type and expiration metadata for any live key (used by TTL/EXPIRE/PERSIST
+/// and SET KEEPTTL without requiring the value to be a string).
+pub const KeyInfo = struct {
+    value_type: ValueType = .none,
     expire_at_ms: ?i64 = null,
 };

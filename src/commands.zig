@@ -68,34 +68,41 @@ fn clearWatchedLocked(srv: *Server, cl: *Client) void {
     cl.watched.clearRetainingCapacity();
 }
 
-fn eq(cmd: []const u8, comptime name: []const u8) bool {
-    return std.mem.eql(u8, cmd, name);
-}
-
 fn upperName(buf: []u8, raw: []const u8) ?[]const u8 {
     if (raw.len > buf.len) return null;
     for (raw, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
     return buf[0..raw.len];
 }
 
-fn isAllowedInPubSub(cmd: []const u8) bool {
-    return eq(cmd, "SUBSCRIBE") or eq(cmd, "UNSUBSCRIBE") or eq(cmd, "PSUBSCRIBE") or
-        eq(cmd, "PUNSUBSCRIBE") or eq(cmd, "PING") or eq(cmd, "QUIT") or eq(cmd, "RESET");
+fn isAllowedInPubSub(id: specs.CommandId) bool {
+    return switch (id) {
+        .SUBSCRIBE, .UNSUBSCRIBE, .PSUBSCRIBE, .PUNSUBSCRIBE, .PING, .QUIT, .RESET => true,
+        else => false,
+    };
 }
 
-fn notQueued(cmd: []const u8) bool {
-    return eq(cmd, "MULTI") or eq(cmd, "EXEC") or eq(cmd, "DISCARD") or
-        eq(cmd, "WATCH") or eq(cmd, "RESET") or eq(cmd, "QUIT");
+fn notQueued(id: specs.CommandId) bool {
+    return switch (id) {
+        .MULTI, .EXEC, .DISCARD, .WATCH, .RESET, .QUIT => true,
+        else => false,
+    };
 }
 
-fn dispatchHandlers(srv: *Server, cl: *Client, cmd: []const u8, args: []const []const u8, out: *Out) !bool {
-    if (try cmd_string.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_key.dispatch(srv, cl, cmd, args, out)) return true;
+fn dispatchHandlers(
+    srv: *Server,
+    cl: *Client,
+    id: specs.CommandId,
+    cmd: []const u8,
+    args: []const []const u8,
+    out: *Out,
+) !bool {
+    if (try cmd_string.dispatch(srv, cl, id, args, out)) return true;
+    if (try cmd_key.dispatch(srv, cl, id, args, out)) return true;
     if (try cmd_list.dispatch(srv, cl, cmd, args, out)) return true;
     if (try cmd_hash.dispatch(srv, cl, cmd, args, out)) return true;
     if (try cmd_set.dispatch(srv, cl, cmd, args, out)) return true;
     if (try cmd_zset.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_pubsub.dispatch(srv, cl, cmd, args, out)) return true;
+    if (try cmd_pubsub.dispatch(srv, cl, id, args, out)) return true;
     if (try cmd_server.dispatch(srv, cl, cmd, args, out)) return true;
     return false;
 }
@@ -131,11 +138,14 @@ fn dispatchInner(
     const maybe_cmd = upperName(&name_buf, raw_cmd);
     const cmd: []const u8 = maybe_cmd orelse raw_cmd;
 
-    const spec = (if (maybe_cmd != null) specs.find(cmd) else null) orelse {
+    const resolved = (if (maybe_cmd != null) specs.lookup(cmd) else null) orelse {
         if (cl.in_multi and !from_exec) cl.multi_error = true;
         try out.errFmt("ERR unknown command '{s}', with args beginning with: ", .{raw_cmd});
         return;
     };
+    const spec = resolved.spec;
+    const id = resolved.id;
+    const flags = resolved.flags;
 
     const argc: i32 = @intCast(args.len);
     const arity_ok = if (spec.arity > 0) argc == spec.arity else argc >= -spec.arity;
@@ -145,17 +155,22 @@ fn dispatchInner(
         return;
     }
 
-    if (!cl.authed and !(eq(cmd, "AUTH") or eq(cmd, "HELLO") or eq(cmd, "QUIT") or eq(cmd, "RESET"))) {
-        try out.err("NOAUTH Authentication required.");
-        return;
+    if (!cl.authed) {
+        switch (id) {
+            .AUTH, .HELLO, .QUIT, .RESET => {},
+            else => {
+                try out.err("NOAUTH Authentication required.");
+                return;
+            },
+        }
     }
 
-    if (cl.isInPubSub() and cl.proto < 3 and !isAllowedInPubSub(cmd)) {
+    if (cl.isInPubSub() and cl.proto < 3 and !isAllowedInPubSub(id)) {
         try out.errFmt("ERR Can't execute '{s}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context", .{raw_cmd});
         return;
     }
 
-    if (cl.in_multi and !from_exec and !notQueued(cmd)) {
+    if (cl.in_multi and !from_exec and !notQueued(id)) {
         const owned = try dupArgs(srv.gpa, args);
         cl.meta_mu.lockUncancelable(srv.io);
         defer cl.meta_mu.unlock(srv.io);
@@ -169,7 +184,7 @@ fn dispatchInner(
     }
 
     // ---- transaction control ----
-    if (eq(cmd, "MULTI")) {
+    if (id == .MULTI) {
         setLastCmd(srv, cl, raw_cmd);
         if (cl.in_multi) {
             try out.err("ERR MULTI calls can not be nested");
@@ -184,7 +199,7 @@ fn dispatchInner(
         return;
     }
 
-    if (eq(cmd, "DISCARD")) {
+    if (id == .DISCARD) {
         setLastCmd(srv, cl, raw_cmd);
         if (!cl.in_multi) {
             try out.err("ERR DISCARD without MULTI");
@@ -201,7 +216,7 @@ fn dispatchInner(
         return;
     }
 
-    if (eq(cmd, "EXEC")) {
+    if (id == .EXEC) {
         setLastCmd(srv, cl, raw_cmd);
         if (!cl.in_multi) {
             try out.err("ERR EXEC without MULTI");
@@ -230,8 +245,8 @@ fn dispatchInner(
             if (q.args.len == 0) continue;
             var qbuf: [64]u8 = undefined;
             const qname = upperName(&qbuf, q.args[0]) orelse continue;
-            const qspec = specs.find(qname) orelse continue;
-            qspec.addKeyLocks(&guard, q.args);
+            const qresolved = specs.lookup(qname) orelse continue;
+            qresolved.spec.addKeyLocks(&guard, q.args);
         }
         guard.lock();
         defer guard.unlock();
@@ -280,7 +295,7 @@ fn dispatchInner(
         return;
     }
 
-    if (eq(cmd, "WATCH")) {
+    if (id == .WATCH) {
         setLastCmd(srv, cl, raw_cmd);
         if (cl.in_multi) {
             try out.err("ERR WATCH inside MULTI is not allowed");
@@ -308,7 +323,7 @@ fn dispatchInner(
         return;
     }
 
-    if (eq(cmd, "UNWATCH")) {
+    if (id == .UNWATCH) {
         setLastCmd(srv, cl, raw_cmd);
         cl.meta_mu.lockUncancelable(srv.io);
         clearWatchedLocked(srv, cl);
@@ -331,7 +346,7 @@ fn dispatchInner(
     _ = active_guard;
 
     const started = out.buf.items.len;
-    const handled = try dispatchHandlers(srv, cl, cmd, args, out);
+    const handled = try dispatchHandlers(srv, cl, id, cmd, args, out);
     if (!handled) {
         try out.errFmt("ERR unknown command '{s}'", .{raw_cmd});
         return;
@@ -339,7 +354,7 @@ fn dispatchInner(
     setLastCmd(srv, cl, raw_cmd);
     bumpProcessed(srv);
 
-    if (spec.isWrite() and !spec.manual_aof) {
+    if (flags.write and !spec.manual_aof) {
         const produced = out.buf.items[started..];
         if (produced.len == 0 or produced[0] != '-') {
             srv.aofLog(cl.db, args);

@@ -20,6 +20,7 @@ pub const ApiError = api_types.ApiError;
 pub const ValueType = api_types.ValueType;
 pub const StringOutput = api_types.StringOutput;
 pub const StringUpsert = api_types.StringUpsert;
+pub const KeyInfo = api_types.KeyInfo;
 
 pub fn GarnetApi(comptime Backend: type) type {
     return struct {
@@ -33,6 +34,10 @@ pub fn GarnetApi(comptime Backend: type) type {
 
         pub fn valueType(sess: *const StorageSession, key: []const u8) ValueType {
             return Backend.valueType(sess, key);
+        }
+
+        pub fn keyInfo(sess: *const StorageSession, key: []const u8, out: *KeyInfo) Status {
+            return Backend.keyInfo(sess, key, out);
         }
 
         pub fn upsertString(sess: *const StorageSession, key: []const u8, input: StringUpsert) ApiError!Status {
@@ -124,6 +129,32 @@ test "garnet api string lifecycle and status transitions" {
     try std.testing.expectEqual(Status.wrong_type, Default.readString(&sess, hash_key, &out));
     try std.testing.expectEqual(Status.wrong_type, try Default.upsertString(&sess, hash_key, .{ .value = "x" }));
     try std.testing.expectEqual(Status.wrong_type, try Default.incrementInt(&sess, hash_key, 1, &num));
+
+    // keyInfo exposes type and expiry for any key without reading its value.
+    var info = KeyInfo{};
+    try std.testing.expectEqual(Status.not_found, Default.keyInfo(&sess, "missing", &info));
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, hash_key, &info));
+    try std.testing.expectEqual(ValueType.hash, info.value_type);
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    _ = try Default.upsertString(&sess, key, .{ .value = "7", .expire_at_ms = 7000 });
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, key, &info));
+    try std.testing.expectEqual(ValueType.string, info.value_type);
+    try std.testing.expectEqual(@as(?i64, 7000), info.expire_at_ms);
+
+    // overwrite=true replaces a non-string value (SET semantics).
+    try std.testing.expectEqual(Status.updated, try Default.upsertString(&sess, hash_key, .{ .value = "now-string", .overwrite = true }));
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, hash_key));
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, hash_key, &out));
+    try std.testing.expectEqualStrings("now-string", out.value);
+
+    // Overflow is distinct from invalid stored integer text.
+    _ = try Default.upsertString(&sess, key, .{ .value = "9223372036854775807" });
+    try std.testing.expectEqual(Status.overflow, try Default.incrementInt(&sess, key, 1, &num));
+    _ = try Default.upsertString(&sess, key, .{ .value = "1_0" });
+    try std.testing.expectEqual(Status.invalid_value, try Default.incrementInt(&sess, key, 1, &num));
+    // undo the overwrite test on hash_key before delete/expiry checks below,
+    // which only touch key and hash_key (hash_key stays a string from here).
+    _ = Default.delete(&sess, hash_key);
 
     // delete reports whether the key existed and bumps the version.
     const before_del = Default.watchVersion(&sess, key);

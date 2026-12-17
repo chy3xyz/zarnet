@@ -5,6 +5,7 @@
 const std = @import("std");
 const api_types = @import("../../api/api_types.zig");
 const store_mod = @import("../../store.zig");
+const util = @import("../../util.zig");
 const session_mod = @import("../session/storage_session.zig");
 
 const StorageSession = session_mod.StorageSession;
@@ -13,6 +14,7 @@ const ApiError = api_types.ApiError;
 const StringOutput = api_types.StringOutput;
 const StringUpsert = api_types.StringUpsert;
 const ValueType = api_types.ValueType;
+const KeyInfo = api_types.KeyInfo;
 
 pub const StoreBackend = struct {
     /// Reads a string value. `out.value` borrows from the store and stays
@@ -34,13 +36,15 @@ pub const StoreBackend = struct {
 
     pub fn valueType(sess: *const StorageSession, key: []const u8) ValueType {
         const e = sess.db().getEntry(key, sess.now()) orelse return .none;
-        return switch (e.value) {
-            .string => .string,
-            .list => .list,
-            .set => .set,
-            .hash => .hash,
-            .zset => .zset,
-        };
+        return valueTypeOf(e.value);
+    }
+
+    /// Type and absolute expiry of any live key. Returns .not_found when the
+    /// key is absent or already expired at the session timestamp.
+    pub fn keyInfo(sess: *const StorageSession, key: []const u8, out: *KeyInfo) Status {
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        out.* = .{ .value_type = valueTypeOf(e.value), .expire_at_ms = e.expire_at };
+        return .found;
     }
 
     /// Insert or replace a string value. Returns .wrong_type when the key
@@ -52,7 +56,9 @@ pub const StoreBackend = struct {
         if (existing) |e| {
             switch (e.value) {
                 .string => {},
-                else => return .wrong_type,
+                else => {
+                    if (!input.overwrite) return .wrong_type;
+                },
             }
         }
         const alloc = sess.store.alloc;
@@ -88,11 +94,11 @@ pub const StoreBackend = struct {
         var current: i64 = 0;
         if (existing) |e| {
             switch (e.value) {
-                .string => |s| current = std.fmt.parseInt(i64, s, 10) catch return .invalid_value,
+                .string => |s| current = util.parseInt(s) catch return .invalid_value,
                 else => return .wrong_type,
             }
         }
-        const next = std.math.add(i64, current, delta) catch return .invalid_value;
+        const next = std.math.add(i64, current, delta) catch return .overflow;
         var num_buf: [24]u8 = undefined;
         const text = std.fmt.bufPrint(&num_buf, "{d}", .{next}) catch unreachable;
         const alloc = sess.store.alloc;
@@ -124,3 +130,13 @@ pub const StoreBackend = struct {
         return sess.db().watchVersion(key, sess.now());
     }
 };
+
+fn valueTypeOf(value: store_mod.Value) ValueType {
+    return switch (value) {
+        .string => .string,
+        .list => .list,
+        .set => .set,
+        .hash => .hash,
+        .zset => .zset,
+    };
+}
