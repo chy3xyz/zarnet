@@ -16,16 +16,18 @@ fn lessStr(_: void, a: []const u8, b: []const u8) bool {
 fn collectKeys(srv: *Server, db: *store.Database, now: i64, pattern: []const u8, type_filter: ?[]const u8) ![][]const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(srv.gpa);
-    var it = db.entries.iterator();
-    while (it.next()) |e| {
-        if (e.value_ptr.isExpired(now)) continue;
-        if (pattern.len != 1 or pattern[0] != '*') {
-            if (!util.globMatch(pattern, e.key_ptr.*)) continue;
+    for (db.shards) |*shard| {
+        var it = shard.entries.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.isExpired(now)) continue;
+            if (pattern.len != 1 or pattern[0] != '*') {
+                if (!util.globMatch(pattern, e.key_ptr.*)) continue;
+            }
+            if (type_filter) |tf| {
+                if (!c.eqi(e.value_ptr.value.typeName(), tf)) continue;
+            }
+            try list.append(srv.gpa, e.key_ptr.*);
         }
-        if (type_filter) |tf| {
-            if (!c.eqi(e.value_ptr.value.typeName(), tf)) continue;
-        }
-        try list.append(srv.gpa, e.key_ptr.*);
     }
     const owned = try list.toOwnedSlice(srv.gpa);
     std.mem.sort([]const u8, owned, {}, lessStr);
@@ -146,9 +148,10 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
     }
 
     if (c.eqi(cmd, "EXISTS")) {
+        var sess = c.openSession(srv, cl, now);
         var count: i64 = 0;
         for (args[1..]) |key| {
-            if (db.getEntry(key, now) != null) count += 1;
+            if (c.GarnetApi.exists(&sess, key)) count += 1;
         }
         try out.int(count);
         return true;
@@ -164,9 +167,8 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
     }
 
     if (c.eqi(cmd, "TYPE")) {
-        if (db.getEntry(args[1], now)) |e| {
-            try out.simple(e.value.typeName());
-        } else try out.simple("none");
+        var sess = c.openSession(srv, cl, now);
+        try out.simple(c.GarnetApi.valueType(&sess, args[1]).name());
         return true;
     }
 
@@ -229,9 +231,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
     if (c.eqi(cmd, "RANDOMKEY")) {
         var list: std.ArrayList([]const u8) = .empty;
         defer list.deinit(srv.gpa);
-        var it = db.entries.iterator();
-        while (it.next()) |e| {
-            if (!e.value_ptr.isExpired(now)) try list.append(srv.gpa, e.key_ptr.*);
+        for (db.shards) |*shard| {
+            var it = shard.entries.iterator();
+            while (it.next()) |e| {
+                if (!e.value_ptr.isExpired(now)) try list.append(srv.gpa, e.key_ptr.*);
+            }
         }
         if (list.items.len == 0) {
             try out.nil();
@@ -258,9 +262,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             try out.int(0);
             return true;
         }
-        const kv = db.entries.fetchRemove(src).?;
-        srv.gpa.free(kv.key);
-        try db.putEntry(dst, kv.value);
+        {
+            var moved = db.takeEntry(src).?;
+            errdefer moved.deinit(srv.gpa);
+            try db.putEntry(dst, moved);
+        }
         db.bumpVersion(src);
         db.bumpVersion(dst);
         if (nx) try out.int(1) else try out.ok();
@@ -337,9 +343,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             try out.int(0);
             return true;
         }
-        const kv = db.entries.fetchRemove(key).?;
-        srv.gpa.free(kv.key);
-        try dest_db.putEntry(key, kv.value);
+        {
+            var moved = db.takeEntry(key).?;
+            errdefer moved.deinit(srv.gpa);
+            try dest_db.putEntry(key, moved);
+        }
         db.bumpVersion(key);
         dest_db.bumpVersion(key);
         try out.int(1);
@@ -431,7 +439,9 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             try out.err("ERR DB index is out of range");
             return true;
         }
+        cl.meta_mu.lockUncancelable(srv.io);
         cl.db = @intCast(n);
+        cl.meta_mu.unlock(srv.io);
         try out.ok();
         return true;
     }

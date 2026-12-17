@@ -5,11 +5,16 @@ const server = @import("server.zig");
 const store = @import("store.zig");
 const resp = @import("resp.zig");
 const util = @import("util.zig");
+const storage_session = @import("storage/session/storage_session.zig");
+const garnet_api = @import("api/garnet_api.zig");
 
 pub const Allocator = std.mem.Allocator;
 pub const Server = server.Server;
 pub const Client = server.Client;
 pub const Out = resp.Out;
+pub const StorageSession = storage_session.StorageSession;
+/// Default GarnetApi implementation backed by the sharded in-memory store.
+pub const GarnetApi = garnet_api.Default;
 
 pub const msg_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";
 pub const msg_integer = "ERR value is not an integer or out of range";
@@ -35,6 +40,18 @@ pub fn eqi(a: []const u8, b: []const u8) bool {
 
 pub fn dbOf(srv: *Server, c: *Client) *store.Database {
     return srv.store.db(c.db);
+}
+
+/// Build a storage session for the client's currently selected database.
+/// The caller must already hold (or the command dispatcher holds) the shard
+/// locks for any key accessed through the returned session.
+pub fn openSession(srv: *Server, c: *Client, now: i64) StorageSession {
+    return StorageSession.init(&srv.store, c.db, now);
+}
+
+/// Build a storage session for an explicit database index.
+pub fn openSessionAt(srv: *Server, db_index: u16, now: i64) StorageSession {
+    return StorageSession.init(&srv.store, db_index, now);
 }
 
 pub fn nowMs(srv: *Server) i64 {

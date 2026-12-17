@@ -12,7 +12,7 @@ const ZEntry = c.ZEntry;
 
 fn createZSet(db: *store.Database, key: []const u8) !*store.ZSet {
     try db.putEntry(key, .{ .value = .{ .zset = store.ZSet.init(db.alloc) } });
-    return &db.entries.getPtr(key).?.value.zset;
+    return &db.entryPtr(key).?.value.zset;
 }
 
 fn maybeDeleteEmptyZSet(db: *store.Database, key: []const u8, count: usize) void {

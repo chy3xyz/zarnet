@@ -565,6 +565,7 @@ pub const GarnetApi = struct {
 };
 ```
 
+- **M1 第二批已落地（过渡实现）**：`src/api/api_types.zig`（`Status`/`ApiError`/`ValueType`/`StringOutput`/`StringUpsert`）、`src/storage/session/storage_session.zig`（`StorageSession{store, db_index, now_ms}`）、`src/storage/session/store_backend.zig`（在分片内存 store 上实现 `readString/exists/valueType/upsertString/delete/incrementInt/setExpireAt/watchVersion`，要求调用方持分片锁）、`src/api/garnet_api.zig`（编译期泛型 `GarnetApi(Backend)` 与默认 `GarnetApi(StoreBackend)`）。`WATCH/EXEC` 版本校验与 `TYPE/EXISTS` 已走该接口；对象级读写与集群路由仍按原计划在 M2/M4 扩展。`StringOutput.value` 借用存储内存，仅在持有对应分片锁期间有效。
 - `Status` 对齐 Tsavorite 操作结果枚举（`Found`/`NotFound`/`InPlaceUpdated`/`CopyUpdated`/`Deleted`/`Created` 等），命令处理器据此产生 RESP 回复；只有真正的异常（OOM、设备 I/O、类型错误）走窄错误集。
 - 输入/输出为 tagged union：`Input = union(enum) { set: StringInput, list: ListInput, hash: HashInput, ... }`，`StringOutput`/`ObjectOutput`/`UnifiedOutput` 复用会话输出缓冲（零分配或仅临时 arena）。
 - 集群模式通过 `cluster_api.zig` 包装：命令进入前按 key specs 计算槽位、检查所有权、可能重定向；本地执行仍调用同一个 `GarnetApi`（与 Garnet ClusterSession 调本地 API 一致）。
@@ -1064,7 +1065,15 @@ pub const Routing = union(enum) {
   - `src/net/recv_buffer.zig`：池化接收缓冲，支持数据保留、compaction、仅在写满时按已收字节倍增（单步 ≤8×，上限 `max_frame_len`=1 GiB，不在仅收到头部时预分配整帧）与空闲收缩；
   - `src/server.zig`：连接循环切换到自管接收缓冲 + 增量解析器，请求参数仅在本次命令执行期间有效；`src/specs.zig` 改为编译期排序索引 + 二分查找并编译期查重；
   - 验证：`zig build test` 27/27；`tests/integration.py` 17/17（新增协议分片/大值/协议错误组）；redis-py RESP2/3 通过；三个交叉编译目标通过；Debug 构建集成测试通过；ReleaseFast pipeline=100 基准 SET≈65.7 万、GET≈79.3 万 ops/s（对比 M0 基线约 61 万/79 万，无退化）；
-  - 待完成（M1 第二批）：消除全局 `Server.mutex`（分片/键锁 + `GarnetApi`/`StorageSession`）、`Sender` 有界异步发送队列与慢客户端策略、`CommandFlags/KeySpec/CommandId` 编译期元数据与静态分派、多客户端并发正确性与扩展基准。
+- **实施进度（第二批，已完成）**：
+  - `src/sync/striped_lock.zig`：跨所有 DB 共享的 64 分片 `std.Io.Mutex` 数组 `ShardLocks`、键映射 `shardForKey = Wyhash(key) & 63`、位图守卫 `ShardGuard`（升序加锁/逆序释放，支持单键/多键/`addAll`），含映射分布、guard 锁序与 4 线程同键串行化单测；
+  - `src/store.zig`：`Database` 拆为 64 个 `Shard`（各自持有 `entries/versions/version_seq`），新增 `entryPtr/takeEntry/liveStats`；`getEntry/remove/putEntry/bumpVersion/watchVersion` 按分片路由；同一键在所有 DB 中共享同一把分片锁，覆盖 `MOVE/COPY` 跨 DB；
+  - `src/specs.zig`：新增 `KeyMode/KeySpec/addKeyLocks`，为 155 条命令标注键位置（`range` 支持步长与区间、`numkeys` 支持目标键+可变键数、`all_shards`、`none`），并加单测强制“每条命令要么有键元数据、要么在 29 条无键白名单中”，覆盖 MSET 隔位取键、ZUNIONSTORE/SINTERCARD 截断、FLUSHDB 全分片、MEMORY/OBJECT 第 3 参数与 WATCH 全键；
+  - `src/server.zig`：删除全局 `Server.mutex`，拆分为 `shard_locks`、`aof_mu`、`pubsub_mu`、`clients_mu`、`cfg_mu`、`Client.meta_mu`；统计计数与 `lastsave_ms` 改 `std.atomic.Value`；`aofLog` 内部持 `aof_mu`；`requirepass` 通过 `cfg_mu` 辅助函数读写；Pub/Sub 交付保持 `pubsub_mu`（防客户端指针 UAF）并短暂取目标 `meta_mu` 读协议版本；`CLIENT LIST` 持 `clients_mu` 并按 `pubsub_mu → meta_mu` 读取每客户端快照；固定锁序为 `shard_locks → {aof_mu, pubsub_mu, clients_mu, cfg_mu, meta_mu}`、`clients_mu → pubsub_mu → meta_mu`、`pubsub_mu → meta_mu`；
+  - `src/commands.zig`：`dispatchLocked` 改为 `dispatch`；普通命令按 `KeySpec` 收集分片并加锁后调用处理器；`EXEC` 预锁 WATCH 键与队列命令键并集（遇到 `.all_shards` 则全部分片），嵌套命令通过 `prelocked` 指针复用 guard 不再重复加锁；`WATCH/EXEC` 版本校验通过 `GarnetApi/StorageSession`；队列/WATCH 状态在 `meta_mu` 下维护；`AOF` 自动记录仍发生在分片锁内；
+  - 命令适配：`cmd_key`（`EXISTS/TYPE` 走 API、`RENAME/MOVE` 用 `takeEntry` + `errdefer`、`KEYS/SCAN/RANDOMKEY` 遍历分片、`SELECT` 在 `meta_mu` 下改 `db`）、`cmd_server`（INFO/CLIENT/CONFIG/AUTH/HELLO/RESET 锁域与原子统计、INFO keyspace 用 `liveStats`）、`cmd_pubsub`（加锁辅助函数与频道名副本）、`cmd_hash/list/set/zset`（`entryPtr` 替代直接访问分片 map）；
+  - 验证：`zig build test` 36/36；`tests/integration.py` 18/18（新增分片锁压力组：12 线程混合 INCR/HSET/ZINCRBY/SET、8 线程逆序 MSET 防死锁、6 线程 WATCH/MULTI/EXEC CAS 最终值精确）；Debug 构建集成测试通过；redis-py RESP2/3 通过；三目标交叉编译通过；ReleaseFast pipeline=100 基准 SET≈64.9 万、GET≈78.3 万 ops/s（对比第一批 65.7 万/79.3 万在噪声范围内，无退化）；额外跨锁域混合压力测试（Pub/Sub、CLIENT LIST、RESET/AUTH、SELECT/MOVE、CONFIG GET、连接频繁进出）零错误、零挂起；
+  - 待完成（M1 剩余）：`Sender` 有界异步发送队列与慢客户端策略（当前 Pub/Sub 交付仍在 `pubsub_mu` 内直接写 socket，是过渡例外）、`CommandFlags/CommandId` 静态分派、更多命令逐步迁到 `GarnetApi`、多客户端并发扩展基准对比表。
 
 ### M2：存储引擎 v1（Tsavorite 风格）
 

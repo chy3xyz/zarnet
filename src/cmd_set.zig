@@ -11,7 +11,7 @@ const Out = c.Out;
 
 fn createSet(db: *store.Database, key: []const u8) !*std.StringHashMap(void) {
     try db.putEntry(key, .{ .value = .{ .set = std.StringHashMap(void).init(db.alloc) } });
-    return &db.entries.getPtr(key).?.value.set;
+    return &db.entryPtr(key).?.value.set;
 }
 
 fn maybeDeleteEmptySet(db: *store.Database, key: []const u8, count: usize) void {
@@ -436,7 +436,7 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
         } else {
             dst_set = try createSet(db, dst);
         }
-        const ss = &db.entries.getPtr(src).?.value.set;
+        const ss = &db.entryPtr(src).?.value.set;
         if (ss.fetchRemove(member)) |kv| srv.gpa.free(kv.key);
         _ = try store.setAdd(srv.gpa, dst_set, member);
         maybeDeleteEmptySet(db, src, ss.count());

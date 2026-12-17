@@ -10,7 +10,7 @@ Zarnet 使用 Zig 0.17.1 标准库（`std.Io`、`std.Thread`、`std.Io.Mutex`、
 - **155 个命令**：字符串、通用键/过期、列表、哈希、集合、有序集合、发布订阅、事务（MULTI/EXEC/WATCH）、连接与运维命令。
 - **毫秒级过期**：`EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 支持 `NX/XX/GT/LT`，惰性淘汰过期键。
 - **AOF 持久化**：`--appendonly yes` 开启，追加式日志 + 启动回放，自动修正相对过期时间为绝对 `PEXPIREAT`，支持多 DB 回放，崩溃残留的半条记录会被截断。
-- **多客户端并发**：每连接一个线程，全局存储互斥锁保护数据一致性；发布订阅推送通过每客户端输出锁串行化。
+- **多客户端并发**：每连接一个线程；存储按 64 个分片使用键锁（Wyhash 映射、固定升序加锁、逆序释放），多键命令按命令键元数据加锁，`EXEC` 对 WATCH 键与队列命令键集合做合并预锁；AOF、Pub/Sub、客户端注册表、配置与每客户端元数据使用独立锁域，统计计数与时间戳为原子变量；发布订阅推送通过每客户端输出锁串行化。
 - **无外部依赖**：仅依赖 Zig 0.17.1 标准库，Linux / macOS / Windows 均可编译。
 
 ## 构建
@@ -125,12 +125,13 @@ print(s.recv(64))  # b'+OK\r\n'
                                        v
                 +----------------------------------------------+
                 |  server.zig  Server / Client / PubSub / AOF  |
-                |  std.Io.Mutex global store lock              |
+                |  独立锁域: shard / aof / pubsub / clients /  |
+                |  cfg / per-client meta + 原子统计            |
                 +----------------------+-----------------------+
                                        v
                 +----------------------------------------------+
                 |  commands.zig  validation -> MULTI/EXEC ->   |
-                |  handler chain -> stats -> AOF logging       |
+                |  KeySpec 分片加锁 -> API -> handler -> AOF   |
                 +----------------------+-----------------------+
                                        v
                 +----------------------------------------------+
@@ -139,15 +140,18 @@ print(s.recv(64))  # b'+OK\r\n'
                 +----------------------+-----------------------+
                                        v
                 +----------------------------------------------+
-                |  store.zig  Store -> [Database] -> Entry     |
+                |  api/GarnetApi + storage/session             |
+                |  StoreBackend -> store.zig                   |
+                |  Store -> [Database] -> 64 x Shard -> Entry  |
                 |  string | list | set | hash | zset + expiry  |
                 +----------------------------------------------+
 ```
 
-- **请求生命周期**：每连接线程使用池化接收缓冲（`net/recv_buffer.zig`，初值 64 KiB，写满时按已收字节倍增、单步不超过 8 倍，空闲时收缩）读入字节流 → `protocol/request.zig` 增量零拷贝解析（multibulk 参数指向接收缓冲；inline 分词进请求级 Arena）→ 加锁 → 编译期排序索引二分查表（`specs.zig`）与参数个数校验 → 鉴权/订阅模式限制 → 事务排队或执行 → 写入内存回复缓冲区 → 解锁 → 通过连接自己的写缓冲发送。
-- **存储**：16 个逻辑 DB（可配置），每个 DB 为 `StringHashMap(Entry)`；`Entry` 包含类型化 `Value` 与可选毫秒过期时间。所有键、值、集合元素都有明确所有权，`deinit` 递归释放。
-- **事务**：`WATCH` 记录每个键在 `Database.versions` 中的版本号；任何写命令通过 `bumpVersion` 递增；`EXEC` 时版本不一致则返回空数组并放弃执行。
-- **发布订阅**：`Server.pubsub_channels` / `pubsub_patterns` 维护频道/模式到客户端列表的映射；`PUBLISH` 在全局锁内直接向订阅者 socket 写入消息（获取订阅者 `out_mu`，加锁顺序固定为 `server.mutex -> client.out_mu`，不会死锁）。
+- **请求生命周期**：每连接线程使用池化接收缓冲（`net/recv_buffer.zig`，初值 64 KiB，写满时按已收字节倍增、单步不超过 8 倍，空闲时收缩）读入字节流 → `protocol/request.zig` 增量零拷贝解析（multibulk 参数指向接收缓冲；inline 分词进请求级 Arena）→ 编译期排序索引二分查表（`specs.zig`）与参数个数校验 → 鉴权/订阅模式限制 → 事务排队或执行 → 按 `KeySpec` 提取键并由 `ShardGuard` 升序加锁（`EXEC` 预锁 WATCH 键与队列键的并集）→ 调用 `GarnetApi` / 处理器 → 写入内存回复缓冲区 → 释放分片锁 → 通过连接自己的写缓冲发送。
+- **存储**：16 个逻辑 DB（可配置），每个 DB 分为 64 个分片（`Database.shards`），每个 `Shard` 拥有独立的 `entries` / `versions` / `version_seq`；键的分片号由 `Wyhash(key) & 63` 决定，与分片锁数组完全一致，因此同一键在所有 DB 中共享同一把锁，天然覆盖 `MOVE`/`COPY` 跨 DB 与事务预锁。`Entry` 包含类型化 `Value` 与可选毫秒过期时间。所有键、值、集合元素都有明确所有权，`deinit` 递归释放。
+- **API 层**：`storage/session/storage_session.zig` 提供 `StorageSession`（存储指针、当前 DB、命令时间戳）；`storage/session/store_backend.zig` 在分片 store 上实现字符串/存在性/类型/删除/整数原子递增/过期/版本操作；`api/garnet_api.zig` 通过编译期泛型 `GarnetApi(Backend)` 暴露统一接口，默认实现为 `StoreBackend`。`WATCH`/`EXEC` 版本校验与 `TYPE`/`EXISTS` 已走该接口，后续里程碑可替换后端实现。
+- **事务**：`WATCH` 记录每个键在分片 `versions` 中的版本号；任何写命令通过 `bumpVersion` 递增；`EXEC` 先合并加锁 WATCH 键与队列命令的键，再校验版本（不一致返回空数组并放弃执行），嵌套命令复用外层 guard 不重复加锁。
+- **发布订阅**：`Server.pubsub_channels` / `pubsub_patterns` 维护频道/模式到客户端列表的映射；`PUBLISH` 在 `pubsub_mu` 内直接向订阅者 socket 写入消息（保持该锁避免客户端指针在交付期间被释放；获取订阅者 `meta_mu` 读协议版本、`out_mu` 写 socket）。锁序固定为 `shard_locks -> {aof_mu, pubsub_mu, clients_mu, cfg_mu, client.meta_mu}`、`clients_mu -> pubsub_mu -> client.meta_mu`、`pubsub_mu -> client.meta_mu`，不会死锁。
 - **持久化**：写命令在成功后追加到 AOF；相对时间命令（`SET EX/PX`、`SETEX`、`EXPIRE` 等）转换为规范的 `SET` + `PEXPIREAT` 记录，`SPOP` 转换为 `SREM` 记录，多 DB 写入前自动插入 `SELECT`。启动时完整回放并截断损坏的尾部记录。
 - **内存预算与缓冲池**：`common/memory_budget.zig` 提供原子预算记账、峰值与上限；`common/buffer_pool.zig` 按 2 的幂大小类（256 B–1 MiB）复用缓冲并记账，大块请求直接向分配器申请、释放即归还。
 
@@ -155,8 +159,8 @@ print(s.recv(64))  # b'+OK\r\n'
 
 ## 测试
 
-- `zig build test`：27 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、数据结构克隆、命令表唯一性与二分查找、内存预算并发、缓冲池复用/预算/并发、零拷贝 RESP 解析分片与协议错误、接收缓冲增长与收缩等）。
-- `python3 tests/integration.py`：17 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、分片到达与大值（1.6 MiB）接收缓冲增长、协议错误断开、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复与残缺尾部记录截断、8 线程并发 INCR 等。当前结果：**17 passed, 0 failed**。
+- `zig build test`：36 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、64 分片隔离与迁移、数据结构克隆、命令表唯一性与二分查找、全部 155 命令的 `KeySpec` 覆盖与无键白名单、MSET/ZUNIONSTORE/SINTERCARD/FLUSHDB/MEMORY/WATCH 键提取、分片锁映射/固定锁序与并发串行化、StorageSession 选择与时间戳、GarnetApi 字符串生命周期/类型错误/过期/版本及 4 线程并发原子计数、内存预算并发、缓冲池复用/预算/并发、零拷贝 RESP 解析分片与协议错误、接收缓冲增长与收缩等）。
+- `python3 tests/integration.py`：18 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、分片到达与大值（1.6 MiB）接收缓冲增长、协议错误断开、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复与残缺尾部记录截断、8 线程并发 INCR、12 线程混合 INCR/HSET/ZINCRBY/SET、逆序多键 MSET 防死锁与 6 线程 WATCH/MULTI/EXEC CAS 重试精确计数等。当前结果：**18 passed, 0 failed**。
 - `python3 tests/redis_py_test.py [port]`（可选，需要 `pip install redis`）：使用真实 `redis-py` 客户端分别以 RESP2 与 RESP3 验证连接、管道、事务、WATCH、Pub/Sub、SCAN、各数据类型与错误类型。当前结果：**protocol=2 OK, protocol=3 OK**。
 - 交叉编译验证：`x86_64-linux-gnu`、`aarch64-linux-gnu`、`x86_64-windows-gnu` 均可通过 `zig build -Dtarget=...` 编译（运行测试在 macOS arm64 本机完成）。
 
@@ -167,8 +171,8 @@ print(s.recv(64))  # b'+OK\r\n'
 ```bash
 ./zig-out/bin/zarnet --port 6379 &
 python3 bench/bench.py 6379 50000
-# SET: 50000 ops in 0.076s = 656699 ops/sec (pipeline=100)
-# GET: 50000 ops in 0.063s = 793214 ops/sec (pipeline=100)
+# SET: 50000 ops in 0.077s = 649396 ops/sec (pipeline=100)
+# GET: 50000 ops in 0.064s = 782596 ops/sec (pipeline=100)
 ```
 
 吞吐取决于机器与客户端管道深度，建议在自己的环境实测。
@@ -181,7 +185,7 @@ Zarnet 是行为与目标层面的独立重写：参考了 Garnet 作为 Redis �
 
 - 集群分片 / slot 迁移、Garnet 特有的键迁移与复制（replication）
 - TLS、ACL 用户系统、Lua 脚本（EVAL）、Redis Streams、HyperLogLog、GEO
-- RDB 快照、AOF 重写（BGREWRITEAOF）、分片/无全局锁并发模型与异步发送队列（M1 第二批）
+- RDB 快照、AOF 重写（BGREWRITEAOF）、异步发送队列与慢客户端背压（M1 剩余项；分片键锁、去除全局 `Server.mutex` 与 `GarnetApi`/`StorageSession` 接口已在 M1 第二批落地）
 - 内存上限淘汰策略（maxmemory-policy 目前仅返回配置值）
 - 有序集合为「哈希表 + 查询时排序」，适合中等规模数据；超大规模场景可替换为跳表实现
 - `SCAN/HSCAN/SSCAN/ZSCAN` 的游标是对排序后快照列表的偏移量（非 Redis 哈希表游标），在迭代期间键集合变化时可能出现重复或遗漏；静态数据集下可完整遍历

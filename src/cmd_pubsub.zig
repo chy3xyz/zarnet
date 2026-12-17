@@ -108,27 +108,20 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
                 try c.syntaxErr(out);
                 return true;
             }
-            var names: std.ArrayList([]const u8) = .empty;
-            defer names.deinit(srv.gpa);
-            var it = srv.pubsub_channels.iterator();
-            while (it.next()) |e| {
-                if (e.value_ptr.items.len == 0) continue;
-                if (pattern.len != 1 or pattern[0] != '*') {
-                    if (!util.globMatch(pattern, e.key_ptr.*)) continue;
-                }
-                try names.append(srv.gpa, e.key_ptr.*);
+            const names = try srv.pubsubChannelNames(srv.gpa, pattern);
+            defer {
+                for (names) |n| srv.gpa.free(n);
+                srv.gpa.free(names);
             }
-            try out.arrayLen(names.items.len);
-            for (names.items) |n| try out.bulk(n);
+            try out.arrayLen(names.len);
+            for (names) |n| try out.bulk(n);
             return true;
         }
         if (c.eqi(args[1], "NUMSUB")) {
             try out.arrayLen((args.len - 2) * 2);
             for (args[2..]) |channel| {
                 try out.bulk(channel);
-                var n: i64 = 0;
-                if (srv.pubsub_channels.getPtr(channel)) |list| n = @intCast(list.items.len);
-                try out.int(n);
+                try out.int(@intCast(srv.pubsubNumSub(channel)));
             }
             return true;
         }
@@ -137,7 +130,7 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
                 try c.syntaxErr(out);
                 return true;
             }
-            try out.int(@intCast(srv.pubsub_patterns.count()));
+            try out.int(@intCast(srv.pubsubPatternCount()));
             return true;
         }
         try out.err("ERR Unknown PUBSUB subcommand or wrong number of arguments for the given subcommand");

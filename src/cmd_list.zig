@@ -11,7 +11,7 @@ const Out = c.Out;
 
 fn createList(db: *store.Database, key: []const u8) !*std.ArrayList([]u8) {
     try db.putEntry(key, .{ .value = .{ .list = .empty } });
-    return &db.entries.getPtr(key).?.value.list;
+    return &db.entryPtr(key).?.value.list;
 }
 
 fn maybeDeleteEmptyList(db: *store.Database, key: []const u8, len: usize) void {
@@ -418,7 +418,7 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
         } else {
             dst_list = try createList(db, dst);
         }
-        const src_list = &db.entries.getPtr(src).?.value.list;
+        const src_list = &db.entryPtr(src).?.value.list;
         const item = store.listPop(src_list, srv.gpa, from_left) orelse {
             try out.nil();
             return true;

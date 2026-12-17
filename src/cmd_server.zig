@@ -79,7 +79,7 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
     }
     if (want(section_filter, "Clients")) {
         try buf.print(alloc, "# Clients\r\n", .{});
-        try buf.print(alloc, "connected_clients:{d}\r\n", .{srv.clients.items.len});
+        try buf.print(alloc, "connected_clients:{d}\r\n", .{srv.clientCount()});
         try buf.print(alloc, "blocked_clients:0\r\n", .{});
     }
     if (want(section_filter, "Memory")) {
@@ -93,7 +93,7 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
         try buf.print(alloc, "loading:0\r\n", .{});
         try buf.print(alloc, "rdb_changes_since_last_save:0\r\n", .{});
         try buf.print(alloc, "rdb_bgsave_in_progress:0\r\n", .{});
-        try buf.print(alloc, "rdb_last_save_time:{d}\r\n", .{@divFloor(srv.lastsave_ms, 1000)});
+        try buf.print(alloc, "rdb_last_save_time:{d}\r\n", .{@divFloor(srv.lastsave_ms.load(.monotonic), 1000)});
         try buf.print(alloc, "aof_enabled:{d}\r\n", .{if (srv.cfg.appendonly) @as(u8, 1) else @as(u8, 0)});
         try buf.print(alloc, "aof_rewrite_in_progress:0\r\n", .{});
         try buf.print(alloc, "aof_last_bgrewrite_status:ok\r\n", .{});
@@ -101,14 +101,14 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
     }
     if (want(section_filter, "Stats")) {
         try buf.print(alloc, "# Stats\r\n", .{});
-        try buf.print(alloc, "total_connections_received:{d}\r\n", .{srv.connections_received});
-        try buf.print(alloc, "total_commands_processed:{d}\r\n", .{srv.commands_processed});
-        try buf.print(alloc, "expired_keys:{d}\r\n", .{srv.expired_keys});
-        try buf.print(alloc, "keyspace_hits:{d}\r\n", .{srv.keyspace_hits});
-        try buf.print(alloc, "keyspace_misses:{d}\r\n", .{srv.keyspace_misses});
+        try buf.print(alloc, "total_connections_received:{d}\r\n", .{srv.connections_received.load(.monotonic)});
+        try buf.print(alloc, "total_commands_processed:{d}\r\n", .{srv.commands_processed.load(.monotonic)});
+        try buf.print(alloc, "expired_keys:{d}\r\n", .{srv.expired_keys.load(.monotonic)});
+        try buf.print(alloc, "keyspace_hits:{d}\r\n", .{srv.keyspace_hits.load(.monotonic)});
+        try buf.print(alloc, "keyspace_misses:{d}\r\n", .{srv.keyspace_misses.load(.monotonic)});
         try buf.print(alloc, "rejected_connections:0\r\n", .{});
-        try buf.print(alloc, "pubsub_channels:{d}\r\n", .{srv.pubsub_channels.count()});
-        try buf.print(alloc, "pubsub_patterns:{d}\r\n", .{srv.pubsub_patterns.count()});
+        try buf.print(alloc, "pubsub_channels:{d}\r\n", .{srv.pubsubChannelCount()});
+        try buf.print(alloc, "pubsub_patterns:{d}\r\n", .{srv.pubsubPatternCount()});
     }
     if (want(section_filter, "Replication")) {
         try buf.print(alloc, "# Replication\r\n", .{});
@@ -126,14 +126,9 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
         var idx: usize = 0;
         while (idx < srv.store.dbCount()) : (idx += 1) {
             const db = srv.store.db(@intCast(idx));
-            const live = db.liveCount(now);
-            if (live == 0) continue;
-            var expires: usize = 0;
-            var it = db.entries.iterator();
-            while (it.next()) |e| {
-                if (!e.value_ptr.isExpired(now) and e.value_ptr.expire_at != null) expires += 1;
-            }
-            try buf.print(alloc, "db{d}:keys={d},expires={d},avg_ttl=0\r\n", .{ idx, live, expires });
+            const st = db.liveStats(now);
+            if (st.keys == 0) continue;
+            try buf.print(alloc, "db{d}:keys={d},expires={d},avg_ttl=0\r\n", .{ idx, st.keys, st.expires });
         }
     }
     _ = cl;
@@ -146,7 +141,7 @@ fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
     if (c.eqi(key, "databases")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.databases});
     if (c.eqi(key, "appendonly")) return try alloc.dupe(u8, if (srv.cfg.appendonly) "yes" else "no");
     if (c.eqi(key, "appendfilename")) return try alloc.dupe(u8, srv.cfg.appendfilename);
-    if (c.eqi(key, "requirepass")) return try alloc.dupe(u8, srv.requirepass orelse "");
+    if (c.eqi(key, "requirepass")) return try srv.requirepassValue(alloc);
     if (c.eqi(key, "maxmemory")) return try alloc.dupe(u8, "0");
     if (c.eqi(key, "maxmemory-policy")) return try alloc.dupe(u8, "noeviction");
     if (c.eqi(key, "timeout")) return try alloc.dupe(u8, "0");
@@ -194,15 +189,15 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             try out.err("ERR wrong number of arguments for 'auth' command");
             return true;
         }
-        const required = srv.requirepass orelse {
-            try out.err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?");
-            return true;
-        };
-        if (std.mem.eql(u8, pass, required)) {
-            cl.authed = true;
-            try out.ok();
-        } else {
-            try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+        switch (srv.checkPassword(pass)) {
+            .ok => {
+                cl.meta_mu.lockUncancelable(srv.io);
+                cl.authed = true;
+                cl.meta_mu.unlock(srv.io);
+                try out.ok();
+            },
+            .not_configured => try out.err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?"),
+            .wrong => try out.err("WRONGPASS invalid username-password pair or user is disabled."),
         }
         return true;
     }
@@ -239,31 +234,28 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             }
         }
         if (auth_pass) |ap| {
-            const ok = if (srv.requirepass) |req| blk: {
-                if (auth_user) |u| {
-                    if (!c.eqi(u, "default")) break :blk false;
-                }
-                break :blk std.mem.eql(u8, ap, req);
-            } else blk: {
-                // No password configured: AUTH must fail per Redis.
-                break :blk false;
-            };
-            if (!ok) {
+            const user_ok = if (auth_user) |u| c.eqi(u, "default") else true;
+            if (!user_ok or srv.checkPassword(ap) != .ok) {
                 try out.err("WRONGPASS invalid username-password pair or user is disabled.");
                 return true;
             }
+            cl.meta_mu.lockUncancelable(srv.io);
             cl.authed = true;
+            cl.meta_mu.unlock(srv.io);
         }
         if (!cl.authed) {
             try out.err("NOAUTH HELLO must be called with the client already authenticated, otherwise the AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
             return true;
         }
-        if (setname) |n| {
-            const copy = try srv.gpa.dupe(u8, n);
+        var name_copy: ?[]u8 = null;
+        if (setname) |n| name_copy = try srv.gpa.dupe(u8, n);
+        cl.meta_mu.lockUncancelable(srv.io);
+        if (name_copy) |copy| {
             if (cl.name) |old| srv.gpa.free(old);
             cl.name = copy;
         }
         cl.proto = new_proto;
+        cl.meta_mu.unlock(srv.io);
         out.proto = new_proto;
         try out.mapLen(7);
         try out.bulk("server");
@@ -284,6 +276,12 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
     }
 
     if (c.eqi(cmd, "RESET")) {
+        // Lock order: drop subscriptions first under pubsub_mu, then clear
+        // client metadata under meta_mu; never hold meta_mu while locking
+        // pubsub_mu.
+        srv.pubsubClearClient(cl);
+        const authed_after_reset = !srv.requiresAuth();
+        cl.meta_mu.lockUncancelable(srv.io);
         // Discard transaction state.
         for (cl.multi_queue.items) |q| {
             for (q.args) |a| srv.gpa.free(a);
@@ -294,23 +292,14 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
         cl.multi_error = false;
         for (cl.watched.items) |w| srv.gpa.free(w.key);
         cl.watched.clearRetainingCapacity();
-        while (cl.sub_channels.items.len > 0) {
-            const name = try srv.gpa.dupe(u8, cl.sub_channels.items[0]);
-            defer srv.gpa.free(name);
-            _ = srv.pubsubUnsubscribe(cl, name);
-        }
-        while (cl.sub_patterns.items.len > 0) {
-            const name = try srv.gpa.dupe(u8, cl.sub_patterns.items[0]);
-            defer srv.gpa.free(name);
-            _ = srv.pubsubPunsubscribe(cl, name);
-        }
         if (cl.name) |n| {
             srv.gpa.free(n);
             cl.name = null;
         }
         cl.db = 0;
         cl.proto = 2;
-        cl.authed = srv.requirepass == null;
+        cl.authed = authed_after_reset;
+        cl.meta_mu.unlock(srv.io);
         try out.simple("RESET");
         return true;
     }
@@ -319,8 +308,10 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
         const sub = args[1];
         if (c.eqi(sub, "SETNAME") and args.len == 3) {
             const copy = try srv.gpa.dupe(u8, args[2]);
+            cl.meta_mu.lockUncancelable(srv.io);
             if (cl.name) |old| srv.gpa.free(old);
             cl.name = copy;
+            cl.meta_mu.unlock(srv.io);
             try out.ok();
             return true;
         }
@@ -352,18 +343,30 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(srv.gpa);
             const now = c.nowMs(srv);
+            srv.clients_mu.lockUncancelable(srv.io);
+            defer srv.clients_mu.unlock(srv.io);
             for (srv.clients.items) |other| {
-                try buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} age={d} cmd={s}\n", .{
+                // Snapshot subscription counts under pubsub_mu first; then hold
+                // the target's meta_mu while formatting so name/last_cmd
+                // slices cannot be freed concurrently.
+                srv.pubsub_mu.lockUncancelable(srv.io);
+                const sub_n = other.sub_channels.items.len;
+                const psub_n = other.sub_patterns.items.len;
+                srv.pubsub_mu.unlock(srv.io);
+                other.meta_mu.lockUncancelable(srv.io);
+                const res = buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} age={d} cmd={s}\n", .{
                     other.id,
                     other.name orelse "",
                     other.db,
-                    other.sub_channels.items.len,
-                    other.sub_patterns.items.len,
+                    sub_n,
+                    psub_n,
                     if (other.in_multi) @as(i64, @intCast(other.multi_queue.items.len)) else @as(i64, -1),
                     other.proto,
                     @divFloor(now - other.connected_at_ms, 1000),
                     other.last_cmd orelse "",
                 });
+                other.meta_mu.unlock(srv.io);
+                try res;
             }
             try out.bulk(buf.items);
             return true;
@@ -433,10 +436,7 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             const param = args[2];
             const value = args[3];
             if (c.eqi(param, "requirepass")) {
-                var new_pass: ?[]u8 = null;
-                if (value.len > 0) new_pass = try srv.gpa.dupe(u8, value);
-                if (srv.requirepass) |old| srv.gpa.free(old);
-                srv.requirepass = new_pass;
+                try srv.setRequirepass(value);
                 try out.ok();
                 return true;
             }
@@ -448,11 +448,11 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             return true;
         }
         if (c.eqi(sub, "RESETSTAT") and args.len == 2) {
-            srv.commands_processed = 0;
-            srv.connections_received = 0;
-            srv.keyspace_hits = 0;
-            srv.keyspace_misses = 0;
-            srv.expired_keys = 0;
+            srv.commands_processed.store(0, .monotonic);
+            srv.connections_received.store(0, .monotonic);
+            srv.keyspace_hits.store(0, .monotonic);
+            srv.keyspace_misses.store(0, .monotonic);
+            srv.expired_keys.store(0, .monotonic);
             try out.ok();
             return true;
         }
@@ -519,19 +519,19 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
     }
 
     if (c.eqi(cmd, "SAVE")) {
-        srv.lastsave_ms = c.nowMs(srv);
+        srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
         try out.ok();
         return true;
     }
 
     if (c.eqi(cmd, "BGSAVE")) {
-        srv.lastsave_ms = c.nowMs(srv);
+        srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
         try out.simple("Background saving started");
         return true;
     }
 
     if (c.eqi(cmd, "LASTSAVE")) {
-        try out.int(@divFloor(srv.lastsave_ms, 1000));
+        try out.int(@divFloor(srv.lastsave_ms.load(.monotonic), 1000));
         return true;
     }
 

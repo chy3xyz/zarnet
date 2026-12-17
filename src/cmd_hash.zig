@@ -11,7 +11,7 @@ const Out = c.Out;
 
 fn createHash(db: *store.Database, key: []const u8) !*std.StringHashMap([]u8) {
     try db.putEntry(key, .{ .value = .{ .hash = std.StringHashMap([]u8).init(db.alloc) } });
-    return &db.entries.getPtr(key).?.value.hash;
+    return &db.entryPtr(key).?.value.hash;
 }
 
 fn maybeDeleteEmptyHash(db: *store.Database, key: []const u8, count: usize) void {

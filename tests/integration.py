@@ -1194,6 +1194,99 @@ def test_concurrency(port):
     c.close()
 
 
+def test_sharded_locking(port):
+    c = Client(port)
+    c.cmd("FLUSHDB")
+    c.close()
+    errors = []
+
+    # Many connections updating distinct keys plus a shared hash/zset.
+    c = Client(port)
+    c.cmd("SET", "shard_counter", "0")
+    c.cmd("DEL", "shard_hash", "shard_zset")
+    c.close()
+
+    def worker(idx):
+        try:
+            cl = Client(port)
+            for j in range(40):
+                cl.cmd("INCR", "shard_counter")
+                cl.cmd("HSET", "shard_hash", "f%d_%d" % (idx, j), "v")
+                cl.cmd("ZINCRBY", "shard_zset", "1", "m")
+                cl.cmd("SET", "solo:%d" % idx, str(j))
+            cl.close()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    eq(errors, [])
+    c = Client(port)
+    eq(c.cmd("GET", "shard_counter"), b"480")
+    eq(c.cmd("HLEN", "shard_hash"), 480)
+    eq(c.cmd("ZSCORE", "shard_zset", "m"), b"480")
+    eq(c.cmd("GET", "solo:7"), b"39")
+    c.close()
+
+    # Multi-key commands with reversed key order must not deadlock.
+    def multi_worker(idx):
+        try:
+            cl = Client(port)
+            for _ in range(40):
+                if idx % 2 == 0:
+                    eq(cl.cmd("MSET", "mk_a", "1", "mk_b", "2"), "OK")
+                else:
+                    eq(cl.cmd("MSET", "mk_b", "2", "mk_a", "1"), "OK")
+            cl.close()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=multi_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    eq(errors, [])
+    c = Client(port)
+    eq(c.cmd("MGET", "mk_a", "mk_b"), [b"1", b"2"])
+    c.close()
+
+    # WATCH/MULTI/EXEC compare-and-set retry loop.
+    c = Client(port)
+    c.cmd("SET", "cas_counter", "0")
+    c.close()
+
+    def cas_worker():
+        try:
+            cl = Client(port)
+            for _ in range(25):
+                while True:
+                    eq(cl.cmd("WATCH", "cas_counter"), "OK")
+                    cur = int(cl.cmd("GET", "cas_counter"))
+                    eq(cl.cmd("MULTI"), "OK")
+                    eq(cl.cmd("SET", "cas_counter", str(cur + 1)), "QUEUED")
+                    res = cl.cmd("EXEC")
+                    if res is not None:
+                        eq(res, ["OK"])
+                        break
+            cl.close()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=cas_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    eq(errors, [])
+    c = Client(port)
+    eq(c.cmd("GET", "cas_counter"), b"150")
+    c.close()
+
+
 def test_shutdown(port):
     # Use a dedicated server so we don't kill the shared test instance.
     d = tempfile.mkdtemp(prefix="zarnet-shut-")
@@ -1230,6 +1323,7 @@ def main():
         run_test("transactions / WATCH", lambda: test_transactions(port))
         run_test("server commands", lambda: test_server_commands(port))
         run_test("concurrency", lambda: test_concurrency(port))
+        run_test("sharded locking", lambda: test_sharded_locking(port))
     finally:
         srv.stop()
         shutil.rmtree(workdir, ignore_errors=True)

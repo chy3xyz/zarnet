@@ -11,6 +11,7 @@ const memory_budget_mod = @import("common/memory_budget.zig");
 const buffer_pool_mod = @import("common/buffer_pool.zig");
 const request = @import("protocol/request.zig");
 const recv_buffer_mod = @import("net/recv_buffer.zig");
+const striped = @import("sync/striped_lock.zig");
 
 const log = std.log.scoped(.zarnet);
 
@@ -45,6 +46,10 @@ pub const Client = struct {
     stream: std.Io.net.Stream,
     id: u64,
     out_mu: std.Io.Mutex = .init,
+    /// Guards mutable per-client metadata read by other connections
+    /// (CLIENT LIST) and by pub/sub delivery (proto). Short critical sections
+    /// only; never held while calling into pub/sub or acquiring shard locks.
+    meta_mu: std.Io.Mutex = .init,
     proto: u8 = 2,
     db: u16 = 0,
     name: ?[]u8 = null,
@@ -76,19 +81,29 @@ pub const Server = struct {
     io: std.Io,
     cfg: Config,
     requirepass: ?[]u8 = null,
-    mutex: std.Io.Mutex = .init,
+    /// Guards requirepass read/write (CONFIG SET vs AUTH/HELLO/RESET).
+    cfg_mu: std.Io.Mutex = .init,
+    /// Striped key locks: the primary concurrency domain for the keyspace.
+    shard_locks: striped.ShardLocks,
+    /// Serializes append-only file offset updates and writes.
+    aof_mu: std.Io.Mutex = .init,
+    /// Guards pubsub_channels/pubsub_patterns and each client's subscription
+    /// lists. Publish delivery keeps it held so client pointers stay valid.
+    pubsub_mu: std.Io.Mutex = .init,
+    /// Guards the client registry (clients list + next_client_id).
+    clients_mu: std.Io.Mutex = .init,
     memory_budget: *memory_budget_mod.MemoryBudget,
     buffer_pool: buffer_pool_mod.BufferPool,
     store: store.Store,
     clients: std.ArrayList(*Client) = .empty,
     next_client_id: u64 = 1,
     start_ms: i64,
-    connections_received: u64 = 0,
-    commands_processed: u64 = 0,
-    keyspace_hits: u64 = 0,
-    keyspace_misses: u64 = 0,
-    expired_keys: u64 = 0,
-    lastsave_ms: i64 = 0,
+    connections_received: std.atomic.Value(u64) = .init(0),
+    commands_processed: std.atomic.Value(u64) = .init(0),
+    keyspace_hits: std.atomic.Value(u64) = .init(0),
+    keyspace_misses: std.atomic.Value(u64) = .init(0),
+    expired_keys: std.atomic.Value(u64) = .init(0),
+    lastsave_ms: std.atomic.Value(i64) = .init(0),
     replaying: bool = false,
 
     pubsub_channels: std.StringHashMap(std.ArrayList(*Client)),
@@ -117,11 +132,12 @@ pub const Server = struct {
             .io = io,
             .cfg = cfg,
             .requirepass = pass,
+            .shard_locks = striped.ShardLocks.init(io),
             .memory_budget = budget,
             .buffer_pool = pool,
             .store = st,
             .start_ms = now,
-            .lastsave_ms = now,
+            .lastsave_ms = .init(now),
             .pubsub_channels = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
             .pubsub_patterns = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
         };
@@ -212,7 +228,7 @@ pub const Server = struct {
             if (parsed.args.len == 0) continue;
             out.clear();
             out.proto = replay_client.proto;
-            commands.dispatchLocked(self, &replay_client, parsed.args, &out);
+            commands.dispatch(self, &replay_client, parsed.args, &out);
             count += 1;
         }
         return .{ .count = count, .valid_len = @intCast(pos) };
@@ -276,9 +292,12 @@ pub const Server = struct {
     }
 
     /// Append one command to the AOF (no-op when persistence is disabled).
-    /// Called with the server mutex held.
+    /// Called while holding the relevant shard lock(s); aof_mu only serializes
+    /// the file offset update and write across unrelated commands.
     pub fn aofLog(self: *Server, db: u16, args: []const []const u8) void {
         if (self.replaying) return;
+        self.aof_mu.lockUncancelable(self.io);
+        defer self.aof_mu.unlock(self.io);
         const a = if (self.aof) |*aa| aa else return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
@@ -309,14 +328,57 @@ pub const Server = struct {
     }
 
     // ------------------------------------------------------------------
+    // Configuration helpers (requirepass guarded by cfg_mu)
+    // ------------------------------------------------------------------
+
+    pub fn requiresAuth(self: *Server) bool {
+        self.cfg_mu.lockUncancelable(self.io);
+        defer self.cfg_mu.unlock(self.io);
+        return self.requirepass != null;
+    }
+
+    pub const AuthResult = enum { ok, wrong, not_configured };
+
+    pub fn checkPassword(self: *Server, pass: []const u8) AuthResult {
+        self.cfg_mu.lockUncancelable(self.io);
+        defer self.cfg_mu.unlock(self.io);
+        const req = self.requirepass orelse return .not_configured;
+        if (std.mem.eql(u8, pass, req)) return .ok;
+        return .wrong;
+    }
+
+    /// Returns an owned string (empty when no password is configured).
+    pub fn requirepassValue(self: *Server, alloc: Allocator) ![]u8 {
+        self.cfg_mu.lockUncancelable(self.io);
+        defer self.cfg_mu.unlock(self.io);
+        if (self.requirepass) |p| return try alloc.dupe(u8, p);
+        return try alloc.dupe(u8, "");
+    }
+
+    pub fn setRequirepass(self: *Server, value: []const u8) !void {
+        const new_pass: ?[]u8 = if (value.len > 0) try self.gpa.dupe(u8, value) else null;
+        self.cfg_mu.lockUncancelable(self.io);
+        defer self.cfg_mu.unlock(self.io);
+        if (self.requirepass) |old| self.gpa.free(old);
+        self.requirepass = new_pass;
+    }
+
+    // ------------------------------------------------------------------
     // Client registry
     // ------------------------------------------------------------------
 
+    pub fn clientCount(self: *Server) usize {
+        self.clients_mu.lockUncancelable(self.io);
+        defer self.clients_mu.unlock(self.io);
+        return self.clients.items.len;
+    }
+
     pub fn addClient(self: *Server, stream: std.Io.net.Stream) !*Client {
+        const authed = !self.requiresAuth();
         const c = try self.gpa.create(Client);
         errdefer self.gpa.destroy(c);
-        self.mutex.lockUncancelable(self.io);
-        errdefer self.mutex.unlock(self.io);
+        self.clients_mu.lockUncancelable(self.io);
+        defer self.clients_mu.unlock(self.io);
         const id = self.next_client_id;
         self.next_client_id += 1;
         c.* = .{
@@ -324,34 +386,30 @@ pub const Server = struct {
             .stream = stream,
             .id = id,
             .connected_at_ms = nowMs(self.io),
-            .authed = self.requirepass == null,
+            .authed = authed,
         };
         try self.clients.append(self.gpa, c);
-        self.connections_received += 1;
-        self.mutex.unlock(self.io);
+        _ = self.connections_received.fetchAdd(1, .monotonic);
         return c;
     }
 
     pub fn cleanupClient(self: *Server, c: *Client) void {
-        self.mutex.lockUncancelable(self.io);
-        // Remove pub/sub registrations.
-        while (c.sub_channels.items.len > 0) {
-            const ch = self.gpa.dupe(u8, c.sub_channels.items[0]) catch break;
-            defer self.gpa.free(ch);
-            _ = self.pubsubUnsubscribe(c, ch);
-        }
-        while (c.sub_patterns.items.len > 0) {
-            const p = self.gpa.dupe(u8, c.sub_patterns.items[0]) catch break;
-            defer self.gpa.free(p);
-            _ = self.pubsubPunsubscribe(c, p);
-        }
+        // Detach pub/sub registrations first under pubsub_mu so a concurrent
+        // publisher can no longer observe c once we release the lock.
+        self.pubsub_mu.lockUncancelable(self.io);
+        self.removeClientSubscriptionsLocked(c);
+        self.pubsub_mu.unlock(self.io);
+
+        // Remove from the registry; CLIENT LIST holds clients_mu for its whole
+        // iteration, so after this point no other thread can reach c.
+        self.clients_mu.lockUncancelable(self.io);
         for (self.clients.items, 0..) |cl, idx| {
             if (cl == c) {
                 _ = self.clients.orderedRemove(idx);
                 break;
             }
         }
-        self.mutex.unlock(self.io);
+        self.clients_mu.unlock(self.io);
 
         // Client-private state is no longer reachable by other threads.
         for (c.multi_queue.items) |q| {
@@ -431,7 +489,32 @@ pub const Server = struct {
         }
     }
 
+    /// Remove every subscription of c. Caller must hold pubsub_mu.
+    fn removeClientSubscriptionsLocked(self: *Server, c: *Client) void {
+        while (c.sub_channels.items.len > 0) {
+            const name = c.sub_channels.items[0];
+            self.removeClientFromChannelMap(&self.pubsub_channels, name, c);
+            self.gpa.free(name);
+            _ = c.sub_channels.orderedRemove(0);
+        }
+        while (c.sub_patterns.items.len > 0) {
+            const pat = c.sub_patterns.items[0];
+            self.removeClientFromChannelMap(&self.pubsub_patterns, pat, c);
+            self.gpa.free(pat);
+            _ = c.sub_patterns.orderedRemove(0);
+        }
+    }
+
+    /// Drop all subscriptions of c under pubsub_mu (RESET / cleanup).
+    pub fn pubsubClearClient(self: *Server, c: *Client) void {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
+        self.removeClientSubscriptionsLocked(c);
+    }
+
     pub fn pubsubSubscribe(self: *Server, c: *Client, channel: []const u8) !bool {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
         for (c.sub_channels.items) |existing| {
             if (std.mem.eql(u8, existing, channel)) return false;
         }
@@ -446,6 +529,8 @@ pub const Server = struct {
     }
 
     pub fn pubsubUnsubscribe(self: *Server, c: *Client, channel: []const u8) bool {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
         var found = false;
         var i: usize = 0;
         while (i < c.sub_channels.items.len) {
@@ -461,6 +546,8 @@ pub const Server = struct {
     }
 
     pub fn pubsubPsubscribe(self: *Server, c: *Client, pattern: []const u8) !bool {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
         for (c.sub_patterns.items) |existing| {
             if (std.mem.eql(u8, existing, pattern)) return false;
         }
@@ -475,6 +562,8 @@ pub const Server = struct {
     }
 
     pub fn pubsubPunsubscribe(self: *Server, c: *Client, pattern: []const u8) bool {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
         var found = false;
         var i: usize = 0;
         while (i < c.sub_patterns.items.len) {
@@ -489,8 +578,53 @@ pub const Server = struct {
         return found;
     }
 
+    pub fn pubsubChannelCount(self: *Server) usize {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
+        return self.pubsub_channels.count();
+    }
+
+    pub fn pubsubPatternCount(self: *Server) usize {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
+        return self.pubsub_patterns.count();
+    }
+
+    pub fn pubsubNumSub(self: *Server, channel: []const u8) usize {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
+        if (self.pubsub_channels.getPtr(channel)) |list| return list.items.len;
+        return 0;
+    }
+
+    /// Returns owned copies of channel names matching pattern; caller frees
+    /// every element and the slice with `alloc`.
+    pub fn pubsubChannelNames(self: *Server, alloc: Allocator, pattern: []const u8) ![][]u8 {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
+        var list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (list.items) |n| alloc.free(n);
+            list.deinit(alloc);
+        }
+        var it = self.pubsub_channels.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.items.len == 0) continue;
+            if (pattern.len != 1 or pattern[0] != '*') {
+                if (!util.globMatch(pattern, e.key_ptr.*)) continue;
+            }
+            const copy = try alloc.dupe(u8, e.key_ptr.*);
+            errdefer alloc.free(copy);
+            try list.append(alloc, copy);
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+
     fn deliver(self: *Server, target: *Client, parts: []const []const u8) bool {
-        var out = resp.Out.init(self.gpa, target.proto);
+        target.meta_mu.lockUncancelable(self.io);
+        const proto = target.proto;
+        target.meta_mu.unlock(self.io);
+        var out = resp.Out.init(self.gpa, proto);
         defer out.deinit();
         out.arrayLen(parts.len) catch return false;
         for (parts) |p| out.bulk(p) catch return false;
@@ -498,9 +632,12 @@ pub const Server = struct {
         return true;
     }
 
-    /// Deliver a published message. Mutex must be held. Returns the number of
-    /// clients that received the message.
+    /// Deliver a published message. Holds pubsub_mu for the whole fan-out so
+    /// no client can be cleaned up while its pointer is being delivered to.
+    /// Returns the number of clients that received the message.
     pub fn pubsubPublish(self: *Server, channel: []const u8, message: []const u8) usize {
+        self.pubsub_mu.lockUncancelable(self.io);
+        defer self.pubsub_mu.unlock(self.io);
         var receivers: usize = 0;
         if (self.pubsub_channels.getPtr(channel)) |list| {
             for (list.items) |target| {
@@ -573,12 +710,9 @@ pub const Server = struct {
                         if (cmd.args.len == 0) continue;
                         out.clear();
                         out.proto = c.proto;
-                        self.mutex.lockUncancelable(self.io);
-                        commands.dispatchLocked(self, c, cmd.args, &out);
-                        const closing = c.closing;
-                        self.mutex.unlock(self.io);
+                        commands.dispatch(self, c, cmd.args, &out);
                         if (out.bytes().len > 0) self.sendRaw(c, out.bytes());
-                        if (closing) return;
+                        if (c.closing) return;
                         if (c.shutdown) std.process.exit(0);
                     },
                 }

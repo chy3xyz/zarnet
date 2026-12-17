@@ -1,10 +1,14 @@
 //! Command dispatch pipeline: validation, authentication, pub/sub mode gates,
-//! MULTI/EXEC transactions, WATCH checks, handler chaining, statistics and AOF.
+//! striped key locking, MULTI/EXEC transactions, WATCH checks, handler
+//! chaining, statistics and AOF logging.
 
 const std = @import("std");
 const server = @import("server.zig");
 const resp = @import("resp.zig");
 const specs = @import("specs.zig");
+const striped = @import("sync/striped_lock.zig");
+const session_mod = @import("storage/session/storage_session.zig");
+const api_mod = @import("api/garnet_api.zig");
 const util = @import("util.zig");
 const cmd_string = @import("cmd_string.zig");
 const cmd_key = @import("cmd_key.zig");
@@ -19,10 +23,15 @@ const Server = server.Server;
 const Client = server.Client;
 const Out = resp.Out;
 const Allocator = std.mem.Allocator;
+const StorageSession = session_mod.StorageSession;
+const GarnetApi = api_mod.Default;
 
-pub fn dispatchLocked(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) void {
+/// Entry point used by the connection loop and AOF replay. Acquires whatever
+/// striped shard locks the command needs, unless invoked from EXEC which has
+/// already pre-locked the union of watched and queued keys.
+pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) void {
     const start_len = out.buf.items.len;
-    dispatchInner(srv, cl, args, out, false) catch |err| {
+    dispatchInner(srv, cl, args, out, false, null) catch |err| {
         out.buf.shrinkRetainingCapacity(start_len);
         out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
     };
@@ -47,18 +56,26 @@ fn freeArgs(alloc: Allocator, args: [][]u8) void {
     alloc.free(args);
 }
 
-fn clearMultiQueue(srv: *Server, cl: *Client) void {
+/// Caller must hold cl.meta_mu.
+fn clearMultiQueueLocked(srv: *Server, cl: *Client) void {
     for (cl.multi_queue.items) |q| freeArgs(srv.gpa, q.args);
     cl.multi_queue.clearRetainingCapacity();
 }
 
-fn clearWatched(srv: *Server, cl: *Client) void {
+/// Caller must hold cl.meta_mu.
+fn clearWatchedLocked(srv: *Server, cl: *Client) void {
     for (cl.watched.items) |w| srv.gpa.free(w.key);
     cl.watched.clearRetainingCapacity();
 }
 
 fn eq(cmd: []const u8, comptime name: []const u8) bool {
     return std.mem.eql(u8, cmd, name);
+}
+
+fn upperName(buf: []u8, raw: []const u8) ?[]const u8 {
+    if (raw.len > buf.len) return null;
+    for (raw, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
+    return buf[0..raw.len];
 }
 
 fn isAllowedInPubSub(cmd: []const u8) bool {
@@ -83,23 +100,38 @@ fn dispatchHandlers(srv: *Server, cl: *Client, cmd: []const u8, args: []const []
     return false;
 }
 
-fn setLastCmd(srv: *Server, cl: *Client, raw: []const u8) void {
+/// Caller must hold cl.meta_mu.
+fn setLastCmdLocked(srv: *Server, cl: *Client, raw: []const u8) void {
     const copy = srv.gpa.dupe(u8, raw) catch return;
     if (cl.last_cmd) |old| srv.gpa.free(old);
     cl.last_cmd = copy;
 }
 
-fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out, from_exec: bool) !void {
+fn setLastCmd(srv: *Server, cl: *Client, raw: []const u8) void {
+    cl.meta_mu.lockUncancelable(srv.io);
+    defer cl.meta_mu.unlock(srv.io);
+    setLastCmdLocked(srv, cl, raw);
+}
+
+fn bumpProcessed(srv: *Server) void {
+    _ = srv.commands_processed.fetchAdd(1, .monotonic);
+}
+
+fn dispatchInner(
+    srv: *Server,
+    cl: *Client,
+    args: []const []const u8,
+    out: *Out,
+    from_exec: bool,
+    prelocked: ?*striped.ShardGuard,
+) !void {
     if (args.len == 0) return;
     const raw_cmd = args[0];
     var name_buf: [64]u8 = undefined;
-    var cmd: []const u8 = raw_cmd;
-    if (raw_cmd.len <= name_buf.len) {
-        for (raw_cmd, 0..) |ch, i| name_buf[i] = std.ascii.toUpper(ch);
-        cmd = name_buf[0..raw_cmd.len];
-    }
+    const maybe_cmd = upperName(&name_buf, raw_cmd);
+    const cmd: []const u8 = maybe_cmd orelse raw_cmd;
 
-    const spec = (if (cmd.len <= name_buf.len) specs.find(cmd) else null) orelse {
+    const spec = (if (maybe_cmd != null) specs.find(cmd) else null) orelse {
         if (cl.in_multi and !from_exec) cl.multi_error = true;
         try out.errFmt("ERR unknown command '{s}', with args beginning with: ", .{raw_cmd});
         return;
@@ -125,9 +157,13 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
 
     if (cl.in_multi and !from_exec and !notQueued(cmd)) {
         const owned = try dupArgs(srv.gpa, args);
-        errdefer freeArgs(srv.gpa, owned);
-        try cl.multi_queue.append(srv.gpa, .{ .args = owned });
-        setLastCmd(srv, cl, raw_cmd);
+        cl.meta_mu.lockUncancelable(srv.io);
+        defer cl.meta_mu.unlock(srv.io);
+        cl.multi_queue.append(srv.gpa, .{ .args = owned }) catch |err| {
+            freeArgs(srv.gpa, owned);
+            return err;
+        };
+        setLastCmdLocked(srv, cl, raw_cmd);
         try out.simple("QUEUED");
         return;
     }
@@ -139,10 +175,12 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
             try out.err("ERR MULTI calls can not be nested");
             return;
         }
+        cl.meta_mu.lockUncancelable(srv.io);
         cl.in_multi = true;
         cl.multi_error = false;
+        cl.meta_mu.unlock(srv.io);
         try out.ok();
-        srv.commands_processed += 1;
+        bumpProcessed(srv);
         return;
     }
 
@@ -152,12 +190,14 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
             try out.err("ERR DISCARD without MULTI");
             return;
         }
-        clearMultiQueue(srv, cl);
-        clearWatched(srv, cl);
+        cl.meta_mu.lockUncancelable(srv.io);
+        clearMultiQueueLocked(srv, cl);
+        clearWatchedLocked(srv, cl);
         cl.in_multi = false;
         cl.multi_error = false;
+        cl.meta_mu.unlock(srv.io);
         try out.ok();
-        srv.commands_processed += 1;
+        bumpProcessed(srv);
         return;
     }
 
@@ -168,37 +208,63 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
             return;
         }
         if (cl.multi_error) {
-            clearMultiQueue(srv, cl);
-            clearWatched(srv, cl);
+            cl.meta_mu.lockUncancelable(srv.io);
+            clearMultiQueueLocked(srv, cl);
+            clearWatchedLocked(srv, cl);
             cl.in_multi = false;
             cl.multi_error = false;
+            cl.meta_mu.unlock(srv.io);
             try out.err("EXECABORT Transaction discarded because of previous errors.");
             return;
         }
-        // Check WATCHed keys.
+
+        // Pre-lock the union of watched keys and every key touched by queued
+        // commands. Nested commands run with this guard and never lock again.
+        var guard = srv.shard_locks.guard();
+        for (cl.watched.items) |w| {
+            // Shard locks are global across databases, so w.db needs no extra
+            // lock selection here.
+            guard.addKey(w.key);
+        }
+        for (cl.multi_queue.items) |q| {
+            if (q.args.len == 0) continue;
+            var qbuf: [64]u8 = undefined;
+            const qname = upperName(&qbuf, q.args[0]) orelse continue;
+            const qspec = specs.find(qname) orelse continue;
+            qspec.addKeyLocks(&guard, q.args);
+        }
+        guard.lock();
+        defer guard.unlock();
+
+        // Check WATCHed keys through the storage API while locks are held.
         const now = Server.nowMs(srv.io);
         var aborted = false;
         for (cl.watched.items) |w| {
-            const db = srv.store.db(w.db);
-            if (db.watchVersion(w.key, now) != w.version) {
+            var wsess = StorageSession.init(&srv.store, w.db, now);
+            if (GarnetApi.watchVersion(&wsess, w.key) != w.version) {
                 aborted = true;
                 break;
             }
         }
         if (aborted) {
-            clearMultiQueue(srv, cl);
-            clearWatched(srv, cl);
+            cl.meta_mu.lockUncancelable(srv.io);
+            clearMultiQueueLocked(srv, cl);
+            clearWatchedLocked(srv, cl);
             cl.in_multi = false;
             cl.multi_error = false;
+            cl.meta_mu.unlock(srv.io);
             try out.nilArray();
-            srv.commands_processed += 1;
+            bumpProcessed(srv);
             return;
         }
-        clearWatched(srv, cl);
+
+        cl.meta_mu.lockUncancelable(srv.io);
+        clearWatchedLocked(srv, cl);
         cl.in_multi = false;
         cl.multi_error = false;
         var queue = cl.multi_queue;
         cl.multi_queue = .empty;
+        cl.meta_mu.unlock(srv.io);
         defer {
             for (queue.items) |q| freeArgs(srv.gpa, q.args);
             queue.deinit(srv.gpa);
@@ -206,7 +272,7 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
         try out.arrayLen(queue.items.len);
         for (queue.items) |q| {
             const nested_start = out.buf.items.len;
-            dispatchInner(srv, cl, q.args, out, true) catch |err| {
+            dispatchInner(srv, cl, q.args, out, true, &guard) catch |err| {
                 out.buf.shrinkRetainingCapacity(nested_start);
                 out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
             };
@@ -220,31 +286,50 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
             try out.err("ERR WATCH inside MULTI is not allowed");
             return;
         }
+        var guard = srv.shard_locks.guard();
+        spec.addKeyLocks(&guard, args);
+        guard.lock();
+        defer guard.unlock();
         const now = Server.nowMs(srv.io);
+        var sess = StorageSession.init(&srv.store, cl.db, now);
+        cl.meta_mu.lockUncancelable(srv.io);
+        defer cl.meta_mu.unlock(srv.io);
         for (args[1..]) |key| {
-            const db = srv.store.db(cl.db);
             const key_copy = try srv.gpa.dupe(u8, key);
             errdefer srv.gpa.free(key_copy);
             try cl.watched.append(srv.gpa, .{
                 .db = cl.db,
                 .key = key_copy,
-                .version = db.watchVersion(key, now),
+                .version = GarnetApi.watchVersion(&sess, key),
             });
         }
         try out.ok();
-        srv.commands_processed += 1;
+        bumpProcessed(srv);
         return;
     }
 
     if (eq(cmd, "UNWATCH")) {
         setLastCmd(srv, cl, raw_cmd);
-        clearWatched(srv, cl);
+        cl.meta_mu.lockUncancelable(srv.io);
+        clearWatchedLocked(srv, cl);
+        cl.meta_mu.unlock(srv.io);
         try out.ok();
-        srv.commands_processed += 1;
+        bumpProcessed(srv);
         return;
     }
 
     // ---- regular command execution ----
+    // Acquire the striped locks dictated by the command key spec. When called
+    // from EXEC the outer guard already covers every queued key.
+    var local_guard = srv.shard_locks.guard();
+    const active_guard: *striped.ShardGuard = if (prelocked) |pg| pg else blk: {
+        spec.addKeyLocks(&local_guard, args);
+        local_guard.lock();
+        break :blk &local_guard;
+    };
+    defer if (prelocked == null) local_guard.unlock();
+    _ = active_guard;
+
     const started = out.buf.items.len;
     const handled = try dispatchHandlers(srv, cl, cmd, args, out);
     if (!handled) {
@@ -252,7 +337,7 @@ fn dispatchInner(srv: *Server, cl: *Client, args: []const []const u8, out: *Out,
         return;
     }
     setLastCmd(srv, cl, raw_cmd);
-    srv.commands_processed += 1;
+    bumpProcessed(srv);
 
     if (spec.isWrite() and !spec.manual_aof) {
         const produced = out.buf.items[started..];

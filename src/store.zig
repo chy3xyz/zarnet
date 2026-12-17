@@ -4,8 +4,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const striped = @import("sync/striped_lock.zig");
 
 pub const default_databases: usize = 16;
+/// Every database is split into this many independently locked shards. The
+/// shard index for a key is identical to striped.shardForKey(key), so the
+/// per-key striped lock always guards exactly one shard per database.
+pub const shard_count: usize = striped.shard_count;
 
 /// Sorted set stored as member -> score; ordering is computed on demand so the
 /// representation stays compact and updates are O(1) average.
@@ -155,38 +160,77 @@ pub const Entry = struct {
     }
 };
 
-pub const Database = struct {
-    alloc: Allocator,
+/// One independently locked slice of a database. Every shard owns its key
+/// map, version map and version sequence. Callers must hold the matching
+/// striped lock (see ShardGuard) while touching a shard.
+pub const Shard = struct {
     entries: std.StringHashMap(Entry),
     versions: std.StringHashMap(u64),
     version_seq: u64 = 0,
 
-    pub fn init(alloc: Allocator) Database {
+    pub fn init(alloc: Allocator) Shard {
         return .{
-            .alloc = alloc,
             .entries = std.StringHashMap(Entry).init(alloc),
             .versions = std.StringHashMap(u64).init(alloc),
         };
     }
 
-    pub fn deinit(self: *Database) void {
+    pub fn deinit(self: *Shard, alloc: Allocator) void {
         var it = self.entries.iterator();
         while (it.next()) |e| {
-            self.alloc.free(e.key_ptr.*);
-            e.value_ptr.deinit(self.alloc);
+            alloc.free(e.key_ptr.*);
+            e.value_ptr.deinit(alloc);
         }
         self.entries.deinit();
         var vit = self.versions.iterator();
-        while (vit.next()) |e| self.alloc.free(e.key_ptr.*);
+        while (vit.next()) |e| alloc.free(e.key_ptr.*);
         self.versions.deinit();
         self.* = undefined;
+    }
+};
+
+pub const Database = struct {
+    alloc: Allocator,
+    shards: []Shard,
+
+    pub fn init(alloc: Allocator) !Database {
+        const shards = try alloc.alloc(Shard, shard_count);
+        errdefer alloc.free(shards);
+        var initialized: usize = 0;
+        errdefer for (shards[0..initialized]) |*s| s.deinit(alloc);
+        for (shards) |*s| {
+            s.* = Shard.init(alloc);
+            initialized += 1;
+        }
+        return .{ .alloc = alloc, .shards = shards };
+    }
+
+    pub fn deinit(self: *Database) void {
+        for (self.shards) |*s| s.deinit(self.alloc);
+        self.alloc.free(self.shards);
+        self.* = undefined;
+    }
+
+    pub fn shardOf(self: *Database, key: []const u8) *Shard {
+        return &self.shards[striped.shardForKey(key)];
+    }
+
+    /// Raw mutable entry pointer without expiry handling. Caller must hold the
+    /// shard lock for `key` and must handle expired entries explicitly.
+    pub fn entryPtr(self: *Database, key: []const u8) ?*Entry {
+        return self.shardOf(key).entries.getPtr(key);
     }
 
     /// Returns a mutable entry pointer, lazily deleting expired keys.
     pub fn getEntry(self: *Database, key: []const u8, now_ms: i64) ?*Entry {
-        const e = self.entries.getPtr(key) orelse return null;
+        const shard = self.shardOf(key);
+        const e = shard.entries.getPtr(key) orelse return null;
         if (e.isExpired(now_ms)) {
-            _ = self.remove(key);
+            if (shard.entries.fetchRemove(key)) |kv| {
+                self.alloc.free(kv.key);
+                var v = kv.value;
+                v.deinit(self.alloc);
+            }
             self.bumpVersion(key);
             return null;
         }
@@ -198,7 +242,8 @@ pub const Database = struct {
     }
 
     pub fn remove(self: *Database, key: []const u8) bool {
-        if (self.entries.fetchRemove(key)) |kv| {
+        const shard = self.shardOf(key);
+        if (shard.entries.fetchRemove(key)) |kv| {
             self.alloc.free(kv.key);
             var v = kv.value;
             v.deinit(self.alloc);
@@ -207,28 +252,39 @@ pub const Database = struct {
         return false;
     }
 
-    /// Insert or replace a value. Takes ownership of `entry`.
+    /// Remove and return the owned entry value, freeing its key copy. Caller
+    /// takes ownership of the returned Entry. Does not bump versions.
+    pub fn takeEntry(self: *Database, key: []const u8) ?Entry {
+        const shard = self.shardOf(key);
+        const kv = shard.entries.fetchRemove(key) orelse return null;
+        self.alloc.free(kv.key);
+        return kv.value;
+    }
+
+    /// Insert or replace a value. Takes ownership of `entry` on success.
     pub fn putEntry(self: *Database, key: []const u8, entry: Entry) !void {
-        if (self.entries.getPtr(key)) |existing| {
+        const shard = self.shardOf(key);
+        if (shard.entries.getPtr(key)) |existing| {
             existing.deinit(self.alloc);
             existing.* = entry;
             return;
         }
         const k = try self.alloc.dupe(u8, key);
         errdefer self.alloc.free(k);
-        try self.entries.put(k, entry);
+        try shard.entries.put(k, entry);
     }
 
     /// Bump the modification version for WATCH. Never fails the caller: on OOM
     /// the version bump is skipped (only affects transaction abort precision).
     pub fn bumpVersion(self: *Database, key: []const u8) void {
-        self.version_seq += 1;
-        if (self.versions.getPtr(key)) |v| {
-            v.* = self.version_seq;
+        const shard = self.shardOf(key);
+        shard.version_seq += 1;
+        if (shard.versions.getPtr(key)) |v| {
+            v.* = shard.version_seq;
             return;
         }
         const k = self.alloc.dupe(u8, key) catch return;
-        self.versions.put(k, self.version_seq) catch {
+        shard.versions.put(k, shard.version_seq) catch {
             self.alloc.free(k);
             return;
         };
@@ -238,35 +294,59 @@ pub const Database = struct {
     /// Purging an expired key is treated as a modification.
     pub fn watchVersion(self: *Database, key: []const u8, now_ms: i64) u64 {
         _ = self.getEntry(key, now_ms);
-        return self.versions.get(key) orelse 0;
+        return self.shardOf(key).versions.get(key) orelse 0;
     }
 
-    /// Count live (non-expired) keys.
-    pub fn liveCount(self: *Database, now_ms: i64) usize {
+    /// Count live (non-expired) keys in one shard.
+    fn shardLiveCount(shard: *const Shard, now_ms: i64) usize {
         var n: usize = 0;
-        var it = self.entries.iterator();
+        var it = shard.entries.iterator();
         while (it.next()) |e| {
             if (!e.value_ptr.isExpired(now_ms)) n += 1;
         }
         return n;
     }
 
+    /// Count live (non-expired) keys.
+    pub fn liveCount(self: *Database, now_ms: i64) usize {
+        var n: usize = 0;
+        for (self.shards) |*s| n += shardLiveCount(s, now_ms);
+        return n;
+    }
+
+    pub const LiveStats = struct { keys: usize = 0, expires: usize = 0 };
+
+    /// Live key and live-expiring key counts for INFO keyspace.
+    pub fn liveStats(self: *Database, now_ms: i64) LiveStats {
+        var out = LiveStats{};
+        for (self.shards) |*s| {
+            var it = s.entries.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.isExpired(now_ms)) continue;
+                out.keys += 1;
+                if (e.value_ptr.expire_at != null) out.expires += 1;
+            }
+        }
+        return out;
+    }
+
     /// Delete every key; returns number of removed keys.
     pub fn clear(self: *Database) usize {
-        const n = self.entries.count();
-        var it = self.entries.iterator();
-        while (it.next()) |e| {
-            self.alloc.free(e.key_ptr.*);
-            e.value_ptr.deinit(self.alloc);
+        var n: usize = 0;
+        for (self.shards) |*shard| {
+            n += shard.entries.count();
+            var it = shard.entries.iterator();
+            while (it.next()) |e| {
+                self.alloc.free(e.key_ptr.*);
+                e.value_ptr.deinit(self.alloc);
+            }
+            shard.entries.clearRetainingCapacity();
+            // Clearing the version map makes every existing watch observe a
+            // version change (old version != 0), which aborts its EXEC.
+            var vit = shard.versions.iterator();
+            while (vit.next()) |e| self.alloc.free(e.key_ptr.*);
+            shard.versions.clearRetainingCapacity();
         }
-        self.entries.clearRetainingCapacity();
-        // Keep versions map entries intact so watchers observe the change, but
-        // bump every currently watched key is impossible; bump a synthetic
-        // global counter by removing all versions and bumping keys touched by
-        // watchers via their next check (documented approximating behavior).
-        var vit = self.versions.iterator();
-        while (vit.next()) |e| self.alloc.free(e.key_ptr.*);
-        self.versions.clearRetainingCapacity();
         return n;
     }
 };
@@ -281,7 +361,7 @@ pub const Store = struct {
         var initialized: usize = 0;
         errdefer for (dbs[0..initialized]) |*d| d.deinit();
         for (dbs) |*d| {
-            d.* = Database.init(alloc);
+            d.* = try Database.init(alloc);
             initialized += 1;
         }
         return .{ .alloc = alloc, .dbs = dbs };
@@ -403,6 +483,42 @@ test "value clone deep copies" {
     try std.testing.expectEqual(@as(usize, 2), copy.list.items.len);
     try std.testing.expectEqualStrings("b", copy.list.items[0]);
     try std.testing.expectEqualStrings("a", copy.list.items[1]);
+}
+
+test "database shards isolate keys and takeEntry moves ownership" {
+    const alloc = std.testing.allocator;
+    var store = try Store.init(alloc, 2);
+    defer store.deinit();
+    const db0 = store.db(0);
+    const db1 = store.db(1);
+
+    // 256 keys should populate many distinct shards.
+    var seen: u64 = 0;
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "k{d}", .{i}) catch unreachable;
+        const val = try alloc.dupe(u8, key);
+        errdefer alloc.free(val);
+        try db0.putEntry(key, .{ .value = .{ .string = val } });
+        seen |= @as(u64, 1) << @intCast(striped.shardForKey(key));
+    }
+    try std.testing.expect(@popCount(seen) > 8);
+    try std.testing.expectEqual(@as(usize, 256), db0.liveCount(0));
+    try std.testing.expectEqual(@as(usize, 256), db0.liveStats(0).keys);
+
+    // Same key in another database maps to the same shard index.
+    try std.testing.expectEqual(striped.shardForKey("k1"), striped.shardForKey("k1"));
+    const taken = db0.takeEntry("k1").?;
+    try db1.putEntry("k1", taken);
+    try std.testing.expect(db0.getEntry("k1", 0) == null);
+    try std.testing.expectEqualStrings("k1", db1.getEntry("k1", 0).?.value.string);
+    try std.testing.expect(db0.entryPtr("k1") == null);
+    try std.testing.expect(db1.entryPtr("k1") != null);
+
+    // clear() empties every shard.
+    _ = db1.clear();
+    try std.testing.expectEqual(@as(usize, 0), db1.liveCount(0));
 }
 
 test "zset set remove" {
