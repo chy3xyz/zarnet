@@ -4,6 +4,7 @@ test {
     _ = @import("sync/striped_lock.zig");
     _ = @import("protocol/request.zig");
     _ = @import("net/recv_buffer.zig");
+    _ = @import("net/sender.zig");
     _ = @import("util.zig");
     _ = @import("resp.zig");
     _ = @import("store.zig");

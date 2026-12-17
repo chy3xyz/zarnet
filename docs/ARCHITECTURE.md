@@ -1,6 +1,6 @@
 # Zarnet 架构说明
 
-本文档描述 Zarnet 0.1.0 的模块边界、数据所有权、并发模型、协议处理与持久化流程，并记录 M1 已落地实现：第一批（内存预算与缓冲池、零拷贝增量解析、池化接收缓冲、编译期命令表索引）与第二批（64 分片键锁、去除全局 `Server.mutex`、`GarnetApi`/`StorageSession` 接口与存储后端适配、`KeySpec` 键元数据）。
+本文档描述 Zarnet 0.1.0 的模块边界、数据所有权、并发模型、协议处理与持久化流程，并记录 M1 已落地实现：第一批（内存预算与缓冲池、零拷贝增量解析、池化接收缓冲、编译期命令表索引）、第二批（64 分片键锁、去除全局 `Server.mutex`、`GarnetApi`/`StorageSession` 接口与存储后端适配、`KeySpec` 键元数据）与第三批（每连接有界异步发送队列 `net/sender.zig`、慢客户端硬/软上限策略、Pub/Sub 锁内只入队不写 socket）。
 
 > 与 Garnet 全面对齐的目标架构、Zig 0.17.1 最佳实践映射、差距矩阵与分阶段路线图见 [ALIGNED_ARCHITECTURE.md](ALIGNED_ARCHITECTURE.md)。
 
@@ -16,7 +16,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `src/main.zig` | 解析 CLI、创建 Server、打开 AOF、监听 TCP、accept 后为每个连接创建 Client 并启动线程 |
-| `src/server.zig` | `Server`、`Client`、`Config`、`Aof` 定义；持有内存预算、缓冲池与各独立锁域（shard/aof/pubsub/clients/cfg/client.meta）；基于接收缓冲与增量解析器的连接循环；客户端注册与销毁；Pub/Sub 注册表与发布投递；AOF 追加、解析与回放；原子统计计数与配置读写辅助 |
+| `src/server.zig` | `Server`、`Client`、`Config`、`Aof` 定义；持有内存预算、缓冲池与各独立锁域（shard/aof/pubsub/clients/cfg/client.meta）；`Client` 内嵌 `Sender`；基于接收缓冲、增量解析器与异步发送队列的连接循环；客户端注册与销毁（有限时优雅排空发送队列）；Pub/Sub 注册表与只入队不写 socket 的发布投递；AOF 追加、解析与回放；原子统计计数与配置读写辅助 |
 | `src/commands.zig` | 命令调度管线：命令名大写化与查表、arity 校验、认证、订阅模式限制、MULTI 排队、EXEC/WATCH、按 `KeySpec` 分片加锁与 EXEC 预锁合并、统计与自动 AOF |
 | `src/specs.zig` | 155 条命令元数据（名称、arity、flags、是否手工写 AOF、`KeySpec` 键位置与 `addKeyLocks` 锁提取）；编译期排序索引 + 二分查找 O(log n) + 编译期查重；同时服务于 `COMMAND` 自省与分片加锁 |
 | `src/cmd_common.zig` | 错误消息常量、TTL 解析、排序集合收集与排序、随机与洗牌辅助函数 |
@@ -33,6 +33,7 @@
 | `src/common/buffer_pool.zig` | 2 的幂大小类（256 B–1 MiB）缓冲区池，每类独立 `std.Io.Mutex` 空闲链与缓存上限；大块直通分配；预算记账 |
 | `src/protocol/request.zig` | 增量零拷贝 RESP 解析器：multibulk 参数指向输入缓冲，inline 分词进 Arena；返回 `need_more(NeedMore{hint,consumed})`/`command`/`protocol_error` |
 | `src/net/recv_buffer.zig` | 每连接池化接收缓冲：保留数据增长（单步 ≤8×、受 `max_frame_len` 限制）、compaction、空闲收缩回初始大小 |
+| `src/net/sender.zig` | 每连接有界异步发送队列 `Sender`：`Mutex/Condition` 保护的块队列（队列字节与写者在途字节分开记账）、写者线程按序写 socket 且队列空时 flush、`MemoryBudget` 记账、硬上限/软上限（入队检查 + 懒启动看门狗线程）/分配失败触发 abort + `stream.shutdown(.both)` + `slow_client_disconnects`、`drain/abort` 关闭与 join |
 | `src/sync/striped_lock.zig` | 跨 DB 共享的 64 分片锁数组 `ShardLocks` 与位图守卫 `ShardGuard`（按分片号升序加锁、降序释放、支持单键/多键/全分片）；`shardForKey` 使用 Wyhash 与存储分片一致 |
 | `src/api/api_types.zig` | `Status`、`ApiError`、`ValueType`、`StringOutput`（借用生命周期说明）、`StringUpsert` |
 | `src/api/garnet_api.zig` | 编译期泛型 `GarnetApi(Backend)` 统一接口与默认实现 `Default = GarnetApi(StoreBackend)`；含字符串生命周期、错误类型、过期、版本与并发计数单测 |
@@ -59,12 +60,19 @@ Client thread:
           commands.dispatch(server, client, args, &out)
             // 内部按 spec.addKeyLocks 收集分片并 guard.lock()
             // EXEC 预锁 WATCH 键 + 队列命令键并集，嵌套不再加锁
-          server.sendRaw(client, out.bytes())          // 加 client.out_mu，写 socket
-          if client.shutdown -> std.process.exit(0)
+          client.sender.enqueue(out.bytes())           // 复制入队并唤醒写者线程，不写 socket
+          if client.shutdown -> client.sender.stop(.drain); std.process.exit(0)
     if recv.len() == 0: recv.shrinkIfIdle() else recv.compact()
     if writable().len == 0: recv.growTo(recv.len() + 1)
     n = stream.read(io, &iov); if n == 0 -> EOF
     recv.didRead(n)
+    network_input_bytes.fetchAdd(n)
+
+Sender writer thread:
+  wait for queue chunk or draining/aborted
+  detach head chunk (kept in inflight_bytes)
+  writeAll(chunk) -> flush when queue is empty
+  on write/flush error: shutdown(.both) + aborted + wake
 ```
 
 关键点：
@@ -72,8 +80,8 @@ Client thread:
 - **读阶段不持锁**：socket 阻塞读取发生在所有锁之外；接收缓冲来自 `BufferPool`（初始 64 KiB），仅在写满时按已收字节倍增（单步不超过 8 倍且不超过 `max_frame_len` = 1 GiB），不在仅收到声明长度的头部时预分配整帧；处理完大请求且缓冲排空后收缩回初始大小。
 - **参数生命周期**：multibulk 参数切片指向接收缓冲，仅在本次 `dispatch` 调用期间有效；跨命令保留状态（MULTI 队列、WATCH 键、订阅名、CLIENT 名称等）由所有者复制；inline 分词从请求级 Arena 分配。
 - **按命令键加锁**：`specs.Spec.key` 描述每类命令的键位置（`range` / `numkeys` / `all_shards` / `none`）；`ShardGuard` 以位图收集分片号并按升序加锁、降序释放，多键命令与不同参数顺序不会死锁。仅锁真正是键的参数（如 `MSET` 隔位取键、`ZUNIONSTORE` 按 `numkeys` 截断、`SINTERCARD` 无目标键），值为非键参数时不会造成锁热点。
-- **写回复在分片锁外**：命令层只把 RESP 字节追加到内存缓冲区，释放分片锁后再写 socket；慢客户端不会阻塞持有分片锁的其它命令。
-- **Pub/Sub 推送例外**：`PUBLISH` 在 `pubsub_mu` 内直接向每个订阅者的 socket 写消息（读目标 `proto` 时短暂获取目标 `meta_mu`，写 socket 时获取目标 `out_mu`）。`pubsub_mu` 在整个交付期间保持，防止订阅者断开时客户端指针被释放（UAF）。锁序统一为 `shard_locks → {aof_mu, pubsub_mu, clients_mu, cfg_mu, client.meta_mu}`、`clients_mu → pubsub_mu → client.meta_mu`、`pubsub_mu → client.meta_mu`，无环。
+- **写回复在分片锁外且不直接写 socket**：命令层只把 RESP 字节追加到内存缓冲区，释放分片锁后调用 `client.sender.enqueue` 复制入队并唤醒写者线程；写者线程按序批量写 socket 并在队列清空时 flush。任何锁内都不执行跨阻塞写，慢客户端不会阻塞持有分片锁的其它命令。
+- **Pub/Sub 只编码入队**：`PUBLISH` 在 `pubsub_mu` 内遍历目标，按目标 `proto`（短暂获取目标 `meta_mu`）把消息编码到复用的 `Out`，再调用 `target.sender.enqueue`；队列满/超时直接走 Sender 慢客户端断开路径（丢弃队列、`shutdown(.both)`、计数），不会在锁内写 socket。`pubsub_mu` 在入队期间保持，确保订阅者指针在清理完成前不会被释放（UAF）；写者线程独立于该锁。锁序统一为 `shard_locks → {aof_mu, pubsub_mu, clients_mu, cfg_mu, client.meta_mu}`、`clients_mu → pubsub_mu → client.meta_mu`、`pubsub_mu → client.meta_mu`，`Sender.mu` 为不跨越其它锁的叶子锁，无环。
 - **错误隔离**：`dispatch` 捕获处理函数返回的内部错误（如 OOM），回滚本次追加的部分回复并返回 `-ERR internal error: ...`，连接保持可用。
 
 ## 4. 命令管线（commands.zig）
@@ -130,20 +138,20 @@ Server
 
 ## 6. 并发模型
 
-- **每连接一线程**：`std.Thread.spawn(.{}, Server.clientThread, .{client})` 后 `detach()`；线程结束时 `cleanupClient` 先在 `pubsub_mu` 下移除全部订阅，再在 `clients_mu` 下从注册表摘除（此后其它线程不再可达该客户端），最后释放私有状态并关闭 socket。
+- **每连接读写各一线程 + 懒看门狗**：accept 后 `addClient` 创建 `Client` 与 `Sender` 并启动其写者线程，`main` 再 `std.Thread.spawn(.{}, Server.clientThread, .{client})` 后 `detach()`；Sender 仅在首次越过软上限时懒启动看门狗线程（等待条件变量/带超时），关闭时 join。连接结束时 `cleanupClient` 先在 `pubsub_mu` 下移除全部订阅，再在 `clients_mu` 下从注册表摘除（此后其它线程不再可达该客户端），随后 `sender.stop(.drain)`（默认最多等待 1000 ms 冲刷队列，超时转 abort + `shutdown(.both)`）并 `sender.deinit()`，最后释放私有状态、关闭 socket。
 - **分片键锁（主存储锁域）**：`Server.shard_locks: ShardLocks`（64 个 `std.Io.Mutex`，全局跨 DB 共享）保护所有 `Shard`。单键命令只拿 1 把；多键命令按 `KeySpec` 收集后以 `ShardGuard` 升序加锁、降序释放；`EXEC` 一次性预锁 WATCH 键与队列命令键的并集，嵌套执行不再加锁。`INCR` 等读改写命令在对应分片锁内原子完成，无需全局锁。
 - **其它独立锁域（固定锁序）**：
   - `aof_mu`：串行化 AOF `offset/last_db` 与 positional 写入；在分片锁内获取。
-  - `pubsub_mu`：保护频道/模式映射与每客户端订阅列表；`PUBLISH` 在整个投递期间保持该锁，防止客户端在交付期间被销毁（UAF）；读目标协议版本时短暂获取 `client.meta_mu`。
+  - `pubsub_mu`：保护频道/模式映射与每客户端订阅列表；`PUBLISH` 在整个投递期间保持该锁，防止客户端在入队期间被销毁（UAF）；读目标协议版本时短暂获取 `client.meta_mu`，目标 `Sender.enqueue` 只做内存入队/唤醒（溢出时 `shutdown(.both)` 为非阻塞系统调用），不执行阻塞 socket 写。
   - `clients_mu`：保护客户端注册表与 `next_client_id`；`CLIENT LIST` 在整个遍历期间持有，并在每个客户端上按 `pubsub_mu`（读订阅计数）→ `client.meta_mu`（格式化字段）顺序短暂取锁。
   - `cfg_mu`：保护 `requirepass` 的读取、比较与 `CONFIG SET` 替换；AUTH/HELLO/RESET/CONFIG GET 走加锁辅助函数。
   - `client.meta_mu`：保护可被其它线程读取的客户端元数据（`proto/db/name/authed/in_multi/multi_queue/last_cmd`）；只在短临界区持有，绝不跨越 pub/sub 调用或存储访问。
   - 锁序：`shard_locks → {aof_mu, pubsub_mu, clients_mu, cfg_mu, client.meta_mu}`；`clients_mu → pubsub_mu → client.meta_mu`；`pubsub_mu → client.meta_mu`。
-- **原子统计与时间戳**：`connections_received/commands_processed/keyspace_hits/keyspace_misses/expired_keys`（`std.atomic.Value(u64)`）与 `lastsave_ms`（`std.atomic.Value(i64)`）用 `.fetchAdd/.store/.load(.monotonic)` 访问；`CONFIG RESETSTAT` 原子归零。
-- **客户端输出锁**：`Client.out_mu` 保护对单个 socket 的并发写（正常回复与其它线程的 Pub/Sub 推送），是叶子锁（持有时不获取其它锁）。
+- **原子统计与时间戳**：`connections_received/commands_processed/keyspace_hits/keyspace_misses/expired_keys/network_input_bytes/network_output_bytes/slow_client_disconnects`（`std.atomic.Value(u64)`）与 `lastsave_ms`（`std.atomic.Value(i64)`）用 `.fetchAdd/.store/.load(.monotonic)` 访问；`CONFIG RESETSTAT` 原子归零。
+- **客户端有界异步发送队列（`Sender`）**：每个连接拥有独立队列与写者线程（取代旧的 `Client.out_mu` + 同步 `sendRaw`）。`enqueue` 在 `Sender.mu` 内检查硬上限与软上限（累计 `queued_bytes + inflight_bytes`）、把字节分配到独立块并记账到 `Server.memory_budget`，然后 `Condition.broadcast` 唤醒写者；写者先摘除队头块（把字节计入 `inflight_bytes`，因此 abort/overflow 丢弃剩余队列时不会释放正在写的块），释放锁后 `writeAll`，队列空时 `flush`，成功后累计 `network_output_bytes` 并释放块。硬上限超限、软上限持续超过 `soft_limit_seconds`（入队路径与懒启动看门狗都会检查，无新数据时也能触发）、预算/分配失败都会置 `aborted`、丢弃队列、在锁外 `stream.shutdown(.both)` 以唤醒阻塞中的读/写线程；仅硬/软上限溢出计数 `slow_client_disconnects`。`stop(.drain)` 设置 `draining` 并有限时等待 `writer_done`，超时转 abort；`stop(.abort)` 立即丢弃队列并 shutdown 后 join。写者与看门狗都在 `cleanupClient` 中 join，随后才关闭 socket 与释放 `Client`。
 - **分配器与内存预算**：主进程使用 `std.process.Init.gpa`（线程安全、Debug 下带泄漏检查）；`Server` 持有 `memory_budget`（原子记账，上限 0 表示不限）与 `buffer_pool`（小缓冲按 2 的幂大小类缓存并保持预算记账，大块由预算记账后直通分配器、释放即归还）；每个连接线程使用独立 `ArenaAllocator` 处理请求临时参数，`.retain_capacity` 复用。
 - **GarnetApi / StorageSession 适配**：`StorageSession` 绑定存储指针、逻辑 DB 与命令时间戳；`StoreBackend` 在其上实现读/写/删/类型/整数增减/过期/版本操作，要求调用方已持对应分片锁；`GarnetApi(Backend)` 为编译期泛型门面，默认 `GarnetApi(StoreBackend)`。当前 `WATCH/EXEC` 版本校验与 `TYPE/EXISTS` 已使用该接口；其余处理器在 M1/M2 迁移期仍可直接操作分片 store。
-- **当前限制**：分片锁数量固定为 64（不同键可能哈希到同一分片而共享锁）；异步发送队列与慢客户端背压、静态命令分派与 `CommandId` 留待 M1 剩余工作。
+- **当前限制**：分片锁数量固定为 64（不同键可能哈希到同一分片而共享锁）；发送队列每连接一个写者线程且块为按回复复制（尚未做输出块零拷贝复用/池化）；默认硬上限 64 MiB 小于协议单值上限 512 MiB，单条回复编码后超过硬上限会按溢出断开，需要更大回复时应调高 `--client-output-buffer-limit-hard`；静态命令分派与 `CommandId` 留待 M1 剩余工作。
 
 ## 7. RESP 协议实现（resp.zig）
 
@@ -167,7 +175,7 @@ Server
 - 计数规则：`subCount = 频道数 + 模式数`；重复订阅不增加计数但仍回复确认；取消不存在的频道回复当前计数；无参取消且无订阅时回复 `[unsubscribe, nil, 0]`。
 - 消息格式：频道订阅推送 `["message", channel, payload]`；模式订阅推送 `["pmessage", pattern, channel, payload]`；按目标客户端的 RESP 版本编码。
 - `PUBSUB CHANNELS [pattern]`、`NUMSUB [channels...]`、`NUMPAT` 通过 `Server` 的加锁辅助函数访问注册表（CHANNELS 返回匹配频道名的副本切片，调用方负责释放）。
-- 所有订阅表改动与发布投递均在 `pubsub_mu` 内完成；`cleanupClient`/`RESET` 在 `pubsub_mu` 下摘除订阅，保证发布者在交付期间持有的客户端指针始终有效。
+- 所有订阅表改动与发布投递的编码/入队均在 `pubsub_mu` 内完成；`cleanupClient`/`RESET` 在 `pubsub_mu` 下摘除订阅，保证发布者在入队期间持有的客户端指针始终有效。消息只追加到目标 `Sender` 的有界队列（按目标 RESP 版本编码），由目标写者线程执行 socket 写；慢订阅者队列超限或软超时会断开并计入 `slow_client_disconnects`，`PUBLISH` 调用方不会因慢订阅者阻塞。
 
 ## 10. 持久化（AOF）
 
@@ -186,8 +194,8 @@ Server
 
 ## 11. 测试策略
 
-- **单元测试**（`zig build test`，共 36 项）：`util`（glob、解析、浮点格式化）、`resp`（回复编码）、`store`（过期、版本、深拷贝、64 分片隔离与 `takeEntry`/`clear`）、`specs`（名称唯一与二分查找、全部命令 `KeySpec` 覆盖与无键白名单、MSET/ZUNIONSTORE/SINTERCARD/FLUSHDB/MEMORY/WATCH 键提取）、`sync/striped_lock`（映射确定性/分布、guard 升序加锁/逆序释放、4 线程同键原子计数）、`storage/session/storage_session`（DB 选择/时间戳/索引校验）、`api/garnet_api`（字符串生命周期/类型错误/过期/版本与 4 线程并发 `incrementInt` 精确值）、`common/memory_budget`（预算上限/峰值/并发）、`common/buffer_pool`（大小类复用/预算/并发/大块直通）、`protocol/request`（零拷贝、逐字节分片、管线、inline、空数组、协议错误、超长头部）、`net/recv_buffer`（consume/compact/grow/shrink 与上限）。
-- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 18 组场景，包括：
+- **单元测试**（`zig build test`，共 40 项）：`util`（glob、解析、浮点格式化）、`resp`（回复编码）、`store`（过期、版本、深拷贝、64 分片隔离与 `takeEntry`/`clear`）、`specs`（名称唯一与二分查找、全部命令 `KeySpec` 覆盖与无键白名单、MSET/ZUNIONSTORE/SINTERCARD/FLUSHDB/MEMORY/WATCH 键提取）、`sync/striped_lock`（映射确定性/分布、guard 升序加锁/逆序释放、4 线程同键原子计数）、`storage/session/storage_session`（DB 选择/时间戳/索引校验）、`api/garnet_api`（字符串生命周期/类型错误/过期/版本与 4 线程并发 `incrementInt` 精确值）、`common/memory_budget`（预算上限/峰值/并发）、`common/buffer_pool`（大小类复用/预算/并发/大块直通）、`protocol/request`（零拷贝、逐字节分片、管线、inline、空数组、协议错误、超长头部）、`net/recv_buffer`（consume/compact/grow/shrink 与上限）、`net/sender`（loopback 顺序写与优雅排空、硬上限溢出断开与计数、abort 丢弃与零泄漏、软上限看门狗无新数据断开）。
+- **集成测试**（`tests/integration.py`）：启动真实二进制，使用自实现 RESP2/RESP3 客户端通过 TCP 验证 19 组场景，包括：
   - 协议分片到达、跨发送管道、空白行内联命令、空数组跳过、1.6 MiB 大值接收缓冲增长与空闲收缩、协议错误回复后断开
   - 内联命令、管道、二进制值
   - 所有数据类型的主要命令与边界（负索引、空容器删键、错误类型、arity）
@@ -197,11 +205,12 @@ Server
   - 认证、HELLO AUTH、运行时 CONFIG SET requirepass、RESET 去认证
   - AOF 跨重启恢复（多 DB、TTL、各类数据结构、SPOP 规范化、崩溃 kill -9 后回放、残缺尾部记录截断后继续追加）
   - 8 线程并发 INCR、6 线程并发 HSET 与分片锁压力组：12 线程混合 INCR/HSET/ZINCRBY/SET、逆序多键 MSET 防死锁、6 线程 `WATCH/MULTI/EXEC` CAS 重试最终值精确
+  - 异步发送慢客户端组：硬上限（小限额独立服务器）下慢订阅者被断开且 `slow_client_disconnects` 递增、慢订阅者不阻塞 `PUBLISH`、健康订阅者持续收到全部消息并继续可用；软上限 1 秒看门狗在无新发布时仍会断开慢订阅者
 - **真实客户端测试**（`tests/redis_py_test.py`，可选依赖 `redis` 包）：使用 redis-py 分别以 RESP2/RESP3 验证管道、事务与 WATCH、Pub/Sub、SCAN、各数据类型及错误返回。
 
 ## 12. 后续路线
 
-1. **性能与并发**：已完成池化接收缓冲、零拷贝请求解析、命令表二分查找、64 分片键锁替换全局 `Server.mutex`、`KeySpec` 键元数据与 `GarnetApi`/`StorageSession` 适配；下一步异步发送队列与慢客户端背压、零拷贝 RESP 写出、静态命令分派、有序集合改为跳表。
+1. **性能与并发**：已完成池化接收缓冲、零拷贝请求解析、命令表二分查找、64 分片键锁替换全局 `Server.mutex`、`KeySpec` 键元数据与 `GarnetApi`/`StorageSession` 适配、每连接有界异步发送队列与慢客户端策略（硬/软上限 + 看门狗 + 指标，Pub/Sub 锁内仅入队）；下一步零拷贝 RESP 写出/输出块池化、静态命令分派、有序集合改为跳表、多客户端并发扩展基准对比表。
 2. **持久化**：AOF 重写（BGREWRITEAOF）、RDB/快照、可配置 fsync 策略、复制与主从同步。
 3. **Garnet 高级特性**：集群分片与键迁移、Checkpoint、共享内存日志（Tsavorite 风格混合日志）、多线程存储引擎。
 4. **生态完整度**：Lua EVAL、Streams、ACL 多用户、TLS、内存淘汰策略、`COMMAND GETKEYS`（`KeySpec` 元数据已就绪）。

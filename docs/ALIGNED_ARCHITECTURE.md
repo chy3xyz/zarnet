@@ -436,7 +436,7 @@ pub const NetworkHandler = struct {
 - **接入**：`listener.accept(io)` 循环建立连接，注册到连接注册表（供 `CLIENT LIST/KILL` 与指标使用），创建 `NetworkHandler` 并交给连接执行体。
 - **缓冲池（对齐 LimitedFixedBufferPool）**：`common/buffer_pool.zig` 提供 2 的幂大小类（如 256 B 起，到池最大类）；每类使用分片空闲链表（`std.Io.Mutex` 保护或原子栈 + 批量回收）；`acquire(size)`/`release(buf)` 显式传递。大于最大类的单条大消息由 `MemoryBudget` 记账后直接向 `std.heap.page_allocator` 申请“大块缓冲”，处理完立即归还 OS（对齐 `NativeReceiveBuffer` 语义），不进入小类池。
 - **接收缓冲增长**：完整 RESP 头声明了待收长度后按需增长，规则对齐 Garnet：单次增长不超过 8 倍、上限 128 MB，之后随已收数据翻倍；消息处理期间不缩小缓存，但任何时候都不保留超过“按已收字节增长可达”的容量；超过 `proto-max-bulk-len`（默认 512 MB，沿用 Redis）直接协议错误并断开。
-- **发送路径（对齐 GarnetTcpNetworkSender）**：每个连接一个 `Sender`，拥有有界缓冲队列与 `std.Io.Semaphore` throttle；命令层只向发送队列追加编码后的字节（或直接复用输出块）并唤醒写者；写者批量 `stream.write`；队列超限（慢客户端）按策略断开并记录 `client-output-buffer-limit` 指标。这样 **任何命令执行都不直接写 socket**，锁内不触碰 I/O。
+- **发送路径（对齐 GarnetTcpNetworkSender，M1 已落地）**：每个连接一个 `net/sender.zig` 的 `Sender`，以 `std.Io.Mutex/Condition` 保护有界块队列并唤醒独立写者线程（队列上限与 `MemoryBudget` 记账提供背压，当前实现以单写者线程顺序批量写代替独立 Semaphore 并发发送 throttle）；命令层只追加编码后的字节并唤醒写者；写者批量 `Stream.Writer` 写入并在队列清空时 `flush`；硬上限超限、软上限持续时间超时（入队检查 + 懒启动看门狗）或分配/预算失败时丢弃队列、`stream.shutdown(.both)` 解除阻塞、断开慢客户端并累计 `network_output_bytes`/`slow_client_disconnects`。这样 **任何命令执行都不直接写 socket**，锁内不触碰阻塞 I/O。
 - **内存预算与背压**：`MemoryBudget` 统计网络接收/发送缓冲、对象堆、AOF 缓冲；预算不足时请求方阻塞等待（`std.Io.Condition`/`Semaphore`）或按策略拒绝（如 `denyoom` 命令返回 `-OOM`），避免无界增长。
 - **TLS（M6）**：`net/tls.zig` 在 `NetworkHandler` 之下提供同一 `read/write` 接口；Zig 0.17.1 标准库 `std.crypto.tls` 只有客户端实现，服务端 TLS 需评估自研（不现实）或引入受控 C 依赖（OpenSSL/mbedTLS），见 ADR-006。
 - **并发执行体（ADR-004）**：
@@ -752,7 +752,7 @@ pub const TransactionManager = struct {
 
 - `server/pubsub.zig`：`channels: HashMap(channel → list of *SubscribeEntry)`、`patterns: HashMap(pattern → list of *SubscribeEntry)`；订阅条目保存会话指针、客户端 ID、协议版本与名称副本。
 - 订阅/退订命令更新表并回复确认（`subscribe/unsubscribe/psubscribe/punsubscribe` 数组；计数规则、无参退订与重复订阅行为保持 0.1.0 已通过 redis-py 的语义）。
-- `PUBLISH`：在锁内收集目标会话并生成消息帧（`message`/`pmessage`，按目标协议版本编码），**只入队到各会话的发送队列并唤醒写者**，不在锁内写 socket（消除当前 `server.mutex → client.out_mu` 直接持锁写路径，降低慢订阅者拖累全局的风险）；队列超限按 `client-output-buffer-limit pubsub` 策略断开慢客户端。
+- `PUBLISH`：在 `pubsub_mu` 内遍历目标会话并按目标协议版本编码到复用的 `Out`（`message`/`pmessage`），**只入队到各会话的有界发送队列并唤醒写者**，不在锁内写 socket（已消除 `pubsub_mu` 内直写 socket 的过渡例外，降低慢订阅者拖累全局的风险）；队列超限/软超时按 Sender 慢客户端策略断开并计入 `slow_client_disconnects`。
 - 模式匹配复用 `common/glob.zig`（`*`、`?`、字符类、取反、范围、转义）。
 - `PUBSUB CHANNELS/NUMSUB/NUMPAT` 直接读取注册表快照。
 
@@ -999,17 +999,17 @@ pub const Routing = union(enum) {
 
 | 领域 | Garnet 目标（对齐基线） | Zarnet 0.1.0 现状 | 差距 | 里程碑 |
 | --- | --- | --- | --- | --- |
-| 网络缓冲池 | LimitedFixedBufferPool 大小类池 + native 大缓冲 + 增长策略；发送缓冲栈 + throttle | `std.Io.net.Stream.Reader` + 每连接缓冲/输出 `ArrayList`；无池化、无预算、无 throttle | 需要 `BufferPool`、`MemoryBudget`、`Sender`、慢客户端策略 | M1 |
+| 网络缓冲池 | LimitedFixedBufferPool 大小类池 + native 大缓冲 + 增长策略；发送缓冲栈 + throttle | 已落地 `BufferPool` 池化接收缓冲、`MemoryBudget` 原子记账、每连接 `net/sender.zig` 有界异步发送队列（写者线程批量写、硬/软上限 + 看门狗慢客户端策略、`shutdown(.both)` 解除阻塞） | 输出块零拷贝/池化、面向固定 I/O workers 的发送缓冲栈与并发发送 throttle | M1 |
 | 网络传输/连接模型 | 可插拔 NetworkHandler，异步完成模型，可选 TLS | 每连接一线程（`std.Thread.spawn`），阻塞读写 | 目标线程模型 + 可插拔传输；TLS 缺 | M1/M3/M6 |
 | RESP 解析 | SIMD 快路径 + hash 查表 + ArrayParseCommand | `resp.zig` multibulk/inline 解析、管道、RESP2/3、512MB 校验（已测试） | 增加快速分派路径与更严格的长度/边界校验、零拷贝 `ArgSlice` | M1 |
 | 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 155 条（名称/arity/flags/manual_aof）；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 补 key_spec、子命令、flags、DOCS 元数据；口径对齐 | M1 |
 | 命令覆盖 | 支持集约 299 条子命令（含 GEO/HLL/Bitmap/ACL/Scripting/Cluster/Server）；STREAM/FUNCTIONS/MODULE 不支持 | 155 条父命令：字符串/键/列表/哈希/集合/有序集合/PubSub/事务/服务器；GEO/HLL/Streams/ACL/Cluster/Lua 缺；Bitmap 仅 3 条 | 按 Garnet 支持集补齐（§7 M6），不实现 Garnet 不支持的类别 | M5/M6 |
-| 并发模型 | 多线程存储、哈希桶锁、epoch、异步网络 | 每连接线程 + 单一全局 `std.Io.Mutex`；命令原子但串行；写回复在锁外 | 消除全局锁：分片锁 + epoch + 锁序纪律；目标多 worker 网络 | M1/M2 |
+| 并发模型 | 多线程存储、哈希桶锁、epoch、异步网络 | 每连接读线程 + 每连接 Sender 写者线程；64 分片键锁 + 固定锁序，全局 `Server.mutex` 已移除；命令在分片锁内执行，锁内不写 socket | epoch 回收、目标多 worker 网络与线程模型（M2/M3） | M1/M2 |
 | 存储结构 | 统一 Tsavorite：混合日志、哈希索引、对象日志、ReadCache、tiered、compaction、revivification、状态机 checkpoint/恢复 | 每 DB `StringHashMap(Entry)`；值与容器独占堆内存；无日志/索引/checkpoint | 整体替换/演进为目标存储引擎（ADR-002） | M2 |
 | 有序集合 | 排序集合（按 score/member 有序结构） | 哈希表 + 查询时收集排序（大集合查询 O(n log n)） | 换为 skiplist + 哈希表 | M2 |
 | 过期 | 存储元数据 + 惰性/主动 | 惰性淘汰（访问时）+ 遍历跳过；主动过期任务缺 | 记录元数据 expire_at + 主动采样 | M2 |
 | 事务/WATCH | TransactionManager：键规格 2PL 锁、AOF TxnStart/Commit 标记、checkpoint Prepare 协调、Modified 位 + 版本表 | 会话复制队列、键版本表 `Database.versions`、EXECABORT、执行期错误隔离、WATCH/UNWATCH | 增加 2PL 键锁（并发安全）、AOF 事务标记、checkpoint 协调、Modified 位；并发语义增强 | M4 |
-| 发布订阅 | SubscribeBroker + 异步投递 | 全局锁内写订阅者 socket（`out_mu`），功能测试通过 | 改有界异步发送队列、慢客户端策略、锁序清理 | M4 |
+| 发布订阅 | SubscribeBroker + 异步投递 | `pubsub_mu` 内按目标 proto 编码并只入队到目标 `Sender`（不写 socket）；硬/软上限断开慢订阅者并计数；功能与慢订阅者测试通过 | 独立 `server/pubsub.zig` 模块化、订阅条目与 broker、目标 worker 投递 | M4 |
 | 阻塞命令 | CollectionItemBroker 事件循环 | 未实现（BLPOP 等不存在） | 新增集合 broker 与阻塞命令族 | M4 |
 | AOF 格式 | TsavoriteLog：16 B 起头家族、EntryType 0x00–0x80、SpanByte 框架、chunked、fast-commit、commit metadata、padding 规则 | RESP 文本 AOF（SET/PEXPIREAT/SREM 等）、启动回放、尾部残缺截断、多 DB 前置 SELECT | 重构为二进制 AOF 与 `AofLog`，保留旧格式迁移工具；补背压 | M3 |
 | Checkpoint/恢复 | 状态机驱动 checkpoints + 文件命名 + 索引/日志/对象日志恢复 + CCRO | 仅 `SAVE`/`BGSAVE`/`LASTSAVE` 返回占位结果（无真实快照）；恢复仅 AOF 回放 | 实现状态机、CheckpointManager、恢复与 compaction | M2/M3 |
@@ -1019,10 +1019,10 @@ pub const Routing = union(enum) {
 | 复制 | AOF log shipping、全量/部分同步、FAT/ODC、disk-based chunk/pipeline、WAIT/ROLE/INFO replication | 未实现（`ROLE` 仅占位，`WAIT` 仅返回占位） | 完整新增 | M5 |
 | 安全 | AUTH 策略 + ACL 10 条命令 + TLS | 单 `requirepass` + AUTH/HELLO AUTH/RESET；CONFIG SET requirepass | 补 ACL 用户与解析器、认证策略；TLS | M6 |
 | Lua/扩展 | LuaRunner（EVAL/EVALSHA/SCRIPT）；自定义命令/事务/模块（自定义 C# 扩展） | 未实现 | 按 ADR-006 引入 Lua 或明确不支持；静态扩展注册 | M6 |
-| 可观测 | Metrics/INFO 分段/CONFIG/CLIENT/SLOWLOG/LATENCY | 基本 INFO/CONFIG/CLIENT/COMMAND/MEMORY/OBJECT/DEBUG/SAVE 等；测试覆盖 | 补指标字段、SLOWLOG/LATENCY、CONFIG REWRITE 真实落盘 | M1/M6 |
+| 可观测 | Metrics/INFO 分段/CONFIG/CLIENT/SLOWLOG/LATENCY | 基本 INFO/CONFIG/CLIENT/COMMAND/MEMORY/OBJECT/DEBUG/SAVE 等；已输出 `network_input_bytes/network_output_bytes/slow_client_disconnects` 与三项输出缓冲限制配置 | 补 SLOWLOG/LATENCY、CONFIG REWRITE 真实落盘、统一 metrics 模块 | M1/M6 |
 | 内存淘汰 | maxmemory + eviction 策略（Garnet 支持对应命令） | `maxmemory` 仅返回配置值；无淘汰 | 预算 + 淘汰策略（M6，按 Garnet 支持集） | M6 |
-| 配置体系 | GarnetServerOptions + JSON + defaults.conf + CONFIG 运行时 | CLI 8 项 + 部分 CONFIG GET/SET（requirepass 动态） | 完整 Config 类型/文件解析/校验/运行时约束 | M1/M6 |
-| 测试 | Garnet.test + cluster 测试 + 基准 | 11 单测、16 组集成、redis-py RESP2/3 通过、bench.py；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、基准门禁 | 各里程碑 |
+| 配置体系 | GarnetServerOptions + JSON + defaults.conf + CONFIG 运行时 | CLI 含端口/绑定/目录/AOF/requirepass/DB 数/输出缓冲限制等 + 部分 CONFIG GET/SET（requirepass 动态） | 完整 Config 类型/文件解析/校验/运行时约束 | M1/M6 |
+| 测试 | Garnet.test + cluster 测试 + 基准 | 40 单测、19 组集成（含分片锁压力与慢客户端/软上限看门狗）、redis-py RESP2/3 通过、bench.py；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、多客户端基准对比表 | 各里程碑 |
 
 ## 6. 现有代码迁移映射
 
@@ -1073,7 +1073,12 @@ pub const Routing = union(enum) {
   - `src/commands.zig`：`dispatchLocked` 改为 `dispatch`；普通命令按 `KeySpec` 收集分片并加锁后调用处理器；`EXEC` 预锁 WATCH 键与队列命令键并集（遇到 `.all_shards` 则全部分片），嵌套命令通过 `prelocked` 指针复用 guard 不再重复加锁；`WATCH/EXEC` 版本校验通过 `GarnetApi/StorageSession`；队列/WATCH 状态在 `meta_mu` 下维护；`AOF` 自动记录仍发生在分片锁内；
   - 命令适配：`cmd_key`（`EXISTS/TYPE` 走 API、`RENAME/MOVE` 用 `takeEntry` + `errdefer`、`KEYS/SCAN/RANDOMKEY` 遍历分片、`SELECT` 在 `meta_mu` 下改 `db`）、`cmd_server`（INFO/CLIENT/CONFIG/AUTH/HELLO/RESET 锁域与原子统计、INFO keyspace 用 `liveStats`）、`cmd_pubsub`（加锁辅助函数与频道名副本）、`cmd_hash/list/set/zset`（`entryPtr` 替代直接访问分片 map）；
   - 验证：`zig build test` 36/36；`tests/integration.py` 18/18（新增分片锁压力组：12 线程混合 INCR/HSET/ZINCRBY/SET、8 线程逆序 MSET 防死锁、6 线程 WATCH/MULTI/EXEC CAS 最终值精确）；Debug 构建集成测试通过；redis-py RESP2/3 通过；三目标交叉编译通过；ReleaseFast pipeline=100 基准 SET≈64.9 万、GET≈78.3 万 ops/s（对比第一批 65.7 万/79.3 万在噪声范围内，无退化）；额外跨锁域混合压力测试（Pub/Sub、CLIENT LIST、RESET/AUTH、SELECT/MOVE、CONFIG GET、连接频繁进出）零错误、零挂起；
-  - 待完成（M1 剩余）：`Sender` 有界异步发送队列与慢客户端策略（当前 Pub/Sub 交付仍在 `pubsub_mu` 内直接写 socket，是过渡例外）、`CommandFlags/CommandId` 静态分派、更多命令逐步迁到 `GarnetApi`、多客户端并发扩展基准对比表。
+- **实施进度（第三批，已完成）**：
+  - `src/net/sender.zig`：每连接有界异步发送队列 `Sender`（`ArrayList([]u8)` + head 游标、队列字节与写者在途字节分开记账、`soft_since_ms`）；`enqueue` 在 `Mutex` 内检查硬/软上限、复制字节入队并做 `MemoryBudget` 记账、`Condition.broadcast` 唤醒写者，绝不执行 socket I/O；溢出/预算或分配失败时丢弃队列、释放锁后 `stream.shutdown(.both)` 并返回窄错误集 `{Closed, Overflow, OutOfMemory, MemoryBudgetExceeded}`，仅硬/软上限溢出计数 `slow_client_disconnects`；写者线程摘除队头块（计入 `inflight_bytes`）后写 socket、队列空时 flush、完成后累计 `network_output_bytes`；软上限看门狗线程在首次越过软上限时懒启动，无新数据也会在 `soft_limit_seconds` 到期时触发溢出；`stop(.drain)` 有限时等待 `writer_done` 后转 abort，`stop(.abort)` 立即丢弃并 shutdown，`deinit` 释放队列；含 loopback 单测覆盖顺序写/优雅排空、硬上限溢出、abort 丢弃与软上限看门狗。
+  - `src/server.zig`：`Client` 内嵌 `Sender` 取代 `out_mu + sendRaw`；`addClient` 启动写者线程并在失败路径停线程/释放（main 对 addClient 失败仅 close stream 一次）；`cleanupClient` 顺序为 `pubsub_mu` 摘订阅 → `clients_mu` 摘注册 → `sender.stop(.drain)`+`deinit` → 释放私有状态 → close stream；正常回复/协议错误/QUIT/SHUTDOWN 均走 `sender.enqueue`（SHUTDOWN 先有限排空再退出）；`pubsubPublish` 在 `pubsub_mu` 内复用 `Out` 按目标 proto 编码后只调用 `target.sender.enqueue`，不再在锁内写 socket；`Server` 新增原子 `network_input_bytes/network_output_bytes/slow_client_disconnects`。
+  - 配置与可观测：`Config`/CLI 新增 `--client-output-buffer-limit-hard`（默认 64 MiB，0 不限）、`--client-output-buffer-limit-soft`（默认 8 MiB）、`--client-output-buffer-limit-soft-seconds`（默认 60）；`INFO Stats` 输出三项新指标，`CONFIG GET` 暴露三项配置，`CONFIG RESETSTAT` 归零。
+  - 验证：`zig build test` 40/40（新增 `net/sender` 4 项）；`tests/integration.py` 19/19（新增异步发送/慢客户端组：硬上限断开慢订阅者且 PUBLISH 不阻塞、健康订阅者持续收消息、无新发布时软上限看门狗超时断开）；Debug/ReleaseFast 集成测试均通过；redis-py RESP2/3 通过；三目标交叉编译通过；ReleaseFast pipeline=100 基准 SET≈78.3 万、GET≈86.5 万 ops/s（异步批量写后较第二批 64.9 万/78.3 万提升）。
+  - 待完成（M1 剩余）：`CommandFlags/CommandId` 静态分派、更多命令逐步迁到 `GarnetApi`、输出块零拷贝/池化、多客户端并发扩展基准对比表。
 
 ### M2：存储引擎 v1（Tsavorite 风格）
 

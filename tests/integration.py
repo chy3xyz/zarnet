@@ -1287,6 +1287,137 @@ def test_sharded_locking(port):
     c.close()
 
 
+def stat_value(info, key):
+    for line in info.splitlines():
+        if line.startswith(key + ":"):
+            return int(line.split(":", 1)[1].strip())
+    return 0
+
+
+def test_sender():
+    # --- hard limit overflow + non-blocking PUBLISH + healthy subscriber ---
+    d = tempfile.mkdtemp(prefix="zarnet-sender-hard-")
+    srv = ServerProc(d, [
+        "--client-output-buffer-limit-hard", "262144",
+        "--client-output-buffer-limit-soft", "0",
+        "--client-output-buffer-limit-soft-seconds", "0",
+    ])
+    try:
+        pub = Client(srv.port)
+        slow = Client(srv.port)
+        fast = Client(srv.port)
+        slow.send("SUBSCRIBE", "chan")
+        eq(slow.read_reply(), [b"subscribe", b"chan", 1])
+        fast.send("SUBSCRIBE", "chan")
+        eq(fast.read_reply(), [b"subscribe", b"chan", 1])
+        payload = b"x" * 32768
+        count = 80
+        got = []
+        errors = []
+
+        def reader():
+            try:
+                for _ in range(count):
+                    got.append(fast.read_reply())
+            except Exception as e:
+                errors.append(e)
+
+        th = threading.Thread(target=reader)
+        th.start()
+        t0 = time.time()
+        for _ in range(count):
+            pub.cmd("PUBLISH", "chan", payload)
+        elapsed = time.time() - t0
+        th.join(timeout=10)
+        assert not th.is_alive(), "healthy subscriber reader stalled"
+        eq(errors, [])
+        eq(len(got), count)
+        assert elapsed < 3.0, "PUBLISH blocked on slow subscriber: %.2fs" % elapsed
+        deadline = time.time() + 3.0
+        disc = 0
+        inf = ""
+        while time.time() < deadline:
+            inf = s(pub.cmd("INFO", "Stats"))
+            disc = stat_value(inf, "slow_client_disconnects")
+            if disc >= 1:
+                break
+            time.sleep(0.05)
+        assert disc >= 1, "expected slow_client_disconnects >= 1, info=%r" % inf
+        deadline = time.time() + 3.0
+        numsub = None
+        while time.time() < deadline:
+            numsub = pub.cmd("PUBSUB", "NUMSUB", "chan")
+            if numsub == [b"chan", 1]:
+                break
+            time.sleep(0.05)
+        eq(numsub, [b"chan", 1])
+        slow.sock.settimeout(0.5)
+        closed = False
+        deadline = time.time() + 3.0
+        try:
+            while time.time() < deadline:
+                try:
+                    chunk = slow.sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    closed = True
+                    break
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        assert closed, "slow subscriber socket was not closed"
+        eq(pub.cmd("PUBLISH", "chan", "after"), 1)
+        eq(fast.read_reply(), [b"message", b"chan", b"after"])
+        slow.close()
+        fast.close()
+        pub.close()
+    finally:
+        srv.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+    # --- soft limit watchdog disconnects without further publishes ---
+    d = tempfile.mkdtemp(prefix="zarnet-sender-soft-")
+    srv = ServerProc(d, [
+        "--client-output-buffer-limit-hard", "0",
+        "--client-output-buffer-limit-soft", "65536",
+        "--client-output-buffer-limit-soft-seconds", "1",
+    ])
+    try:
+        pub = Client(srv.port)
+        slow = Client(srv.port)
+        slow.send("SUBSCRIBE", "soft")
+        eq(slow.read_reply(), [b"subscribe", b"soft", 1])
+        payload = b"y" * 65536
+        t0 = time.time()
+        for _ in range(256):
+            pub.cmd("PUBLISH", "soft", payload)
+        elapsed = time.time() - t0
+        assert elapsed < 2.5, "PUBLISH blocked on slow subscriber: %.2fs" % elapsed
+        deadline = time.time() + 4.0
+        disc = 0
+        inf = ""
+        while time.time() < deadline:
+            inf = s(pub.cmd("INFO", "Stats"))
+            disc = stat_value(inf, "slow_client_disconnects")
+            if disc >= 1:
+                break
+            time.sleep(0.05)
+        assert disc >= 1, "soft limit watchdog did not disconnect: %r" % inf
+        deadline = time.time() + 3.0
+        numsub = None
+        while time.time() < deadline:
+            numsub = pub.cmd("PUBSUB", "NUMSUB", "soft")
+            if numsub == [b"soft", 0]:
+                break
+            time.sleep(0.05)
+        eq(numsub, [b"soft", 0])
+        slow.close()
+        pub.close()
+    finally:
+        srv.stop()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_shutdown(port):
     # Use a dedicated server so we don't kill the shared test instance.
     d = tempfile.mkdtemp(prefix="zarnet-shut-")
@@ -1330,6 +1461,7 @@ def main():
     run_test("authentication", test_auth)
     run_test("AOF persistence across restart", test_aof_persistence)
     run_test("AOF truncated trailing record recovery", test_aof_partial_record)
+    run_test("async sender / slow client policy", test_sender)
     run_test("SHUTDOWN", lambda: test_shutdown(0))
     print()
     print("%d passed, %d failed" % (PASSED, len(FAILURES)))

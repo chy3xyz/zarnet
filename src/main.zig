@@ -14,6 +14,12 @@ const usage =
     \\      --appendfilename <name>  AOF file name (default: appendonly.aof)
     \\      --requirepass <password> Require AUTH before commands
     \\      --databases <n>          Number of logical databases (default: 16)
+    \\      --client-output-buffer-limit-hard <bytes>
+    \\                                Max queued client output before disconnect (default: 67108864, 0 = unlimited)
+    \\      --client-output-buffer-limit-soft <bytes>
+    \\                                Soft output limit (default: 8388608, 0 = disabled)
+    \\      --client-output-buffer-limit-soft-seconds <seconds>
+    \\                                Time above soft limit before disconnect (default: 60)
     \\  -v, --version                Print version and exit
     \\  -h, --help                   Print this help and exit
     \\
@@ -78,6 +84,18 @@ pub fn main(init: std.process.Init) !void {
             const n = std.fmt.parseInt(usize, args[i], 10) catch fail("error: invalid databases '{s}'", .{args[i]});
             if (n == 0 or n > 1024) fail("error: databases must be between 1 and 1024", .{});
             cfg.databases = n;
+        } else if (std.mem.eql(u8, arg, "--client-output-buffer-limit-hard")) {
+            i += 1;
+            if (i >= args.len) fail("error: missing value for {s}", .{arg});
+            cfg.client_output_buffer_hard_limit = std.fmt.parseInt(usize, args[i], 10) catch fail("error: invalid client-output-buffer-limit-hard '{s}'", .{args[i]});
+        } else if (std.mem.eql(u8, arg, "--client-output-buffer-limit-soft")) {
+            i += 1;
+            if (i >= args.len) fail("error: missing value for {s}", .{arg});
+            cfg.client_output_buffer_soft_limit = std.fmt.parseInt(usize, args[i], 10) catch fail("error: invalid client-output-buffer-limit-soft '{s}'", .{args[i]});
+        } else if (std.mem.eql(u8, arg, "--client-output-buffer-limit-soft-seconds")) {
+            i += 1;
+            if (i >= args.len) fail("error: missing value for {s}", .{arg});
+            cfg.client_output_buffer_soft_seconds = std.fmt.parseInt(u32, args[i], 10) catch fail("error: invalid client-output-buffer-limit-soft-seconds '{s}'", .{args[i]});
         } else {
             fail("error: unknown option '{s}' (try --help)", .{arg});
         }

@@ -106,6 +106,9 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
         try buf.print(alloc, "expired_keys:{d}\r\n", .{srv.expired_keys.load(.monotonic)});
         try buf.print(alloc, "keyspace_hits:{d}\r\n", .{srv.keyspace_hits.load(.monotonic)});
         try buf.print(alloc, "keyspace_misses:{d}\r\n", .{srv.keyspace_misses.load(.monotonic)});
+        try buf.print(alloc, "network_input_bytes:{d}\r\n", .{srv.network_input_bytes.load(.monotonic)});
+        try buf.print(alloc, "network_output_bytes:{d}\r\n", .{srv.network_output_bytes.load(.monotonic)});
+        try buf.print(alloc, "slow_client_disconnects:{d}\r\n", .{srv.slow_client_disconnects.load(.monotonic)});
         try buf.print(alloc, "rejected_connections:0\r\n", .{});
         try buf.print(alloc, "pubsub_channels:{d}\r\n", .{srv.pubsubChannelCount()});
         try buf.print(alloc, "pubsub_patterns:{d}\r\n", .{srv.pubsubPatternCount()});
@@ -141,6 +144,9 @@ fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
     if (c.eqi(key, "databases")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.databases});
     if (c.eqi(key, "appendonly")) return try alloc.dupe(u8, if (srv.cfg.appendonly) "yes" else "no");
     if (c.eqi(key, "appendfilename")) return try alloc.dupe(u8, srv.cfg.appendfilename);
+    if (c.eqi(key, "client-output-buffer-limit-hard")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.client_output_buffer_hard_limit});
+    if (c.eqi(key, "client-output-buffer-limit-soft")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.client_output_buffer_soft_limit});
+    if (c.eqi(key, "client-output-buffer-limit-soft-seconds")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.cfg.client_output_buffer_soft_seconds});
     if (c.eqi(key, "requirepass")) return try srv.requirepassValue(alloc);
     if (c.eqi(key, "maxmemory")) return try alloc.dupe(u8, "0");
     if (c.eqi(key, "maxmemory-policy")) return try alloc.dupe(u8, "noeviction");
@@ -411,7 +417,7 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
                 for (pairs.items) |p| srv.gpa.free(p.value);
                 pairs.deinit(srv.gpa);
             }
-            const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
+            const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
             for (all_keys) |k| {
                 var matched = false;
                 for (patterns) |p| {
@@ -453,6 +459,9 @@ pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []cons
             srv.keyspace_hits.store(0, .monotonic);
             srv.keyspace_misses.store(0, .monotonic);
             srv.expired_keys.store(0, .monotonic);
+            srv.network_input_bytes.store(0, .monotonic);
+            srv.network_output_bytes.store(0, .monotonic);
+            srv.slow_client_disconnects.store(0, .monotonic);
             try out.ok();
             return true;
         }

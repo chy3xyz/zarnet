@@ -11,6 +11,7 @@ const memory_budget_mod = @import("common/memory_budget.zig");
 const buffer_pool_mod = @import("common/buffer_pool.zig");
 const request = @import("protocol/request.zig");
 const recv_buffer_mod = @import("net/recv_buffer.zig");
+const sender_mod = @import("net/sender.zig");
 const striped = @import("sync/striped_lock.zig");
 
 const log = std.log.scoped(.zarnet);
@@ -23,6 +24,11 @@ pub const Config = struct {
     appendfilename: []const u8 = "appendonly.aof",
     requirepass: ?[]const u8 = null,
     databases: usize = store.default_databases,
+    /// Per-client output buffer limits (see net/sender.zig). A hard limit of
+    /// 0 disables it; soft limits are disabled when soft bytes or seconds is 0.
+    client_output_buffer_hard_limit: usize = 64 * 1024 * 1024,
+    client_output_buffer_soft_limit: usize = 8 * 1024 * 1024,
+    client_output_buffer_soft_seconds: u32 = 60,
 };
 
 pub const Aof = struct {
@@ -45,7 +51,9 @@ pub const Client = struct {
     srv: *Server,
     stream: std.Io.net.Stream,
     id: u64,
-    out_mu: std.Io.Mutex = .init,
+    /// Bounded asynchronous send queue + writer thread. Unstarted for the
+    /// stack-allocated replay client (which never produces output).
+    sender: sender_mod.Sender = .{},
     /// Guards mutable per-client metadata read by other connections
     /// (CLIENT LIST) and by pub/sub delivery (proto). Short critical sections
     /// only; never held while calling into pub/sub or acquiring shard locks.
@@ -103,6 +111,9 @@ pub const Server = struct {
     keyspace_hits: std.atomic.Value(u64) = .init(0),
     keyspace_misses: std.atomic.Value(u64) = .init(0),
     expired_keys: std.atomic.Value(u64) = .init(0),
+    network_input_bytes: std.atomic.Value(u64) = .init(0),
+    network_output_bytes: std.atomic.Value(u64) = .init(0),
+    slow_client_disconnects: std.atomic.Value(u64) = .init(0),
     lastsave_ms: std.atomic.Value(i64) = .init(0),
     replaying: bool = false,
 
@@ -377,18 +388,32 @@ pub const Server = struct {
         const authed = !self.requiresAuth();
         const c = try self.gpa.create(Client);
         errdefer self.gpa.destroy(c);
-        self.clients_mu.lockUncancelable(self.io);
-        defer self.clients_mu.unlock(self.io);
-        const id = self.next_client_id;
-        self.next_client_id += 1;
         c.* = .{
             .srv = self,
             .stream = stream,
-            .id = id,
+            .id = 0,
             .connected_at_ms = nowMs(self.io),
             .authed = authed,
         };
-        try self.clients.append(self.gpa, c);
+        c.sender = sender_mod.Sender.init(self.gpa, self.io, stream, .{
+            .hard_limit_bytes = self.cfg.client_output_buffer_hard_limit,
+            .soft_limit_bytes = self.cfg.client_output_buffer_soft_limit,
+            .soft_limit_seconds = self.cfg.client_output_buffer_soft_seconds,
+        }, self.memory_budget, &self.network_output_bytes, &self.slow_client_disconnects);
+        try c.sender.start();
+        errdefer {
+            c.sender.stop(.abort);
+            c.sender.deinit();
+        }
+        self.clients_mu.lockUncancelable(self.io);
+        const id = self.next_client_id;
+        c.id = id;
+        self.clients.append(self.gpa, c) catch |err| {
+            self.clients_mu.unlock(self.io);
+            return err;
+        };
+        self.next_client_id = id + 1;
+        self.clients_mu.unlock(self.io);
         _ = self.connections_received.fetchAdd(1, .monotonic);
         return c;
     }
@@ -412,6 +437,10 @@ pub const Server = struct {
         self.clients_mu.unlock(self.io);
 
         // Client-private state is no longer reachable by other threads.
+        // Flush any queued replies (bounded), then join the writer before the
+        // stream is closed and the Client is freed.
+        c.sender.stop(.drain);
+        c.sender.deinit();
         for (c.multi_queue.items) |q| {
             for (q.args) |a| self.gpa.free(a);
             self.gpa.free(q.args);
@@ -425,17 +454,6 @@ pub const Server = struct {
         c.sub_patterns.deinit(self.gpa);
         c.stream.close(self.io);
         self.gpa.destroy(c);
-    }
-
-    /// Thread-safe raw write to a client's socket. Serializes concurrent
-    /// writers (e.g. pub/sub fan-out from another connection's thread).
-    pub fn sendRaw(self: *Server, c: *Client, bytes: []const u8) void {
-        c.out_mu.lockUncancelable(self.io);
-        defer c.out_mu.unlock(self.io);
-        var wbuf: [4096]u8 = undefined;
-        var w = c.stream.writer(self.io, &wbuf);
-        w.interface.writeAll(bytes) catch return;
-        w.interface.flush() catch return;
     }
 
     // ------------------------------------------------------------------
@@ -620,35 +638,40 @@ pub const Server = struct {
         return try list.toOwnedSlice(alloc);
     }
 
-    fn deliver(self: *Server, target: *Client, parts: []const []const u8) bool {
+    fn deliver(self: *Server, target: *Client, parts: []const []const u8, out: *resp.Out) bool {
         target.meta_mu.lockUncancelable(self.io);
         const proto = target.proto;
         target.meta_mu.unlock(self.io);
-        var out = resp.Out.init(self.gpa, proto);
-        defer out.deinit();
+        out.clear();
+        out.proto = proto;
         out.arrayLen(parts.len) catch return false;
         for (parts) |p| out.bulk(p) catch return false;
-        self.sendRaw(target, out.bytes());
+        // Queue only: the target's writer thread performs socket I/O, so
+        // pubsub_mu is never held across a blocking write.
+        target.sender.enqueue(out.bytes()) catch return false;
         return true;
     }
 
     /// Deliver a published message. Holds pubsub_mu for the whole fan-out so
-    /// no client can be cleaned up while its pointer is being delivered to.
-    /// Returns the number of clients that received the message.
+    /// no client can be cleaned up while its pointer is being delivered to;
+    /// delivery only appends encoded frames to bounded per-client queues.
+    /// Returns the number of clients that were enqueued the message.
     pub fn pubsubPublish(self: *Server, channel: []const u8, message: []const u8) usize {
         self.pubsub_mu.lockUncancelable(self.io);
         defer self.pubsub_mu.unlock(self.io);
+        var out = resp.Out.init(self.gpa, 2);
+        defer out.deinit();
         var receivers: usize = 0;
         if (self.pubsub_channels.getPtr(channel)) |list| {
             for (list.items) |target| {
-                if (self.deliver(target, &.{ "message", channel, message })) receivers += 1;
+                if (self.deliver(target, &.{ "message", channel, message }, &out)) receivers += 1;
             }
         }
         var it = self.pubsub_patterns.iterator();
         while (it.next()) |e| {
             if (!util.globMatch(e.key_ptr.*, channel)) continue;
             for (e.value_ptr.items) |target| {
-                if (self.deliver(target, &.{ "pmessage", e.key_ptr.*, channel, message })) receivers += 1;
+                if (self.deliver(target, &.{ "pmessage", e.key_ptr.*, channel, message }, &out)) receivers += 1;
             }
         }
         return receivers;
@@ -663,10 +686,11 @@ pub const Server = struct {
     }
 
     fn replyProtocolError(self: *Server, c: *Client, out: *resp.Out) void {
+        _ = self;
         out.clear();
         out.proto = c.proto;
         out.err("ERR Protocol error") catch {};
-        self.sendRaw(c, out.bytes());
+        c.sender.enqueue(out.bytes()) catch {};
     }
 
     pub fn handleConnection(self: *Server, c: *Client) void {
@@ -711,9 +735,12 @@ pub const Server = struct {
                         out.clear();
                         out.proto = c.proto;
                         commands.dispatch(self, c, cmd.args, &out);
-                        if (out.bytes().len > 0) self.sendRaw(c, out.bytes());
+                        if (out.bytes().len > 0) c.sender.enqueue(out.bytes()) catch return;
                         if (c.closing) return;
-                        if (c.shutdown) std.process.exit(0);
+                        if (c.shutdown) {
+                            c.sender.stop(.drain);
+                            std.process.exit(0);
+                        }
                     },
                 }
             }
@@ -732,6 +759,7 @@ pub const Server = struct {
             var iov = [_][]u8{recv.writable()};
             const n = (&c.stream).read(self.io, &iov) catch break;
             if (n == 0) break;
+            _ = self.network_input_bytes.fetchAdd(n, .monotonic);
             recv.didRead(n);
         }
     }
