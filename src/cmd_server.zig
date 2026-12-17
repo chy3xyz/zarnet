@@ -9,6 +9,7 @@ const util = @import("util.zig");
 const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
+const CommandId = specs.CommandId;
 const Allocator = c.Allocator;
 
 fn processId() i64 {
@@ -156,488 +157,489 @@ fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
     return null;
 }
 
-pub fn dispatch(srv: *Server, cl: *Client, cmd: []const u8, args: []const []const u8, out: *Out) !bool {
-    if (c.eqi(cmd, "PING")) {
-        if (args.len > 2) {
-            try out.err("ERR wrong number of arguments for 'ping' command");
-            return true;
-        }
-        if (cl.isInPubSub() and cl.proto < 3) {
-            try out.arrayLen(2);
-            try out.bulk("pong");
-            try out.bulk(if (args.len == 2) args[1] else "");
-            return true;
-        }
-        if (args.len == 2) try out.bulk(args[1]) else try out.simple("PONG");
-        return true;
-    }
-
-    if (c.eqi(cmd, "ECHO")) {
-        try out.bulk(args[1]);
-        return true;
-    }
-
-    if (c.eqi(cmd, "QUIT")) {
-        try out.ok();
-        cl.closing = true;
-        return true;
-    }
-
-    if (c.eqi(cmd, "AUTH")) {
-        const pass = if (args.len == 2) args[1] else blk: {
-            if (!c.eqi(args[1], "default")) {
-                try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
+    switch (id) {
+        .PING => {
+            if (args.len > 2) {
+                try out.err("ERR wrong number of arguments for 'ping' command");
                 return true;
             }
-            break :blk args[2];
-        };
-        if (args.len > 3) {
-            try out.err("ERR wrong number of arguments for 'auth' command");
+            if (cl.isInPubSub() and cl.proto < 3) {
+                try out.arrayLen(2);
+                try out.bulk("pong");
+                try out.bulk(if (args.len == 2) args[1] else "");
+                return true;
+            }
+            if (args.len == 2) try out.bulk(args[1]) else try out.simple("PONG");
             return true;
-        }
-        switch (srv.checkPassword(pass)) {
-            .ok => {
+        },
+
+        .ECHO => {
+            try out.bulk(args[1]);
+            return true;
+        },
+
+        .QUIT => {
+            try out.ok();
+            cl.closing = true;
+            return true;
+        },
+
+        .AUTH => {
+            const pass = if (args.len == 2) args[1] else blk: {
+                if (!c.eqi(args[1], "default")) {
+                    try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+                    return true;
+                }
+                break :blk args[2];
+            };
+            if (args.len > 3) {
+                try out.err("ERR wrong number of arguments for 'auth' command");
+                return true;
+            }
+            switch (srv.checkPassword(pass)) {
+                .ok => {
+                    cl.meta_mu.lockUncancelable(srv.io);
+                    cl.authed = true;
+                    cl.meta_mu.unlock(srv.io);
+                    try out.ok();
+                },
+                .not_configured => try out.err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?"),
+                .wrong => try out.err("WRONGPASS invalid username-password pair or user is disabled."),
+            }
+            return true;
+        },
+
+        .HELLO => {
+            var new_proto: u8 = cl.proto;
+            var auth_user: ?[]const u8 = null;
+            var auth_pass: ?[]const u8 = null;
+            var setname: ?[]const u8 = null;
+            var i: usize = 1;
+            if (i < args.len) {
+                const p = util.parseInt(args[i]) catch {
+                    try out.err("NOPROTO unsupported protocol version");
+                    return true;
+                };
+                if (p != 2 and p != 3) {
+                    try out.err("NOPROTO unsupported protocol version");
+                    return true;
+                }
+                new_proto = @intCast(p);
+                i += 1;
+            }
+            while (i < args.len) {
+                if (c.eqi(args[i], "AUTH") and i + 2 < args.len) {
+                    auth_user = args[i + 1];
+                    auth_pass = args[i + 2];
+                    i += 3;
+                } else if (c.eqi(args[i], "SETNAME") and i + 1 < args.len) {
+                    setname = args[i + 1];
+                    i += 2;
+                } else {
+                    try out.errFmt("ERR Syntax error in HELLO option '{s}'", .{args[i]});
+                    return true;
+                }
+            }
+            if (auth_pass) |ap| {
+                const user_ok = if (auth_user) |u| c.eqi(u, "default") else true;
+                if (!user_ok or srv.checkPassword(ap) != .ok) {
+                    try out.err("WRONGPASS invalid username-password pair or user is disabled.");
+                    return true;
+                }
                 cl.meta_mu.lockUncancelable(srv.io);
                 cl.authed = true;
                 cl.meta_mu.unlock(srv.io);
-                try out.ok();
-            },
-            .not_configured => try out.err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?"),
-            .wrong => try out.err("WRONGPASS invalid username-password pair or user is disabled."),
-        }
-        return true;
-    }
-
-    if (c.eqi(cmd, "HELLO")) {
-        var new_proto: u8 = cl.proto;
-        var auth_user: ?[]const u8 = null;
-        var auth_pass: ?[]const u8 = null;
-        var setname: ?[]const u8 = null;
-        var i: usize = 1;
-        if (i < args.len) {
-            const p = util.parseInt(args[i]) catch {
-                try out.err("NOPROTO unsupported protocol version");
-                return true;
-            };
-            if (p != 2 and p != 3) {
-                try out.err("NOPROTO unsupported protocol version");
+            }
+            if (!cl.authed) {
+                try out.err("NOAUTH HELLO must be called with the client already authenticated, otherwise the AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
                 return true;
             }
-            new_proto = @intCast(p);
-            i += 1;
-        }
-        while (i < args.len) {
-            if (c.eqi(args[i], "AUTH") and i + 2 < args.len) {
-                auth_user = args[i + 1];
-                auth_pass = args[i + 2];
-                i += 3;
-            } else if (c.eqi(args[i], "SETNAME") and i + 1 < args.len) {
-                setname = args[i + 1];
-                i += 2;
-            } else {
-                try out.errFmt("ERR Syntax error in HELLO option '{s}'", .{args[i]});
-                return true;
-            }
-        }
-        if (auth_pass) |ap| {
-            const user_ok = if (auth_user) |u| c.eqi(u, "default") else true;
-            if (!user_ok or srv.checkPassword(ap) != .ok) {
-                try out.err("WRONGPASS invalid username-password pair or user is disabled.");
-                return true;
-            }
+            var name_copy: ?[]u8 = null;
+            if (setname) |n| name_copy = try srv.gpa.dupe(u8, n);
             cl.meta_mu.lockUncancelable(srv.io);
-            cl.authed = true;
+            if (name_copy) |copy| {
+                if (cl.name) |old| srv.gpa.free(old);
+                cl.name = copy;
+            }
+            cl.proto = new_proto;
             cl.meta_mu.unlock(srv.io);
-        }
-        if (!cl.authed) {
-            try out.err("NOAUTH HELLO must be called with the client already authenticated, otherwise the AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time");
-            return true;
-        }
-        var name_copy: ?[]u8 = null;
-        if (setname) |n| name_copy = try srv.gpa.dupe(u8, n);
-        cl.meta_mu.lockUncancelable(srv.io);
-        if (name_copy) |copy| {
-            if (cl.name) |old| srv.gpa.free(old);
-            cl.name = copy;
-        }
-        cl.proto = new_proto;
-        cl.meta_mu.unlock(srv.io);
-        out.proto = new_proto;
-        try out.mapLen(7);
-        try out.bulk("server");
-        try out.bulk("redis");
-        try out.bulk("version");
-        try out.bulk("7.2.0");
-        try out.bulk("proto");
-        try out.int(new_proto);
-        try out.bulk("id");
-        try out.int(@intCast(cl.id));
-        try out.bulk("mode");
-        try out.bulk("standalone");
-        try out.bulk("role");
-        try out.bulk("master");
-        try out.bulk("modules");
-        try out.arrayLen(0);
-        return true;
-    }
-
-    if (c.eqi(cmd, "RESET")) {
-        // Lock order: drop subscriptions first under pubsub_mu, then clear
-        // client metadata under meta_mu; never hold meta_mu while locking
-        // pubsub_mu.
-        srv.pubsubClearClient(cl);
-        const authed_after_reset = !srv.requiresAuth();
-        cl.meta_mu.lockUncancelable(srv.io);
-        // Discard transaction state.
-        for (cl.multi_queue.items) |q| {
-            for (q.args) |a| srv.gpa.free(a);
-            srv.gpa.free(q.args);
-        }
-        cl.multi_queue.clearRetainingCapacity();
-        cl.in_multi = false;
-        cl.multi_error = false;
-        for (cl.watched.items) |w| srv.gpa.free(w.key);
-        cl.watched.clearRetainingCapacity();
-        if (cl.name) |n| {
-            srv.gpa.free(n);
-            cl.name = null;
-        }
-        cl.db = 0;
-        cl.proto = 2;
-        cl.authed = authed_after_reset;
-        cl.meta_mu.unlock(srv.io);
-        try out.simple("RESET");
-        return true;
-    }
-
-    if (c.eqi(cmd, "CLIENT")) {
-        const sub = args[1];
-        if (c.eqi(sub, "SETNAME") and args.len == 3) {
-            const copy = try srv.gpa.dupe(u8, args[2]);
-            cl.meta_mu.lockUncancelable(srv.io);
-            if (cl.name) |old| srv.gpa.free(old);
-            cl.name = copy;
-            cl.meta_mu.unlock(srv.io);
-            try out.ok();
-            return true;
-        }
-        if (c.eqi(sub, "GETNAME") and args.len == 2) {
-            if (cl.name) |n| try out.bulk(n) else try out.nil();
-            return true;
-        }
-        if (c.eqi(sub, "ID") and args.len == 2) {
+            out.proto = new_proto;
+            try out.mapLen(7);
+            try out.bulk("server");
+            try out.bulk("redis");
+            try out.bulk("version");
+            try out.bulk("7.2.0");
+            try out.bulk("proto");
+            try out.int(new_proto);
+            try out.bulk("id");
             try out.int(@intCast(cl.id));
+            try out.bulk("mode");
+            try out.bulk("standalone");
+            try out.bulk("role");
+            try out.bulk("master");
+            try out.bulk("modules");
+            try out.arrayLen(0);
             return true;
-        }
-        if (c.eqi(sub, "INFO") and args.len == 2) {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(srv.gpa);
-            try buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} cmd={s} lib-name= lib-ver=\n", .{
-                cl.id,
-                cl.name orelse "",
-                cl.db,
-                cl.sub_channels.items.len,
-                cl.sub_patterns.items.len,
-                if (cl.in_multi) @as(i64, @intCast(cl.multi_queue.items.len)) else @as(i64, -1),
-                cl.proto,
-                cl.last_cmd orelse "",
-            });
-            try out.bulk(buf.items);
-            return true;
-        }
-        if (c.eqi(sub, "LIST")) {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(srv.gpa);
-            const now = c.nowMs(srv);
-            srv.clients_mu.lockUncancelable(srv.io);
-            defer srv.clients_mu.unlock(srv.io);
-            for (srv.clients.items) |other| {
-                // Snapshot subscription counts under pubsub_mu first; then hold
-                // the target's meta_mu while formatting so name/last_cmd
-                // slices cannot be freed concurrently.
-                srv.pubsub_mu.lockUncancelable(srv.io);
-                const sub_n = other.sub_channels.items.len;
-                const psub_n = other.sub_patterns.items.len;
-                srv.pubsub_mu.unlock(srv.io);
-                other.meta_mu.lockUncancelable(srv.io);
-                const res = buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} age={d} cmd={s}\n", .{
-                    other.id,
-                    other.name orelse "",
-                    other.db,
-                    sub_n,
-                    psub_n,
-                    if (other.in_multi) @as(i64, @intCast(other.multi_queue.items.len)) else @as(i64, -1),
-                    other.proto,
-                    @divFloor(now - other.connected_at_ms, 1000),
-                    other.last_cmd orelse "",
-                });
-                other.meta_mu.unlock(srv.io);
-                try res;
-            }
-            try out.bulk(buf.items);
-            return true;
-        }
-        if (c.eqi(sub, "SETINFO") and args.len == 4) {
-            try out.ok();
-            return true;
-        }
-        if (c.eqi(sub, "MAINT_NOTIFICATIONS") and args.len >= 3) {
-            // Redis 8 client maintenance notifications: accepted as a no-op.
-            try out.ok();
-            return true;
-        }
-        if (c.eqi(sub, "GETREDIR") and args.len == 2) {
-            try out.int(-1);
-            return true;
-        }
-        if ((c.eqi(sub, "NO-EVICT") or c.eqi(sub, "NO-TOUCH")) and args.len == 3) {
-            try out.ok();
-            return true;
-        }
-        if (c.eqi(sub, "REPLY") and args.len == 3) {
-            if (c.eqi(args[2], "ON")) {
-                try out.ok();
-            } else if (c.eqi(args[2], "OFF")) {
-                // Not supported precisely; still report OK without suppressing.
-                try out.ok();
-            } else try c.syntaxErr(out);
-            return true;
-        }
-        try out.errFmt("ERR Unknown CLIENT subcommand or wrong number of arguments for '{s}'", .{sub});
-        return true;
-    }
+        },
 
-    if (c.eqi(cmd, "CONFIG")) {
-        const sub = args[1];
-        if (c.eqi(sub, "GET") and args.len == 3) {
-            const patterns = args[2..];
-            const ConfigPair = struct { key: []const u8, value: []u8 };
-            var pairs: std.ArrayList(ConfigPair) = .empty;
-            defer {
-                for (pairs.items) |p| srv.gpa.free(p.value);
-                pairs.deinit(srv.gpa);
+        .RESET => {
+            // Lock order: drop subscriptions first under pubsub_mu, then clear
+            // client metadata under meta_mu; never hold meta_mu while locking
+            // pubsub_mu.
+            srv.pubsubClearClient(cl);
+            const authed_after_reset = !srv.requiresAuth();
+            cl.meta_mu.lockUncancelable(srv.io);
+            // Discard transaction state.
+            for (cl.multi_queue.items) |q| {
+                for (q.args) |a| srv.gpa.free(a);
+                srv.gpa.free(q.args);
             }
-            const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
-            for (all_keys) |k| {
-                var matched = false;
-                for (patterns) |p| {
-                    if (util.globMatch(p, k)) {
-                        matched = true;
-                        break;
+            cl.multi_queue.clearRetainingCapacity();
+            cl.in_multi = false;
+            cl.multi_error = false;
+            for (cl.watched.items) |w| srv.gpa.free(w.key);
+            cl.watched.clearRetainingCapacity();
+            if (cl.name) |n| {
+                srv.gpa.free(n);
+                cl.name = null;
+            }
+            cl.db = 0;
+            cl.proto = 2;
+            cl.authed = authed_after_reset;
+            cl.meta_mu.unlock(srv.io);
+            try out.simple("RESET");
+            return true;
+        },
+
+        .CLIENT => {
+            const sub = args[1];
+            if (c.eqi(sub, "SETNAME") and args.len == 3) {
+                const copy = try srv.gpa.dupe(u8, args[2]);
+                cl.meta_mu.lockUncancelable(srv.io);
+                if (cl.name) |old| srv.gpa.free(old);
+                cl.name = copy;
+                cl.meta_mu.unlock(srv.io);
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "GETNAME") and args.len == 2) {
+                if (cl.name) |n| try out.bulk(n) else try out.nil();
+                return true;
+            }
+            if (c.eqi(sub, "ID") and args.len == 2) {
+                try out.int(@intCast(cl.id));
+                return true;
+            }
+            if (c.eqi(sub, "INFO") and args.len == 2) {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(srv.gpa);
+                try buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} cmd={s} lib-name= lib-ver=\n", .{
+                    cl.id,
+                    cl.name orelse "",
+                    cl.db,
+                    cl.sub_channels.items.len,
+                    cl.sub_patterns.items.len,
+                    if (cl.in_multi) @as(i64, @intCast(cl.multi_queue.items.len)) else @as(i64, -1),
+                    cl.proto,
+                    cl.last_cmd orelse "",
+                });
+                try out.bulk(buf.items);
+                return true;
+            }
+            if (c.eqi(sub, "LIST")) {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(srv.gpa);
+                const now = c.nowMs(srv);
+                srv.clients_mu.lockUncancelable(srv.io);
+                defer srv.clients_mu.unlock(srv.io);
+                for (srv.clients.items) |other| {
+                    // Snapshot subscription counts under pubsub_mu first; then hold
+                    // the target's meta_mu while formatting so name/last_cmd
+                    // slices cannot be freed concurrently.
+                    srv.pubsub_mu.lockUncancelable(srv.io);
+                    const sub_n = other.sub_channels.items.len;
+                    const psub_n = other.sub_patterns.items.len;
+                    srv.pubsub_mu.unlock(srv.io);
+                    other.meta_mu.lockUncancelable(srv.io);
+                    const res = buf.print(srv.gpa, "id={d} addr=127.0.0.1:0 name={s} db={d} sub={d} psub={d} multi={d} resp={d} age={d} cmd={s}\n", .{
+                        other.id,
+                        other.name orelse "",
+                        other.db,
+                        sub_n,
+                        psub_n,
+                        if (other.in_multi) @as(i64, @intCast(other.multi_queue.items.len)) else @as(i64, -1),
+                        other.proto,
+                        @divFloor(now - other.connected_at_ms, 1000),
+                        other.last_cmd orelse "",
+                    });
+                    other.meta_mu.unlock(srv.io);
+                    try res;
+                }
+                try out.bulk(buf.items);
+                return true;
+            }
+            if (c.eqi(sub, "SETINFO") and args.len == 4) {
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "MAINT_NOTIFICATIONS") and args.len >= 3) {
+                // Redis 8 client maintenance notifications: accepted as a no-op.
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "GETREDIR") and args.len == 2) {
+                try out.int(-1);
+                return true;
+            }
+            if ((c.eqi(sub, "NO-EVICT") or c.eqi(sub, "NO-TOUCH")) and args.len == 3) {
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "REPLY") and args.len == 3) {
+                if (c.eqi(args[2], "ON")) {
+                    try out.ok();
+                } else if (c.eqi(args[2], "OFF")) {
+                    // Not supported precisely; still report OK without suppressing.
+                    try out.ok();
+                } else try c.syntaxErr(out);
+                return true;
+            }
+            try out.errFmt("ERR Unknown CLIENT subcommand or wrong number of arguments for '{s}'", .{sub});
+            return true;
+        },
+
+        .CONFIG => {
+            const sub = args[1];
+            if (c.eqi(sub, "GET") and args.len == 3) {
+                const patterns = args[2..];
+                const ConfigPair = struct { key: []const u8, value: []u8 };
+                var pairs: std.ArrayList(ConfigPair) = .empty;
+                defer {
+                    for (pairs.items) |p| srv.gpa.free(p.value);
+                    pairs.deinit(srv.gpa);
+                }
+                const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
+                for (all_keys) |k| {
+                    var matched = false;
+                    for (patterns) |p| {
+                        if (util.globMatch(p, k)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) continue;
+                    if (try configGetPair(srv, srv.gpa, k)) |v| {
+                        try pairs.append(srv.gpa, .{ .key = k, .value = v });
                     }
                 }
-                if (!matched) continue;
-                if (try configGetPair(srv, srv.gpa, k)) |v| {
-                    try pairs.append(srv.gpa, .{ .key = k, .value = v });
+                try out.mapLen(pairs.items.len);
+                for (pairs.items) |p| {
+                    try out.bulk(p.key);
+                    try out.bulk(p.value);
                 }
+                return true;
             }
-            try out.mapLen(pairs.items.len);
-            for (pairs.items) |p| {
-                try out.bulk(p.key);
-                try out.bulk(p.value);
+            if (c.eqi(sub, "SET") and args.len == 4) {
+                const param = args[2];
+                const value = args[3];
+                if (c.eqi(param, "requirepass")) {
+                    try srv.setRequirepass(value);
+                    try out.ok();
+                    return true;
+                }
+                if (c.eqi(param, "maxmemory") or c.eqi(param, "timeout") or c.eqi(param, "save") or c.eqi(param, "appendfsync") or c.eqi(param, "maxmemory-policy")) {
+                    try out.ok();
+                    return true;
+                }
+                try out.errFmt("ERR Unsupported CONFIG parameter: {s}", .{param});
+                return true;
             }
-            return true;
-        }
-        if (c.eqi(sub, "SET") and args.len == 4) {
-            const param = args[2];
-            const value = args[3];
-            if (c.eqi(param, "requirepass")) {
-                try srv.setRequirepass(value);
+            if (c.eqi(sub, "RESETSTAT") and args.len == 2) {
+                srv.commands_processed.store(0, .monotonic);
+                srv.connections_received.store(0, .monotonic);
+                srv.keyspace_hits.store(0, .monotonic);
+                srv.keyspace_misses.store(0, .monotonic);
+                srv.expired_keys.store(0, .monotonic);
+                srv.network_input_bytes.store(0, .monotonic);
+                srv.network_output_bytes.store(0, .monotonic);
+                srv.slow_client_disconnects.store(0, .monotonic);
                 try out.ok();
                 return true;
             }
-            if (c.eqi(param, "maxmemory") or c.eqi(param, "timeout") or c.eqi(param, "save") or c.eqi(param, "appendfsync") or c.eqi(param, "maxmemory-policy")) {
+            if (c.eqi(sub, "REWRITE") and args.len == 2) {
                 try out.ok();
                 return true;
             }
-            try out.errFmt("ERR Unsupported CONFIG parameter: {s}", .{param});
+            try out.errFmt("ERR Unknown CONFIG subcommand or wrong number of arguments for '{s}'", .{sub});
             return true;
-        }
-        if (c.eqi(sub, "RESETSTAT") and args.len == 2) {
-            srv.commands_processed.store(0, .monotonic);
-            srv.connections_received.store(0, .monotonic);
-            srv.keyspace_hits.store(0, .monotonic);
-            srv.keyspace_misses.store(0, .monotonic);
-            srv.expired_keys.store(0, .monotonic);
-            srv.network_input_bytes.store(0, .monotonic);
-            srv.network_output_bytes.store(0, .monotonic);
-            srv.slow_client_disconnects.store(0, .monotonic);
+        },
+
+        .INFO => {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(srv.gpa);
+            const filter: ?[]const u8 = if (args.len >= 2) args[1] else null;
+            try infoAppend(&buf, srv.gpa, srv, cl, filter);
+            try out.bulk(buf.items);
+            return true;
+        },
+
+        .COMMAND => {
+            if (args.len >= 2) {
+                const sub = args[1];
+                if (c.eqi(sub, "COUNT") and args.len == 2) {
+                    try out.int(@intCast(specs.count()));
+                    return true;
+                }
+                if (c.eqi(sub, "LIST") and args.len == 2) {
+                    try out.arrayLen(specs.count());
+                    for (specs.specs) |s| try out.bulk(s.name);
+                    return true;
+                }
+                if (c.eqi(sub, "INFO")) {
+                    try out.arrayLen(args.len - 2);
+                    for (args[2..]) |name| {
+                        var buf: [64]u8 = undefined;
+                        const up = upperCopy(&buf, name);
+                        if (specs.find(up)) |s| {
+                            try writeCommandInfo(out, s);
+                        } else try out.nilArray();
+                    }
+                    return true;
+                }
+                if (c.eqi(sub, "DOCS")) {
+                    try out.mapLen(0);
+                    return true;
+                }
+                try out.errFmt("ERR Unknown COMMAND subcommand '{s}'", .{sub});
+                return true;
+            }
+            try out.arrayLen(specs.count());
+            for (&specs.specs) |*s| try writeCommandInfo(out, s);
+            return true;
+        },
+
+        .TIME => {
+            const now = c.nowMs(srv);
+            const secs = @divFloor(now, 1000);
+            const micros = @mod(now, 1000) * 1000;
+            try out.arrayLen(2);
+            try out.bulkFmt("{d}", .{secs});
+            try out.bulkFmt("{d}", .{micros});
+            return true;
+        },
+
+        .SAVE => {
+            srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
             try out.ok();
             return true;
-        }
-        if (c.eqi(sub, "REWRITE") and args.len == 2) {
+        },
+
+        .BGSAVE => {
+            srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
+            try out.simple("Background saving started");
+            return true;
+        },
+
+        .LASTSAVE => {
+            try out.int(@divFloor(srv.lastsave_ms.load(.monotonic), 1000));
+            return true;
+        },
+
+        .SHUTDOWN => {
+            if (args.len >= 2 and c.eqi(args[1], "ABORT")) {
+                try out.err("ERR No shutdown in progress");
+                return true;
+            }
+            cl.shutdown = true;
             try out.ok();
             return true;
-        }
-        try out.errFmt("ERR Unknown CONFIG subcommand or wrong number of arguments for '{s}'", .{sub});
-        return true;
-    }
+        },
 
-    if (c.eqi(cmd, "INFO")) {
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(srv.gpa);
-        const filter: ?[]const u8 = if (args.len >= 2) args[1] else null;
-        try infoAppend(&buf, srv.gpa, srv, cl, filter);
-        try out.bulk(buf.items);
-        return true;
-    }
+        .DEBUG => {
+            try out.ok();
+            return true;
+        },
 
-    if (c.eqi(cmd, "COMMAND")) {
-        if (args.len >= 2) {
+        .MEMORY => {
             const sub = args[1];
-            if (c.eqi(sub, "COUNT") and args.len == 2) {
-                try out.int(@intCast(specs.count()));
-                return true;
-            }
-            if (c.eqi(sub, "LIST") and args.len == 2) {
-                try out.arrayLen(specs.count());
-                for (specs.specs) |s| try out.bulk(s.name);
-                return true;
-            }
-            if (c.eqi(sub, "INFO")) {
-                try out.arrayLen(args.len - 2);
-                for (args[2..]) |name| {
-                    var buf: [64]u8 = undefined;
-                    const up = upperCopy(&buf, name);
-                    if (specs.find(up)) |s| {
-                        try writeCommandInfo(out, s);
-                    } else try out.nilArray();
+            if (c.eqi(sub, "USAGE") and args.len >= 3) {
+                const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                    try out.nil();
+                    return true;
+                };
+                var size: i64 = 64;
+                switch (e.value) {
+                    .string => |s| size += @intCast(s.len),
+                    .list => |*l| for (l.items) |item| {
+                        size += @intCast(item.len + 16);
+                    },
+                    .set => |*m| size += @intCast(m.count() * 32),
+                    .hash => |*m| {
+                        var it = m.iterator();
+                        while (it.next()) |kv| size += @intCast(kv.key_ptr.len + kv.value_ptr.len + 32);
+                    },
+                    .zset => |*z| size += @intCast(z.count() * 48),
                 }
+                try out.int(size);
                 return true;
             }
-            if (c.eqi(sub, "DOCS")) {
+            if (c.eqi(sub, "DOCTOR")) {
+                try out.bulk("Sam, I have no memory problems");
+                return true;
+            }
+            if (c.eqi(sub, "PURGE")) {
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "STATS")) {
                 try out.mapLen(0);
                 return true;
             }
-            try out.errFmt("ERR Unknown COMMAND subcommand '{s}'", .{sub});
+            try out.errFmt("ERR Unknown MEMORY subcommand '{s}'", .{sub});
             return true;
-        }
-        try out.arrayLen(specs.count());
-        for (&specs.specs) |*s| try writeCommandInfo(out, s);
-        return true;
-    }
+        },
 
-    if (c.eqi(cmd, "TIME")) {
-        const now = c.nowMs(srv);
-        const secs = @divFloor(now, 1000);
-        const micros = @mod(now, 1000) * 1000;
-        try out.arrayLen(2);
-        try out.bulkFmt("{d}", .{secs});
-        try out.bulkFmt("{d}", .{micros});
-        return true;
-    }
-
-    if (c.eqi(cmd, "SAVE")) {
-        srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
-        try out.ok();
-        return true;
-    }
-
-    if (c.eqi(cmd, "BGSAVE")) {
-        srv.lastsave_ms.store(c.nowMs(srv), .monotonic);
-        try out.simple("Background saving started");
-        return true;
-    }
-
-    if (c.eqi(cmd, "LASTSAVE")) {
-        try out.int(@divFloor(srv.lastsave_ms.load(.monotonic), 1000));
-        return true;
-    }
-
-    if (c.eqi(cmd, "SHUTDOWN")) {
-        if (args.len >= 2 and c.eqi(args[1], "ABORT")) {
-            try out.err("ERR No shutdown in progress");
-            return true;
-        }
-        cl.shutdown = true;
-        try out.ok();
-        return true;
-    }
-
-    if (c.eqi(cmd, "DEBUG")) {
-        try out.ok();
-        return true;
-    }
-
-    if (c.eqi(cmd, "MEMORY")) {
-        const sub = args[1];
-        if (c.eqi(sub, "USAGE") and args.len >= 3) {
-            const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
-                try out.nil();
-                return true;
-            };
-            var size: i64 = 64;
-            switch (e.value) {
-                .string => |s| size += @intCast(s.len),
-                .list => |*l| for (l.items) |item| {
-                    size += @intCast(item.len + 16);
-                },
-                .set => |*m| size += @intCast(m.count() * 32),
-                .hash => |*m| {
-                    var it = m.iterator();
-                    while (it.next()) |kv| size += @intCast(kv.key_ptr.len + kv.value_ptr.len + 32);
-                },
-                .zset => |*z| size += @intCast(z.count() * 48),
-            }
-            try out.int(size);
-            return true;
-        }
-        if (c.eqi(sub, "DOCTOR")) {
-            try out.bulk("Sam, I have no memory problems");
-            return true;
-        }
-        if (c.eqi(sub, "PURGE")) {
-            try out.ok();
-            return true;
-        }
-        if (c.eqi(sub, "STATS")) {
-            try out.mapLen(0);
-            return true;
-        }
-        try out.errFmt("ERR Unknown MEMORY subcommand '{s}'", .{sub});
-        return true;
-    }
-
-    if (c.eqi(cmd, "OBJECT")) {
-        const sub = args[1];
-        if ((c.eqi(sub, "ENCODING") or c.eqi(sub, "REFCOUNT") or c.eqi(sub, "IDLETIME") or c.eqi(sub, "FREQ")) and args.len == 3) {
-            const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
-                try out.err("ERR no such key");
-                return true;
-            };
-            if (c.eqi(sub, "ENCODING")) {
-                const enc = switch (e.value) {
-                    .string => "raw",
-                    .list => "quicklist",
-                    .set => "hashtable",
-                    .hash => "hashtable",
-                    .zset => "skiplist",
+        .OBJECT => {
+            const sub = args[1];
+            if ((c.eqi(sub, "ENCODING") or c.eqi(sub, "REFCOUNT") or c.eqi(sub, "IDLETIME") or c.eqi(sub, "FREQ")) and args.len == 3) {
+                const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                    try out.err("ERR no such key");
+                    return true;
                 };
-                try out.bulk(enc);
-            } else try out.int(1);
+                if (c.eqi(sub, "ENCODING")) {
+                    const enc = switch (e.value) {
+                        .string => "raw",
+                        .list => "quicklist",
+                        .set => "hashtable",
+                        .hash => "hashtable",
+                        .zset => "skiplist",
+                    };
+                    try out.bulk(enc);
+                } else try out.int(1);
+                return true;
+            }
+            try out.errFmt("ERR Unknown OBJECT subcommand '{s}'", .{sub});
             return true;
-        }
-        try out.errFmt("ERR Unknown OBJECT subcommand '{s}'", .{sub});
-        return true;
-    }
+        },
 
-    if (c.eqi(cmd, "ROLE")) {
-        try out.arrayLen(3);
-        try out.bulk("master");
-        try out.int(0);
-        try out.arrayLen(0);
-        return true;
-    }
+        .ROLE => {
+            try out.arrayLen(3);
+            try out.bulk("master");
+            try out.int(0);
+            try out.arrayLen(0);
+            return true;
+        },
 
-    if (c.eqi(cmd, "WAIT")) {
-        try out.int(0);
-        return true;
-    }
+        .WAIT => {
+            try out.int(0);
+            return true;
+        },
 
-    if (c.eqi(cmd, "LOLWUT")) {
-        try out.bulk("Zarnet 0.1.0 (Zig rewrite of Garnet)");
-        return true;
+        .LOLWUT => {
+            try out.bulk("Zarnet 0.1.0 (Zig rewrite of Garnet)");
+            return true;
+        },
+        else => return false,
     }
-
-    return false;
 }

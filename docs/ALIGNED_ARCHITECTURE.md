@@ -491,7 +491,7 @@ pub const CommandSpec = struct {
 - **编译期校验**：`buildCommandTable(comptime specs: []const CommandSpec)` 在 `comptime` 校验名称唯一、按名称排序、handler 非空、arity/keyspec 合法性，并生成按名称哈希的完美查找表（可基于 `std.StaticStringMap` 或自建开放寻址表；`FastParseCommand` 等价路径对常见命令按首字节+长度做内联比较，例如 `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`PING`）。
 - **静态分派**：`CommandId` 枚举值与 `switch (id)` 分派，编译器强制穷尽；未知命令在 `MULTI` 状态下置 `multi_error` 并返回 `-ERR unknown command`。
 - **元数据来源**：对齐 Garnet `RespCommandsInfo.json` 的字段（名称、arity、flags、key specs、子命令），Zarnet 以编译期表为唯一真源，`COMMAND`/`COMMAND INFO`/`COMMAND DOCS` 由该表生成（0.1.0 的 `specs.zig` 扩展而来）。
-- **M1 第四批已落地（过渡实现）**：Zig 0.17.1 已移除 `@Type`，因此 `src/specs.zig` 显式声明 `CommandId` 枚举并在 `comptime` 校验字段数量与顺序逐一等于 `specs` 下标（`CommandId` 与 `specs` 同步失败即编译报错）；`Spec.flags` 保留字符串作为 `COMMAND` 输出源，同时由 `comptime` 解析为 packed `CommandFlags` 位集（`write/readonly/denyoom/admin/pubsub/noscript/blocking/fast`，未知 token 编译报错），并以测试逐项比对字符串与位集结果。查表使用 `std.StaticStringMap(CommandId).initEnum()`（按长度分桶 + 等长比较，O(1) 探测），`lookup(name)` 返回 `{id, spec, flags}`，另提供 `specOf/flagsOf/find`；`commands.zig` 的认证例外、Pub/Sub 模式限制、MULTI 排队例外、事务控制、EXEC 队列命令预锁、`flags.write` 自动 AOF 均改为枚举/位集判断。`cmd_string`、`cmd_key`、`cmd_pubsub` 已切换为 `switch(CommandId)` 静态分派；`cmd_list`/`cmd_hash`/`cmd_set`/`cmd_zset`/`cmd_server` 仍按大写命令名分派，作为 M1 剩余项。
+- **M1 第四批已落地（过渡实现）**：Zig 0.17.1 已移除 `@Type`，因此 `src/specs.zig` 显式声明 `CommandId` 枚举并在 `comptime` 校验字段数量与顺序逐一等于 `specs` 下标（`CommandId` 与 `specs` 同步失败即编译报错）；`Spec.flags` 保留字符串作为 `COMMAND` 输出源，同时由 `comptime` 解析为 packed `CommandFlags` 位集（`write/readonly/denyoom/admin/pubsub/noscript/blocking/fast`，未知 token 编译报错），并以测试逐项比对字符串与位集结果。查表使用 `std.StaticStringMap(CommandId).initEnum()`（按长度分桶 + 等长比较，O(1) 探测），`lookup(name)` 返回 `{id, spec, flags}`，另提供 `specOf/flagsOf/find`；`commands.zig` 的认证例外、Pub/Sub 模式限制、MULTI 排队例外、事务控制、EXEC 队列命令预锁、`flags.write` 自动 AOF 均改为枚举/位集判断。`cmd_string`、`cmd_key`、`cmd_pubsub` 已切换为 `switch(CommandId)` 静态分派；M1 第五批进一步把 `cmd_list`/`cmd_hash`/`cmd_set`/`cmd_zset`/`cmd_server` 全部切换为 `switch(CommandId)`，并由 `commands.zig` 的穷尽 `moduleOf(id)` 编译期保证每个 `CommandId` 恰好归属一个模块（见 §7）。
 
 #### 3.5.3 处理流水线（对齐 RespServerSession）
 
@@ -1004,7 +1004,7 @@ pub const Routing = union(enum) {
 | 网络缓冲池 | LimitedFixedBufferPool 大小类池 + native 大缓冲 + 增长策略；发送缓冲栈 + throttle | 已落地 `BufferPool` 池化接收缓冲、`MemoryBudget` 原子记账、每连接 `net/sender.zig` 有界异步发送队列（写者线程批量写、硬/软上限 + 看门狗慢客户端策略、`shutdown(.both)` 解除阻塞） | 输出块零拷贝/池化、面向固定 I/O workers 的发送缓冲栈与并发发送 throttle | M1 |
 | 网络传输/连接模型 | 可插拔 NetworkHandler，异步完成模型，可选 TLS | 每连接一线程（`std.Thread.spawn`），阻塞读写 | 目标线程模型 + 可插拔传输；TLS 缺 | M1/M3/M6 |
 | RESP 解析 | SIMD 快路径 + hash 查表 + ArrayParseCommand | `resp.zig` multibulk/inline 解析、管道、RESP2/3、512MB 校验（已测试） | 增加快速分派路径与更严格的长度/边界校验、零拷贝 `ArgSlice` | M1 |
-| 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 155 条（名称/arity/flags/manual_aof/KeySpec）+`KeySpec.addKeyLocks`；编译期解析 packed `CommandFlags`、`CommandId` 枚举与 `StaticStringMap` O(1) 查表（`lookup/specOf/flagsOf`）；字符串/键/PubSub 处理器 `switch(CommandId)` 静态分派；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 列表/哈希/集合/有序集合/服务器处理器全量静态分派；补子命令/DOCS 与完整 flags 输出、口径对齐 | M1 |
+| 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 155 条（名称/arity/flags/manual_aof/KeySpec）+`KeySpec.addKeyLocks`；编译期解析 packed `CommandFlags`、`CommandId` 枚举与 `StaticStringMap` O(1) 查表（`lookup/specOf/flagsOf`）；全部 8 个处理器模块 `switch(CommandId)` 静态分派 + `commands.zig` 穷尽 `moduleOf(id)` 路由；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 补子命令/DOCS 与完整 flags 输出、口径对齐 | M1 |
 | 命令覆盖 | 支持集约 299 条子命令（含 GEO/HLL/Bitmap/ACL/Scripting/Cluster/Server）；STREAM/FUNCTIONS/MODULE 不支持 | 155 条父命令：字符串/键/列表/哈希/集合/有序集合/PubSub/事务/服务器；GEO/HLL/Streams/ACL/Cluster/Lua 缺；Bitmap 仅 3 条 | 按 Garnet 支持集补齐（§7 M6），不实现 Garnet 不支持的类别 | M5/M6 |
 | 并发模型 | 多线程存储、哈希桶锁、epoch、异步网络 | 每连接读线程 + 每连接 Sender 写者线程；64 分片键锁 + 固定锁序，全局 `Server.mutex` 已移除；命令在分片锁内执行，锁内不写 socket | epoch 回收、目标多 worker 网络与线程模型（M2/M3） | M1/M2 |
 | 存储结构 | 统一 Tsavorite：混合日志、哈希索引、对象日志、ReadCache、tiered、compaction、revivification、状态机 checkpoint/恢复 | 每 DB `StringHashMap(Entry)`；值与容器独占堆内存；无日志/索引/checkpoint | 整体替换/演进为目标存储引擎（ADR-002） | M2 |
@@ -1024,7 +1024,7 @@ pub const Routing = union(enum) {
 | 可观测 | Metrics/INFO 分段/CONFIG/CLIENT/SLOWLOG/LATENCY | 基本 INFO/CONFIG/CLIENT/COMMAND/MEMORY/OBJECT/DEBUG/SAVE 等；已输出 `network_input_bytes/network_output_bytes/slow_client_disconnects` 与三项输出缓冲限制配置 | 补 SLOWLOG/LATENCY、CONFIG REWRITE 真实落盘、统一 metrics 模块 | M1/M6 |
 | 内存淘汰 | maxmemory + eviction 策略（Garnet 支持对应命令） | `maxmemory` 仅返回配置值；无淘汰 | 预算 + 淘汰策略（M6，按 Garnet 支持集） | M6 |
 | 配置体系 | GarnetServerOptions + JSON + defaults.conf + CONFIG 运行时 | CLI 含端口/绑定/目录/AOF/requirepass/DB 数/输出缓冲限制等 + 部分 CONFIG GET/SET（requirepass 动态） | 完整 Config 类型/文件解析/校验/运行时约束 | M1/M6 |
-| 测试 | Garnet.test + cluster 测试 + 基准 | 41 单测（含 `CommandId/CommandFlags` 查表一致性、`keyInfo/overwrite/overflow`）、19 组集成（含分片锁压力与慢客户端/软上限看门狗）、redis-py RESP2/3 通过、`bench/bench.py` 与 `bench/bench_concurrent.py`、`bench/RESULTS.md` 1/4/8/16/32 客户端扩展表；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、延迟分位数与混合负载基准 | 各里程碑 |
+| 测试 | Garnet.test + cluster 测试 + 基准 | 42 单测（含 `CommandId/CommandFlags` 查表一致性、`moduleOf` 穷尽路由覆盖全部 155 个 `CommandId`、`keyInfo/overwrite/overflow`）、19 组集成（含分片锁压力、慢客户端/软上限看门狗、混合大小写静态路由与 `COMMAND INFO` flags）、redis-py RESP2/3 通过、`bench/bench.py` 与 `bench/bench_concurrent.py`、`bench/RESULTS.md` 1/4/8/16/32 客户端扩展表；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、延迟分位数与混合负载基准 | 各里程碑 |
 
 ## 6. 现有代码迁移映射
 
@@ -1088,7 +1088,12 @@ pub const Routing = union(enum) {
   - 命令迁移：`GET/SET/SETNX/SETEX/PSETEX/GETSET/GETDEL/GETEX/MGET/MSET/MSETNX/STRLEN/GETRANGE/SUBSTR/GETBIT/INCR/DECR/INCRBY/DECRBY` 与 `DEL/UNLINK/TOUCH/TTL/PTTL/EXPIRETIME/PEXPIRETIME/PERSIST/EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 走 `GarnetApi`（含 SET KEEPTTL 经 `keyInfo`、EXPIRE 过去时间走 `delete`、GETDEL/GETEX 避免借用悬垂）；
   - 基准：`bench/bench.py` 改为预编码管道批次以消除客户端编码瓶颈；新增 `bench/bench_concurrent.py`（每客户端独立键/连接、共享屏障、聚合吞吐）与 `bench/RESULTS.md`（Apple M5 Max 18 核、macOS 27.2.1、Zig 0.17.1、ReleaseFast：单连接 SET 1,440,471 / GET 1,575,000 ops/sec；多客户端 1/4/8/16/32 连接 SET 1.69M→2.65M→2.85M→2.84M→3.41M、GET 1.51M→2.87M→2.94M→2.84M→2.71M ops/sec，8 客户端后受 Python 基准客户端 GIL 限制）；
   - 验证：`zig build test` 41/41；`tests/integration.py` 19/19（Debug 与 ReleaseFast，新增迁移路径回归：SET KEEPTTL 覆盖非字符串并保留 TTL、SET GET 遇非字符串不覆盖、INCR 拒绝 `1_0`、GETEX 缺键、EXPIRE GT/LT 无过期键语义、PERSIST 作用于列表）；redis-py RESP2/3 通过；三目标交叉编译通过；155 条命令在分派模块中均有引用；
-  - 待完成（M1 剩余）：输出块零拷贝/池化、`cmd_list/cmd_hash/cmd_set/cmd_zset/cmd_server` 的 `switch(CommandId)` 全量转换、位写入/APPEND/SETRANGE/INCRBYFLOAT/KEYS/SCAN/RENAME/COPY/MOVE 等命令的 `GarnetApi` 迁移（或为对象操作增加 API）、延迟分位数与混合负载基准。
+- **实施进度（第五批，已完成）**：
+  - `src/cmd_list.zig`/`cmd_hash.zig`/`cmd_set.zig`/`cmd_zset.zig`/`cmd_server.zig`：全部命令改为 `switch(CommandId)` 静态分派；模块内复合分支（LPUSH/LPOP/LMOVE、HSET/HMSET、HKEYS/HVALS、集合运算与 `handleSetOp`、ZRANK/ZPOPMIN/ZUNIONSTORE 等）改为枚举比较或直接 prong 合并，移除命令名 `c.eqi(cmd, ...)` 比较；`cmd_server` 其余子命令解析与 `COMMAND` 自省逻辑保持不变；
+  - `src/commands.zig`：新增穷尽 `moduleOf(id)`（8 个处理器模块 + 事务控制）把 `dispatchHandlers` 从顺序尝试改为单次路由，编译期强制每个 `CommandId` 恰好出现一次；新增单测验证枚举数量与 `specs` 一致、事务命令恰为 5 条、各模块代表命令映射正确、路由总数等于 155；
+  - 测试：`tests/integration.py` 增加混合大小写命令名跨模块路由（`gEt`/`lPuSh`/`LLeN`/`hSeT`/`sAdD`/`zAdD`/`pInG`/`dEl`）与 `COMMAND INFO` flags 断言（`GET`/`GETBIT`/`SET`，验证字符串 flags 真源未变）；
+  - 验证：`zig build test` 42/42；`tests/integration.py` 19/19（Debug 与 ReleaseFast）；ReleaseFast 基准复跑单连接 SET 1,392,170 / GET 1,334,290 ops/sec、32 客户端 SET 2,705,495 / GET 2,759,460，处于既有 ±10%–20% 波动范围，未观察到退化；
+  - 待完成（M1 剩余）：输出块零拷贝/池化、位写入/APPEND/SETRANGE/INCRBYFLOAT/KEYS/SCAN/RENAME/COPY/MOVE 等非热路径命令的 `GarnetApi` 迁移（或为对象操作增加 API）、延迟分位数与混合负载基准。
 
 ### M2：存储引擎 v1（Tsavorite 风格）
 

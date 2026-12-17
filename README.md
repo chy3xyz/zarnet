@@ -11,7 +11,7 @@ Zarnet 使用 Zig 0.17.1 标准库（`std.Io`、`std.Thread`、`std.Io.Mutex`、
 - **毫秒级过期**：`EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 支持 `NX/XX/GT/LT`，惰性淘汰过期键。
 - **AOF 持久化**：`--appendonly yes` 开启，追加式日志 + 启动回放，自动修正相对过期时间为绝对 `PEXPIREAT`，支持多 DB 回放，崩溃残留的半条记录会被截断。
 - **多客户端并发**：每连接一个读线程 + 一个有界异步发送写者线程；存储按 64 个分片使用键锁（Wyhash 映射、固定升序加锁、逆序释放），多键命令按命令键元数据加锁，`EXEC` 对 WATCH 键与队列命令键集合做合并预锁；AOF、Pub/Sub、客户端注册表、配置与每客户端元数据使用独立锁域，统计计数与时间戳为原子变量；发布订阅只在 `pubsub_mu` 内按目标协议编码并追加到各订阅者的有界发送队列（唤醒其写者线程批量写回），不在锁内写 socket。
-- **静态命令元数据**：155 条命令由编译期表驱动，`Spec.flags` 字符串在编译期解析为 packed `CommandFlags` 位集并校验未知标志；`CommandId` 枚举与 `std.StaticStringMap` 提供 O(1) 名称查表，命令名/顺序在编译期与表强校验。字符串、键与 Pub/Sub 处理器已切换为 `switch(CommandId)` 静态分派，核心字符串/过期/删除/整数增减命令经 `GarnetApi` 执行。
+- **静态命令元数据**：155 条命令由编译期表驱动，`Spec.flags` 字符串在编译期解析为 packed `CommandFlags` 位集并校验未知标志；`CommandId` 枚举与 `std.StaticStringMap` 提供 O(1) 名称查表，命令名/顺序在编译期与表强校验。全部 8 个处理器模块（字符串、键、列表、哈希、集合、有序集合、Pub/Sub、服务器）均已切换为 `switch(CommandId)` 静态分派；`commands.zig` 的穷尽 `moduleOf(id)` 路由在编译期保证 155 条命令每条恰好归属一个模块。核心字符串/过期/删除/整数增减命令经 `GarnetApi` 执行。
 - **无外部依赖**：仅依赖 Zig 0.17.1 标准库，Linux / macOS / Windows 均可编译。
 
 ## 构建
@@ -151,7 +151,7 @@ print(s.recv(64))  # b'+OK\r\n'
                 +----------------------------------------------+
 ```
 
-- **请求生命周期**：每连接线程使用池化接收缓冲（`net/recv_buffer.zig`，初值 64 KiB，写满时按已收字节倍增、单步不超过 8 倍，空闲时收缩）读入字节流 → `protocol/request.zig` 增量零拷贝解析（multibulk 参数指向接收缓冲；inline 分词进请求级 Arena）→ 大写化后经 `specs.lookup` 的 `StaticStringMap(CommandId)` O(1) 查表取得命令 id、`Spec` 与 packed `CommandFlags`，并校验参数个数 → 基于 `CommandId`/`CommandFlags` 的鉴权、订阅模式限制与 MULTI 排队 → 事务控制或执行 → 按 `KeySpec` 提取键并由 `ShardGuard` 升序加锁（`EXEC` 预锁 WATCH 键与队列键的并集）→ 字符串/键/PubSub 处理器按 `switch(CommandId)` 静态分派，核心命令调用 `GarnetApi`（其余处理器仍按命令名分派）→ 写入内存回复缓冲区 → 释放分片锁 → 追加到连接的有界发送队列（`net/sender.zig`）并唤醒写者线程批量写回 socket。
+- **请求生命周期**：每连接线程使用池化接收缓冲（`net/recv_buffer.zig`，初值 64 KiB，写满时按已收字节倍增、单步不超过 8 倍，空闲时收缩）读入字节流 → `protocol/request.zig` 增量零拷贝解析（multibulk 参数指向接收缓冲；inline 分词进请求级 Arena）→ 大写化后经 `specs.lookup` 的 `StaticStringMap(CommandId)` O(1) 查表取得命令 id、`Spec` 与 packed `CommandFlags`，并校验参数个数 → 基于 `CommandId`/`CommandFlags` 的鉴权、订阅模式限制与 MULTI 排队 → 事务控制或执行 → 按 `KeySpec` 提取键并由 `ShardGuard` 升序加锁（`EXEC` 预锁 WATCH 键与队列键的并集）→ `dispatchHandlers` 经穷尽 `moduleOf(id)` 直接路由到归属模块，全部处理器模块按 `switch(CommandId)` 静态分派，核心命令调用 `GarnetApi`（其余命令仍在迁移期直接操作分片 store）→ 写入内存回复缓冲区 → 释放分片锁 → 追加到连接的有界发送队列（`net/sender.zig`）并唤醒写者线程批量写回 socket。
 - **存储**：16 个逻辑 DB（可配置），每个 DB 分为 64 个分片（`Database.shards`），每个 `Shard` 拥有独立的 `entries` / `versions` / `version_seq`；键的分片号由 `Wyhash(key) & 63` 决定，与分片锁数组完全一致，因此同一键在所有 DB 中共享同一把锁，天然覆盖 `MOVE`/`COPY` 跨 DB 与事务预锁。`Entry` 包含类型化 `Value` 与可选毫秒过期时间。所有键、值、集合元素都有明确所有权，`deinit` 递归释放。
 - **API 层**：`storage/session/storage_session.zig` 提供 `StorageSession`（存储指针、当前 DB、命令时间戳）；`storage/session/store_backend.zig` 在分片 store 上实现 `readString/exists/valueType/keyInfo/upsertString/delete/incrementInt/setExpireAt/watchVersion`；`upsertString` 通过 `StringUpsert.overwrite` 区分“仅替换字符串”与 SET 家族覆盖任意类型，`incrementInt` 用 `util.parseInt` 解析存储文本并区分 `.invalid_value` 与 `.overflow`，`keyInfo` 返回任意存活键的类型与过期时间。`api/garnet_api.zig` 通过编译期泛型 `GarnetApi(Backend)` 暴露统一接口，默认实现为 `StoreBackend`。`WATCH/EXEC` 版本校验、`TYPE/EXISTS/TOUCH/DEL/UNLINK`、TTL/过期时间/PERSIST/EXPIRE 家族，以及 `GET/SET/SETNX/SETEX/PSETEX/GETSET/GETDEL/GETEX/MGET/MSET/MSETNX/STRLEN/GETRANGE/SUBSTR/GETBIT/INCR/DECR/INCRBY/DECRBY` 已走该接口；其余命令（位写入、SETRANGE/APPEND/INCRBYFLOAT、集合与运维命令等）仍在迁移期直接操作分片 store。
 - **事务**：`WATCH` 记录每个键在分片 `versions` 中的版本号；任何写命令通过 `bumpVersion` 递增；`EXEC` 先合并加锁 WATCH 键与队列命令的键，再校验版本（不一致返回空数组并放弃执行），嵌套命令复用外层 guard 不重复加锁。
@@ -164,8 +164,8 @@ print(s.recv(64))  # b'+OK\r\n'
 
 ## 测试
 
-- `zig build test`：41 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、64 分片隔离与迁移、数据结构克隆、命令表唯一性与静态 `CommandId/CommandFlags` 查表一致性（含字符串 flags 与 packed flags 逐项比对）、全部 155 命令的 `KeySpec` 覆盖与无键白名单、MSET/ZUNIONSTORE/SINTERCARD/FLUSHDB/MEMORY/WATCH 键提取、分片锁映射/固定锁序与并发串行化、StorageSession 选择与时间戳、GarnetApi 字符串生命周期/类型错误/过期/版本、`keyInfo`/`upsertString.overwrite`/`incrementInt` 溢出与非法文本区分及 4 线程并发原子计数、内存预算并发、缓冲池复用/预算/并发、零拷贝 RESP 解析分片与协议错误、接收缓冲增长与收缩、Sender 顺序写/硬上限溢出/abort 丢弃/软上限看门狗等）。
-- `python3 tests/integration.py`：19 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、分片到达与大值（1.6 MiB）接收缓冲增长、协议错误断开、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复与残缺尾部记录截断、8 线程并发 INCR、12 线程混合 INCR/HSET/ZINCRBY/SET、逆序多键 MSET 防死锁、6 线程 WATCH/MULTI/EXEC CAS 重试精确计数，异步发送慢客户端组（硬上限断开慢订阅者且 `PUBLISH` 不阻塞、健康订阅者持续收消息、无新发布时软上限看门狗超时断开），以及迁移路径回归（`SET KEEPTTL` 覆盖非字符串并保留 TTL、`SET GET` 遇非字符串报错且不覆盖、`INCR` 拒绝 `1_0`、`GETEX` 缺键不写过期、`EXPIRE GT/LT` 无过期键语义、`PERSIST` 作用于列表）。当前结果：**19 passed, 0 failed**。
+- `zig build test`：42 个 Zig 单元测试（glob 匹配、RESP 编解码、存储/过期/版本、64 分片隔离与迁移、数据结构克隆、命令表唯一性与静态 `CommandId/CommandFlags` 查表一致性（含字符串 flags 与 packed flags 逐项比对）、穷尽 `moduleOf` 路由覆盖全部 155 个 CommandId 且事务命令恰好 5 条、全部 155 命令的 `KeySpec` 覆盖与无键白名单、MSET/ZUNIONSTORE/SINTERCARD/FLUSHDB/MEMORY/WATCH 键提取、分片锁映射/固定锁序与并发串行化、StorageSession 选择与时间戳、GarnetApi 字符串生命周期/类型错误/过期/版本、`keyInfo`/`upsertString.overwrite`/`incrementInt` 溢出与非法文本区分及 4 线程并发原子计数、内存预算并发、缓冲池复用/预算/并发、零拷贝 RESP 解析分片与协议错误、接收缓冲增长与收缩、Sender 顺序写/硬上限溢出/abort 丢弃/软上限看门狗等）。
+- `python3 tests/integration.py`：19 组端到端集成测试，覆盖 RESP2/RESP3、内联命令、管道、二进制安全、分片到达与大值（1.6 MiB）接收缓冲增长、协议错误断开、字符串/键/列表/哈希/集合/有序集合全命令、过期语义、发布订阅、事务/WATCH、认证、AOF 重启恢复与残缺尾部记录截断、8 线程并发 INCR、12 线程混合 INCR/HSET/ZINCRBY/SET、逆序多键 MSET 防死锁、6 线程 WATCH/MULTI/EXEC CAS 重试精确计数，异步发送慢客户端组（硬上限断开慢订阅者且 `PUBLISH` 不阻塞、健康订阅者持续收消息、无新发布时软上限看门狗超时断开）、混合大小写命令名跨模块静态路由与 `COMMAND INFO` flags（`GET`/`GETBIT`/`SET`）回归，以及迁移路径回归（`SET KEEPTTL` 覆盖非字符串并保留 TTL、`SET GET` 遇非字符串报错且不覆盖、`INCR` 拒绝 `1_0`、`GETEX` 缺键不写过期、`EXPIRE GT/LT` 无过期键语义、`PERSIST` 作用于列表）。当前结果：**19 passed, 0 failed**。
 - `python3 tests/redis_py_test.py [port]`（可选，需要 `pip install redis`）：使用真实 `redis-py` 客户端分别以 RESP2 与 RESP3 验证连接、管道、事务、WATCH、Pub/Sub、SCAN、各数据类型与错误类型。当前结果：**protocol=2 OK, protocol=3 OK**。
 - 交叉编译验证：`x86_64-linux-gnu`、`aarch64-linux-gnu`、`x86_64-windows-gnu` 均可通过 `zig build -Dtarget=...` 编译（运行测试在 macOS arm64 本机完成）。
 
@@ -194,7 +194,7 @@ Zarnet 是行为与目标层面的独立重写：参考了 Garnet 作为 Redis �
 
 - 集群分片 / slot 迁移、Garnet 特有的键迁移与复制（replication）
 - TLS、ACL 用户系统、Lua 脚本（EVAL）、Redis Streams、HyperLogLog、GEO
-- RDB 快照、AOF 重写（BGREWRITEAOF）、输出块零拷贝/池化与列表/哈希/集合/有序集合/服务器处理器的 `CommandId` 静态分派转换（M1 剩余项；`specs.zig` 的 `CommandId/CommandFlags` 静态查表、字符串/键/PubSub 处理器切换与核心命令 `GarnetApi` 迁移、分片键锁、去除全局 `Server.mutex`、异步发送队列与慢客户端策略、多客户端基准对比表已落地）
+- RDB 快照、AOF 重写（BGREWRITEAOF）、输出块零拷贝/池化与非热路径命令的 `GarnetApi` 迁移（M1 剩余项；`specs.zig` 的 `CommandId/CommandFlags` 静态查表、全部处理器模块的 `switch(CommandId)` 静态分派与穷尽 `moduleOf` 路由、核心命令 `GarnetApi` 迁移、分片键锁、去除全局 `Server.mutex`、异步发送队列与慢客户端策略、多客户端基准对比表已落地）
 - 内存上限淘汰策略（maxmemory-policy 目前仅返回配置值）
 - 有序集合为「哈希表 + 查询时排序」，适合中等规模数据；超大规模场景可替换为跳表实现
 - `SCAN/HSCAN/SSCAN/ZSCAN` 的游标是对排序后快照列表的偏移量（非 Redis 哈希表游标），在迭代期间键集合变化时可能出现重复或遗漏；静态数据集下可完整遍历

@@ -88,23 +88,63 @@ fn notQueued(id: specs.CommandId) bool {
     };
 }
 
+const HandlerModule = enum {
+    string,
+    key,
+    list,
+    hash,
+    set,
+    zset,
+    pubsub,
+    server,
+    /// MULTI/EXEC/DISCARD/WATCH/UNWATCH are handled by transaction control
+    /// before regular handler dispatch.
+    transaction,
+};
+
+/// Exhaustive static routing from CommandId to the module that owns it.
+/// The compiler rejects any CommandId missing from this switch, and a unit
+/// test below verifies the mapping stays in sync with specs.
+fn moduleOf(id: specs.CommandId) HandlerModule {
+    return switch (id) {
+        // string
+        .GET, .SET, .SETNX, .SETEX, .PSETEX, .GETSET, .GETDEL, .GETEX, .MGET, .MSET, .MSETNX, .APPEND, .STRLEN, .GETRANGE, .SUBSTR, .SETRANGE, .INCR, .DECR, .INCRBY, .DECRBY, .INCRBYFLOAT, .SETBIT, .GETBIT, .BITCOUNT => .string,
+        // key
+        .DEL, .UNLINK, .EXISTS, .TOUCH, .TYPE, .KEYS, .SCAN, .RANDOMKEY, .RENAME, .RENAMENX, .COPY, .MOVE, .EXPIRE, .PEXPIRE, .EXPIREAT, .PEXPIREAT, .TTL, .PTTL, .EXPIRETIME, .PEXPIRETIME, .PERSIST, .DBSIZE, .FLUSHDB, .FLUSHALL, .SELECT => .key,
+        // list
+        .LPUSH, .RPUSH, .LPUSHX, .RPUSHX, .LPOP, .RPOP, .LLEN, .LRANGE, .LINDEX, .LSET, .LREM, .LTRIM, .LPOS, .LMOVE, .RPOPLPUSH, .LINSERT => .list,
+        // hash
+        .HSET, .HMSET, .HSETNX, .HGET, .HMGET, .HGETALL, .HDEL, .HKEYS, .HVALS, .HLEN, .HEXISTS, .HSTRLEN, .HINCRBY, .HINCRBYFLOAT, .HRANDFIELD, .HSCAN => .hash,
+        // set
+        .SINTER, .SUNION, .SDIFF, .SINTERSTORE, .SUNIONSTORE, .SDIFFSTORE, .SADD, .SREM, .SMEMBERS, .SISMEMBER, .SMISMEMBER, .SCARD, .SPOP, .SRANDMEMBER, .SMOVE, .SINTERCARD, .SSCAN => .set,
+        // zset
+        .ZADD, .ZREM, .ZSCORE, .ZMSCORE, .ZCARD, .ZCOUNT, .ZRANK, .ZREVRANK, .ZRANGE, .ZREVRANGE, .ZRANGEBYSCORE, .ZREVRANGEBYSCORE, .ZRANGEBYLEX, .ZREVRANGEBYLEX, .ZLEXCOUNT, .ZINCRBY, .ZPOPMIN, .ZPOPMAX, .ZREMRANGEBYRANK, .ZREMRANGEBYSCORE, .ZREMRANGEBYLEX, .ZUNIONSTORE, .ZINTERSTORE, .ZRANDMEMBER, .ZSCAN => .zset,
+        // pubsub
+        .SUBSCRIBE, .PSUBSCRIBE, .UNSUBSCRIBE, .PUNSUBSCRIBE, .PUBLISH, .PUBSUB => .pubsub,
+        // server
+        .PING, .ECHO, .QUIT, .AUTH, .HELLO, .RESET, .CLIENT, .CONFIG, .INFO, .COMMAND, .TIME, .SAVE, .BGSAVE, .LASTSAVE, .SHUTDOWN, .DEBUG, .MEMORY, .OBJECT, .ROLE, .WAIT, .LOLWUT => .server,
+        .MULTI, .EXEC, .DISCARD, .WATCH, .UNWATCH => .transaction,
+    };
+}
+
 fn dispatchHandlers(
     srv: *Server,
     cl: *Client,
     id: specs.CommandId,
-    cmd: []const u8,
     args: []const []const u8,
     out: *Out,
 ) !bool {
-    if (try cmd_string.dispatch(srv, cl, id, args, out)) return true;
-    if (try cmd_key.dispatch(srv, cl, id, args, out)) return true;
-    if (try cmd_list.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_hash.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_set.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_zset.dispatch(srv, cl, cmd, args, out)) return true;
-    if (try cmd_pubsub.dispatch(srv, cl, id, args, out)) return true;
-    if (try cmd_server.dispatch(srv, cl, cmd, args, out)) return true;
-    return false;
+    return switch (moduleOf(id)) {
+        .string => try cmd_string.dispatch(srv, cl, id, args, out),
+        .key => try cmd_key.dispatch(srv, cl, id, args, out),
+        .list => try cmd_list.dispatch(srv, cl, id, args, out),
+        .hash => try cmd_hash.dispatch(srv, cl, id, args, out),
+        .set => try cmd_set.dispatch(srv, cl, id, args, out),
+        .zset => try cmd_zset.dispatch(srv, cl, id, args, out),
+        .pubsub => try cmd_pubsub.dispatch(srv, cl, id, args, out),
+        .server => try cmd_server.dispatch(srv, cl, id, args, out),
+        .transaction => false,
+    };
 }
 
 /// Caller must hold cl.meta_mu.
@@ -346,7 +386,7 @@ fn dispatchInner(
     _ = active_guard;
 
     const started = out.buf.items.len;
-    const handled = try dispatchHandlers(srv, cl, id, cmd, args, out);
+    const handled = try dispatchHandlers(srv, cl, id, args, out);
     if (!handled) {
         try out.errFmt("ERR unknown command '{s}'", .{raw_cmd});
         return;
@@ -360,4 +400,45 @@ fn dispatchInner(
             srv.aofLog(cl.db, args);
         }
     }
+}
+
+test "static module routing covers every command id exactly once" {
+    const enum_fields = @typeInfo(specs.CommandId).@"enum".field_names;
+    try std.testing.expectEqual(specs.count(), enum_fields.len);
+
+    var counts = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    inline for (enum_fields, 0..) |name, i| {
+        const id: specs.CommandId = @fromBackingInt(@intCast(@as(u8, @intCast(i))));
+        const mod = moduleOf(id);
+        counts[@backingInt(mod)] += 1;
+        // Routing and CommandId order must match specs names.
+        try std.testing.expectEqualStrings(name, specs.specOf(id).name);
+        if (mod == .transaction) {
+            try std.testing.expect(id == .MULTI or id == .EXEC or id == .DISCARD or id == .WATCH or id == .UNWATCH);
+        }
+    }
+    // Per-module counts must match the switch prongs in each handler module.
+    try std.testing.expectEqual(@as(usize, 24), counts[@backingInt(HandlerModule.string)]);
+    try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.key)]);
+    try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.list)]);
+    try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.hash)]);
+    try std.testing.expectEqual(@as(usize, 17), counts[@backingInt(HandlerModule.set)]);
+    try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.zset)]);
+    try std.testing.expectEqual(@as(usize, 6), counts[@backingInt(HandlerModule.pubsub)]);
+    try std.testing.expectEqual(@as(usize, 21), counts[@backingInt(HandlerModule.server)]);
+    try std.testing.expectEqual(@as(usize, 5), counts[@backingInt(HandlerModule.transaction)]);
+    // Representative checks per module.
+    try std.testing.expectEqual(HandlerModule.string, moduleOf(.GET));
+    try std.testing.expectEqual(HandlerModule.key, moduleOf(.EXPIRE));
+    try std.testing.expectEqual(HandlerModule.list, moduleOf(.LPUSH));
+    try std.testing.expectEqual(HandlerModule.hash, moduleOf(.HSET));
+    try std.testing.expectEqual(HandlerModule.set, moduleOf(.SINTERCARD));
+    try std.testing.expectEqual(HandlerModule.zset, moduleOf(.ZUNIONSTORE));
+    try std.testing.expectEqual(HandlerModule.pubsub, moduleOf(.PUBLISH));
+    try std.testing.expectEqual(HandlerModule.server, moduleOf(.COMMAND));
+    try std.testing.expectEqual(HandlerModule.transaction, moduleOf(.EXEC));
+    // Every non-transaction command is routed to one of the 8 handler modules.
+    var total: usize = 0;
+    for (counts) |n| total += n;
+    try std.testing.expectEqual(specs.count(), total);
 }

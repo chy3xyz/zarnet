@@ -971,6 +971,22 @@ def test_server_commands(port):
     eq(info[1], None)
     eq(isinstance(c.cmd("COMMAND", "DOCS"), list), True)
     assert len(c.cmd("COMMAND")) == c.cmd("COMMAND", "COUNT")
+    # COMMAND INFO flags still come from the preserved spec flag strings.
+    eq("readonly" in info[0][2], True)
+    fastinfo = c.cmd("COMMAND", "INFO", "GETBIT")
+    eq("readonly" in fastinfo[0][2] and "fast" in fastinfo[0][2], True)
+    sinfo = c.cmd("COMMAND", "INFO", "SET")
+    eq("write" in sinfo[0][2] and "denyoom" in sinfo[0][2], True)
+    # Mixed-case command names route through StaticStringMap(CommandId) and each
+    # migrated handler module's switch(id).
+    eq(c.cmd("gEt", "__missing__"), None)
+    eq(c.cmd("lPuSh", "dispatch:mix", "a"), 1)
+    eq(c.cmd("LLeN", "dispatch:mix"), 1)
+    eq(c.cmd("hSeT", "dispatch:mix:h", "f", "v"), 1)
+    eq(c.cmd("sAdD", "dispatch:mix:s", "m"), 1)
+    eq(c.cmd("zAdD", "dispatch:mix:z", "1", "m"), 1)
+    eq(c.cmd("pInG"), "PONG")
+    eq(c.cmd("dEl", "dispatch:mix", "dispatch:mix:h", "dispatch:mix:s", "dispatch:mix:z"), 4)
     eq(c.cmd("CLIENT", "SETNAME", "tester"), "OK")
     eq(c.cmd("CLIENT", "GETNAME"), b"tester")
     cid = c.cmd("CLIENT", "ID")
