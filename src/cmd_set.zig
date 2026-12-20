@@ -231,15 +231,33 @@ fn handleRem(srv: *Server, sess: *const c.StorageSession, args: []const []const 
 }
 
 fn handleMembers(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => try out.arrayLen(0),
-        .wrong_type => try c.wrongType(out),
-        .found => {
-            defer sout.deinit(srv.gpa);
-            try out.arrayLen(sout.members.len);
-            for (sout.members) |member| try out.bulk(member);
+    _ = srv;
+    const key = args[1];
+    var total: usize = 0;
+    switch (c.GarnetApi.setLen(sess, key, &total)) {
+        .not_found => {
+            try out.arrayLen(0);
+            return;
         },
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        .found => {},
+        else => unreachable,
+    }
+    try out.arrayLen(total);
+    var buf: [128][]const u8 = undefined;
+    var cur: u64 = 0;
+    while (true) {
+        var page = c.SetMembersPage{};
+        switch (c.GarnetApi.setMembersPage(sess, key, cur, buf[0..], &page)) {
+            .found => {},
+            else => unreachable,
+        }
+        for (page.members) |member| try out.bulk(member);
+        cur = page.next_cursor;
+        if (cur == 0) break;
     }
 }
 
@@ -360,39 +378,70 @@ fn handleRandMember(srv: *Server, sess: *const c.StorageSession, args: []const [
             return;
         };
     }
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => {
-            if (count != null) try out.arrayLen(0) else try out.nil();
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
-    }
-    defer sout.deinit(srv.gpa);
-    if (sout.members.len == 0) {
-        if (count != null) try out.arrayLen(0) else try out.nil();
-        return;
-    }
+    const key = args[1];
     if (count) |n| {
+        var total: usize = 0;
+        switch (c.GarnetApi.setLen(sess, key, &total)) {
+            .not_found => {
+                try out.arrayLen(0);
+                return;
+            },
+            .wrong_type => {
+                try c.wrongType(out);
+                return;
+            },
+            .found => {},
+            else => unreachable,
+        }
         if (n >= 0) {
-            c.shuffle(srv, []const u8, sout.members);
-            const take = @min(@as(usize, @intCast(n)), sout.members.len);
-            try out.arrayLen(take);
-            for (sout.members[0..take]) |member| try out.bulk(member);
+            const take = @min(@as(usize, @intCast(n)), total);
+            if (take == 0) {
+                try out.arrayLen(0);
+                return;
+            }
+            const buf = try srv.gpa.alloc([]const u8, take);
+            defer srv.gpa.free(buf);
+            var got: usize = 0;
+            switch (c.GarnetApi.setRandomDistinct(sess, key, take, c.randomSeed(srv), buf, &got)) {
+                .found => {
+                    try out.arrayLen(got);
+                    for (buf[0..got]) |member| try out.bulk(member);
+                },
+                .not_found => try out.arrayLen(0),
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
+            }
         } else {
-            const take: usize = @intCast(-n);
+            const take: usize = @intCast(@abs(@as(i128, n)));
+            if (total == 0) {
+                try out.arrayLen(0);
+                return;
+            }
             try out.arrayLen(take);
+            var seed = c.randomSeed(srv);
             var i: usize = 0;
             while (i < take) : (i += 1) {
-                try out.bulk(sout.members[c.randomBelow(srv, sout.members.len)]);
+                var member: ?[]const u8 = null;
+                switch (c.GarnetApi.setRandomMember(sess, key, seed, &member)) {
+                    .found => {
+                        if (member) |m| try out.bulk(m) else try out.nil();
+                    },
+                    .not_found, .wrong_type => try out.nil(),
+                    else => unreachable,
+                }
+                seed +%= 0x9e3779b97f4a7c15;
             }
         }
     } else {
-        try out.bulk(sout.members[c.randomBelow(srv, sout.members.len)]);
+        var member: ?[]const u8 = null;
+        switch (c.GarnetApi.setRandomMember(sess, key, c.randomSeed(srv), &member)) {
+            .found => {
+                if (member) |m| try out.bulk(m) else try out.nil();
+            },
+            .not_found => try out.nil(),
+            .wrong_type => try c.wrongType(out),
+            else => unreachable,
+        }
     }
 }
 
@@ -465,9 +514,10 @@ fn handleScan(srv: *Server, sess: *const c.StorageSession, args: []const []const
             return;
         }
     }
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => {
+    const key = args[1];
+    var total: usize = 0;
+    switch (c.GarnetApi.setLen(sess, key, &total)) {
+        .not_found => {
             try out.arrayLen(2);
             try out.bulk("0");
             try out.arrayLen(0);
@@ -478,32 +528,44 @@ fn handleScan(srv: *Server, sess: *const c.StorageSession, args: []const []const
             return;
         },
         .found => {},
+        else => unreachable,
     }
-    defer sout.deinit(srv.gpa);
 
-    var members: std.ArrayList([]const u8) = .empty;
-    defer members.deinit(srv.gpa);
-    for (sout.members) |member| {
-        if (pattern.len != 1 or pattern[0] != '*') {
-            if (!util.globMatch(pattern, member)) continue;
+    var matched: std.ArrayList([]const u8) = .empty;
+    defer matched.deinit(srv.gpa);
+    var buf: [64][]const u8 = undefined;
+    var cur: u64 = cursor;
+    while (true) {
+        const remaining = count - matched.items.len;
+        const limit = @min(remaining, buf.len);
+        var page = c.SetMembersPage{};
+        switch (c.GarnetApi.setMembersPage(sess, key, cur, buf[0..limit], &page)) {
+            .found => {},
+            .not_found => {
+                cur = 0;
+                break;
+            },
+            .wrong_type => {
+                try c.wrongType(out);
+                return;
+            },
+            else => unreachable,
         }
-        try members.append(srv.gpa, member);
+        for (page.members) |member| {
+            if (pattern.len != 1 or pattern[0] != '*') {
+                if (!util.globMatch(pattern, member)) continue;
+            }
+            try matched.append(srv.gpa, member);
+        }
+        cur = page.next_cursor;
+        if (cur == 0 or matched.items.len >= count) break;
     }
-    const start: usize = @intCast(cursor);
-    if (start >= members.items.len) {
-        try out.arrayLen(2);
-        try out.bulk("0");
-        try out.arrayLen(0);
-        return;
-    }
-    const end = @min(members.items.len, start + count);
-    const next: u64 = if (end >= members.items.len) 0 else @intCast(end);
     var cbuf: [24]u8 = undefined;
-    const cs = std.fmt.bufPrint(&cbuf, "{d}", .{next}) catch unreachable;
+    const cs = std.fmt.bufPrint(&cbuf, "{d}", .{cur}) catch unreachable;
     try out.arrayLen(2);
     try out.bulk(cs);
-    try out.arrayLen(end - start);
-    for (members.items[start..end]) |member| try out.bulk(member);
+    try out.arrayLen(matched.items.len);
+    for (matched.items) |member| try out.bulk(member);
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
