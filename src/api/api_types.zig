@@ -154,7 +154,8 @@ pub const ListUpsert = struct {
 /// allocated with the allocator passed to readSet and stay valid until the
 /// caller calls deinit. Members are sorted lexicographically for deterministic
 /// iteration. Callers must pass a fresh or deinitialized value and call deinit
-/// after a .found result.
+/// after a .found result. Retained for tests and future backends; set command
+/// paths use the incremental APIs (setOpMembers/setInterCard/setReplaceMembers).
 pub const SetOutput = struct {
     members: [][]const u8 = &.{},
     expire_at_ms: ?i64 = null,
@@ -173,6 +174,8 @@ pub const SetOutput = struct {
 /// .not_found otherwise) regardless of its type and ignore overwrite. When
 /// members are non-empty and overwrite is false, an existing non-set value
 /// yields .wrong_type; when overwrite is true any existing value is replaced.
+/// Retained for tests and future backends; STORE command paths use
+/// setReplaceMembers for incremental in-place writeback.
 pub const SetUpsert = struct {
     members: []const []const u8,
     expire_at_ms: ?i64 = null,
@@ -212,6 +215,24 @@ pub const ListPosOutput = struct {
 pub const SetMembersPage = struct {
     members: []const []const u8 = &.{},
     next_cursor: u64 = 0,
+};
+
+/// Set operation kind shared by SINTER/SUNION/SDIFF and SINTERCARD.
+pub const SetOpKind = enum { inter, union_, diff };
+
+/// Result of a set operation computed over live sets without snapshots. The
+/// outer members slice is allocated with the caller's allocator and released
+/// with deinit; member bytes borrow the participating source sets and stay
+/// valid only while the caller holds the key shard locks without mutating
+/// those sources. Result order is unspecified. deinit frees only the outer
+/// slice, never the borrowed member bytes.
+pub const SetOpMembers = struct {
+    members: [][]const u8 = &.{},
+
+    pub fn deinit(self: *SetOpMembers, alloc: std.mem.Allocator) void {
+        if (self.members.len != 0) alloc.free(self.members);
+        self.* = .{};
+    }
 };
 
 /// Outcome status of an incremental list push (LPUSH/RPUSH/LPUSHX/RPUSHX).

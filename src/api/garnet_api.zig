@@ -46,6 +46,8 @@ pub const SetRemoveStatus = api_types.SetRemoveStatus;
 pub const SetRemoveOutcome = api_types.SetRemoveOutcome;
 pub const SetMoveStatus = api_types.SetMoveStatus;
 pub const SetMembersPage = api_types.SetMembersPage;
+pub const SetOpKind = api_types.SetOpKind;
+pub const SetOpMembers = api_types.SetOpMembers;
 pub const HashEntry = api_types.HashEntry;
 pub const HashOutput = api_types.HashOutput;
 pub const HashUpsert = api_types.HashUpsert;
@@ -321,7 +323,8 @@ pub fn GarnetApi(comptime Backend: type) type {
         /// Snapshot a live set, members sorted for deterministic iteration.
         /// Members are cloned with alloc and owned by the caller through
         /// SetOutput.deinit. Returns .not_found or .wrong_type without
-        /// allocating.
+        /// allocating. Retained for tests and future backends; set command
+        /// paths use the incremental APIs below.
         pub fn readSet(
             sess: *const StorageSession,
             alloc: std.mem.Allocator,
@@ -333,7 +336,8 @@ pub fn GarnetApi(comptime Backend: type) type {
 
         /// Replace a set value (or delete it when members is empty). Bumps
         /// the key version on success; preserves/sets expire_at_ms as provided
-        /// by the caller.
+        /// by the caller. Retained for tests and future backends; STORE
+        /// command paths use setReplaceMembers.
         pub fn upsertSet(
             sess: *const StorageSession,
             key: []const u8,
@@ -431,6 +435,40 @@ pub fn GarnetApi(comptime Backend: type) type {
             out: *SetOutput,
         ) ApiError!Status {
             return Backend.setPopRandom(sess, alloc, key, count, seed, out);
+        }
+
+        /// Compute a set operation over live sets without snapshotting;
+        /// result member slices borrow the source sets and the outer slice is
+        /// allocated with alloc and released via SetOpMembers.deinit.
+        pub fn setOpMembers(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            keys: []const []const u8,
+            op: SetOpKind,
+            out: *SetOpMembers,
+        ) ApiError!Status {
+            return Backend.setOpMembers(sess, alloc, keys, op, out);
+        }
+
+        /// Count intersection cardinality in place with optional early stop
+        /// (limit == 0 means unlimited).
+        pub fn setInterCard(
+            sess: *const StorageSession,
+            keys: []const []const u8,
+            limit: usize,
+            out: *usize,
+        ) ApiError!Status {
+            return Backend.setInterCard(sess, keys, limit, out);
+        }
+
+        /// Replace a set value incrementally, reusing existing members in
+        /// place and deleting the key when members is empty.
+        pub fn setReplaceMembers(
+            sess: *const StorageSession,
+            key: []const u8,
+            members: []const []const u8,
+        ) ApiError!Status {
+            return Backend.setReplaceMembers(sess, key, members);
         }
 
         /// Snapshot a live hash, fields sorted lexicographically for
@@ -1984,4 +2022,374 @@ test "garnet api hash paged reads handle deletions and empty hashes" {
     if (picked) |_| return error.Unexpected;
     try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hd:empty", 4, 1, sample[0..], &sample_len));
     try std.testing.expectEqual(@as(usize, 0), sample_len);
+}
+
+fn expectSameMembers(members: []const []const u8, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, members.len);
+    for (expected) |want| {
+        var found = false;
+        for (members) |m| {
+            if (std.mem.eql(u8, m, want)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    for (members, 0..) |m, i| {
+        for (members[0..i]) |prev| try std.testing.expect(!std.mem.eql(u8, m, prev));
+    }
+}
+
+fn liveSetMap(st: *store_mod.Store, key: []const u8) *std.StringHashMap(void) {
+    const e = st.db(0).entryPtr(key).?;
+    return switch (e.value) {
+        .set => |*s| s,
+        else => unreachable,
+    };
+}
+
+fn expectLiveMembers(map: *std.StringHashMap(void), expected: []const []const u8) !void {
+    var buf: [32][]const u8 = undefined;
+    var n: usize = 0;
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        try std.testing.expect(n < buf.len);
+        buf[n] = kv.key_ptr.*;
+        n += 1;
+    }
+    try expectSameMembers(buf[0..n], expected);
+}
+
+fn findMemberPtr(map: *std.StringHashMap(void), member: []const u8) ?[*]const u8 {
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, member)) return kv.key_ptr.*.ptr;
+    }
+    return null;
+}
+
+test "garnet api set operations read live sets without snapshots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var exp_src_buf: [24]u8 = undefined;
+    var exp_dest_buf: [24]u8 = undefined;
+    var exp_src: []const u8 = undefined;
+    var exp_dest: []const u8 = undefined;
+    var suffix: usize = 0;
+    while (true) : (suffix += 1) {
+        const candidate = std.fmt.bufPrint(&exp_src_buf, "so:es{d}", .{suffix}) catch unreachable;
+        if (striped.shardForKey(candidate) == striped.shardForKey("so:s3")) {
+            exp_src = candidate;
+            break;
+        }
+    }
+    suffix = 0;
+    while (true) : (suffix += 1) {
+        const candidate = std.fmt.bufPrint(&exp_dest_buf, "so:ed{d}", .{suffix}) catch unreachable;
+        if (striped.shardForKey(candidate) == striped.shardForKey("so:s3")) {
+            exp_dest = candidate;
+            break;
+        }
+    }
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "so:s1", "so:s2", "so:s3", "so:str", "so:empty", "so:big", "so:bigsub" };
+    for (keys) |key| g.addKey(key);
+    g.addKey(exp_src);
+    g.addKey(exp_dest);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    const s1 = [_][]const u8{ "a", "b", "c", "d" };
+    const s2 = [_][]const u8{ "b", "c", "e" };
+    const s3 = [_][]const u8{ "c", "d", "e", "f" };
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "so:s1", &s1)).status);
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "so:s2", &s2)).status);
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "so:s3", &s3)).status);
+    _ = try Default.upsertString(&sess, "so:str", .{ .value = "text" });
+    try st.db(0).putEntry("so:empty", .{ .value = .{ .set = std.StringHashMap(void).init(alloc) } });
+    const v_s1 = Default.watchVersion(&sess, "so:s1");
+    const v_s2 = Default.watchVersion(&sess, "so:s2");
+
+    var res = SetOpMembers{};
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s2" }, .inter, &res));
+    try expectSameMembers(res.members, &.{ "b", "c" });
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s2", "so:s3" }, .inter, &res));
+    try expectSameMembers(res.members, &.{"c"});
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s2" }, .union_, &res));
+    try expectSameMembers(res.members, &.{ "a", "b", "c", "d", "e" });
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s2" }, .diff, &res));
+    try expectSameMembers(res.members, &.{ "a", "d" });
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s2", "so:s1" }, .diff, &res));
+    try expectSameMembers(res.members, &.{"e"});
+    res.deinit(alloc);
+
+    // Missing keys act as empty sets.
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:missing" }, .inter, &res));
+    try expectSameMembers(res.members, &.{});
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:missing", "so:s2" }, .inter, &res));
+    try expectSameMembers(res.members, &.{});
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:missing", "so:s2" }, .union_, &res));
+    try expectSameMembers(res.members, &.{ "b", "c", "e" });
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:missing" }, .diff, &res));
+    try expectSameMembers(res.members, &s1);
+    res.deinit(alloc);
+
+    // Duplicate keys and single-key calls keep set semantics.
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s1" }, .inter, &res));
+    try expectSameMembers(res.members, &s1);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s1" }, .union_, &res));
+    try expectSameMembers(res.members, &s1);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:s1" }, .diff, &res));
+    try expectSameMembers(res.members, &.{});
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{"so:s1"}, .diff, &res));
+    try expectSameMembers(res.members, &s1);
+    res.deinit(alloc);
+
+    // A present empty set yields empty intersections and differences.
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:empty" }, .union_, &res));
+    try expectSameMembers(res.members, &s1);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:empty" }, .inter, &res));
+    try expectSameMembers(res.members, &.{});
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:empty", "so:s1" }, .diff, &res));
+    try expectSameMembers(res.members, &.{});
+    res.deinit(alloc);
+
+    // Wrong types are rejected even when an earlier key is missing.
+    try std.testing.expectEqual(Status.wrong_type, try Default.setOpMembers(&sess, alloc, &.{ "so:s1", "so:str" }, .inter, &res));
+    try std.testing.expectEqual(@as(usize, 0), res.members.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.setOpMembers(&sess, alloc, &.{ "so:missing", "so:str" }, .union_, &res));
+    try std.testing.expectEqual(@as(usize, 0), res.members.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.setOpMembers(&sess, alloc, &.{ "so:str", "so:s1" }, .diff, &res));
+    try std.testing.expectEqual(@as(usize, 0), res.members.len);
+
+    // SINTERCARD counts in place and stops at LIMIT; 0 means unlimited.
+    var card: usize = 0;
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:s2" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 2), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:s2" }, 1, &card));
+    try std.testing.expectEqual(@as(usize, 1), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:s2" }, 2, &card));
+    try std.testing.expectEqual(@as(usize, 2), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:s2" }, 99, &card));
+    try std.testing.expectEqual(@as(usize, 2), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{"so:s1"}, 0, &card));
+    try std.testing.expectEqual(@as(usize, 4), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:s1" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 4), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:missing" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:s1", "so:empty" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(Status.wrong_type, try Default.setInterCard(&sess, &.{ "so:missing", "so:str" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    // Read-only operations never bump versions.
+    try std.testing.expectEqual(v_s1, Default.watchVersion(&sess, "so:s1"));
+    try std.testing.expectEqual(v_s2, Default.watchVersion(&sess, "so:s2"));
+
+    // Large sets are handled without sorted snapshot copies.
+    var big_refs: [160][]const u8 = undefined;
+    var big_bufs: [160][8]u8 = undefined;
+    for (0..160) |i| {
+        big_refs[i] = try std.fmt.bufPrint(&big_bufs[i], "m{d}", .{i});
+    }
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "so:big", big_refs[0..])).status);
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "so:bigsub", big_refs[20..70])).status);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:big", "so:bigsub" }, .inter, &res));
+    try expectSameMembers(res.members, big_refs[20..70]);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:big", "so:bigsub" }, .union_, &res));
+    try expectSameMembers(res.members, big_refs[0..160]);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:big", "so:bigsub" }, .diff, &res));
+    var diff_expected: [110][]const u8 = undefined;
+    for (big_refs[0..20], 0..) |m, i| diff_expected[i] = m;
+    for (big_refs[70..160], 0..) |m, i| diff_expected[20 + i] = m;
+    try expectSameMembers(res.members, diff_expected[0..]);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:big", "so:bigsub" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 50), card);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ "so:big", "so:bigsub" }, 7, &card));
+    try std.testing.expectEqual(@as(usize, 7), card);
+
+    // Expired keys are honored; purging an expired key in the same shard as a
+    // live source must not invalidate pointers collected for the operation.
+    const late_set = [_][]const u8{ "z1", "z2" };
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, exp_src, &late_set)).status);
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, exp_dest, &late_set)).status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, exp_src, 1500));
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, exp_dest, 1500));
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ exp_src, "so:s3", "so:s3" }, .union_, &res));
+    try expectSameMembers(res.members, &s3);
+    res.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.setInterCard(&sess, &.{ exp_src, "so:s3" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "so:s3", "so:s3" }, .union_, &res));
+    try std.testing.expectEqual(Status.created, try Default.setReplaceMembers(&sess, exp_dest, res.members));
+    res.deinit(alloc);
+    try expectLiveMembers(liveSetMap(&st, exp_dest), &s3);
+    try expectLiveMembers(liveSetMap(&st, "so:s3"), &s3);
+}
+
+test "garnet api set replace members updates sets incrementally" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "sr:dest", "sr:other", "sr:str", "sr:missing", "sr:exp" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    const seed = [_][]const u8{ "a", "b", "c" };
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "sr:dest", &seed)).status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "sr:dest", 5000));
+    const v0 = Default.watchVersion(&sess, "sr:dest");
+    const map0 = liveSetMap(&st, "sr:dest");
+    const b_ptr = findMemberPtr(map0, "b").?;
+    const c_ptr = findMemberPtr(map0, "c").?;
+
+    // Existing set: keep shared members in place, drop stale, copy additions,
+    // clear TTL, and bump the version.
+    const repl = [_][]const u8{ "b", "c", "d", "e" };
+    try std.testing.expectEqual(Status.updated, try Default.setReplaceMembers(&sess, "sr:dest", &repl));
+    const map1 = liveSetMap(&st, "sr:dest");
+    try expectLiveMembers(map1, &repl);
+    try std.testing.expect(b_ptr == findMemberPtr(map1, "b").?);
+    try std.testing.expect(c_ptr == findMemberPtr(map1, "c").?);
+    try std.testing.expect(findMemberPtr(map1, "a") == null);
+    var info = KeyInfo{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "sr:dest", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    const v1 = Default.watchVersion(&sess, "sr:dest");
+    try std.testing.expect(v1 != v0);
+
+    // Duplicate input members collapse and kept member bytes stay reused.
+    const dup = [_][]const u8{ "b", "b", "c" };
+    try std.testing.expectEqual(Status.updated, try Default.setReplaceMembers(&sess, "sr:dest", &dup));
+    try expectLiveMembers(liveSetMap(&st, "sr:dest"), &.{ "b", "c" });
+    try std.testing.expect(b_ptr == findMemberPtr(liveSetMap(&st, "sr:dest"), "b").?);
+
+    // dest == source aliasing through set operations: union keeps existing
+    // member bytes, other sources stay untouched.
+    const other = [_][]const u8{ "c", "d", "x" };
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "sr:other", &other)).status);
+    const v_other = Default.watchVersion(&sess, "sr:other");
+    var res = SetOpMembers{};
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "sr:dest", "sr:other" }, .union_, &res));
+    try std.testing.expectEqual(Status.updated, try Default.setReplaceMembers(&sess, "sr:dest", res.members));
+    res.deinit(alloc);
+    try expectLiveMembers(liveSetMap(&st, "sr:dest"), &.{ "b", "c", "d", "x" });
+    try std.testing.expect(b_ptr == findMemberPtr(liveSetMap(&st, "sr:dest"), "b").?);
+    try expectLiveMembers(liveSetMap(&st, "sr:other"), &other);
+    try std.testing.expectEqual(v_other, Default.watchVersion(&sess, "sr:other"));
+
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "sr:dest", "sr:other" }, .inter, &res));
+    try std.testing.expectEqual(Status.updated, try Default.setReplaceMembers(&sess, "sr:dest", res.members));
+    res.deinit(alloc);
+    try expectLiveMembers(liveSetMap(&st, "sr:dest"), &.{ "c", "d", "x" });
+    try std.testing.expect(c_ptr == findMemberPtr(liveSetMap(&st, "sr:dest"), "c").?);
+
+    // Empty results delete any destination type and bump the version.
+    try std.testing.expectEqual(Status.found, try Default.setOpMembers(&sess, alloc, &.{ "sr:dest", "sr:other" }, .diff, &res));
+    try std.testing.expectEqual(@as(usize, 0), res.members.len);
+    const v_dest = Default.watchVersion(&sess, "sr:dest");
+    try std.testing.expectEqual(Status.deleted, try Default.setReplaceMembers(&sess, "sr:dest", res.members));
+    res.deinit(alloc);
+    try std.testing.expect(st.db(0).entryPtr("sr:dest") == null);
+    try std.testing.expect(Default.watchVersion(&sess, "sr:dest") != v_dest);
+
+    _ = try Default.upsertString(&sess, "sr:str", .{ .value = "text", .expire_at_ms = 9000 });
+    const v_str = Default.watchVersion(&sess, "sr:str");
+    try std.testing.expectEqual(Status.deleted, try Default.setReplaceMembers(&sess, "sr:str", &.{}));
+    try std.testing.expectEqual(ValueType.none, Default.valueType(&sess, "sr:str"));
+    try std.testing.expect(Default.watchVersion(&sess, "sr:str") != v_str);
+
+    // Non-empty results overwrite non-set values and clear their TTL.
+    _ = try Default.upsertString(&sess, "sr:str", .{ .value = "text", .expire_at_ms = 9000 });
+    const v_str2 = Default.watchVersion(&sess, "sr:str");
+    const xy = [_][]const u8{ "x", "y" };
+    try std.testing.expectEqual(Status.updated, try Default.setReplaceMembers(&sess, "sr:str", &xy));
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "sr:str", &info));
+    try std.testing.expectEqual(ValueType.set, info.value_type);
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    try std.testing.expect(Default.watchVersion(&sess, "sr:str") != v_str2);
+    try expectLiveMembers(liveSetMap(&st, "sr:str"), &xy);
+
+    // Missing keys are created; deleting an absent key reports not_found
+    // without bumping its version.
+    try std.testing.expectEqual(Status.created, try Default.setReplaceMembers(&sess, "sr:missing", &xy));
+    try expectLiveMembers(liveSetMap(&st, "sr:missing"), &xy);
+    try std.testing.expectEqual(Status.deleted, try Default.setReplaceMembers(&sess, "sr:missing", &.{}));
+    const v_missing = Default.watchVersion(&sess, "sr:missing");
+    try std.testing.expectEqual(Status.not_found, try Default.setReplaceMembers(&sess, "sr:missing", &.{}));
+    try std.testing.expectEqual(v_missing, Default.watchVersion(&sess, "sr:missing"));
+
+    // An expired destination is treated as absent and recreated.
+    const old = [_][]const u8{"old"};
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "sr:exp", &old)).status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "sr:exp", 1500));
+    sess.setNow(1600);
+    const fresh = [_][]const u8{ "n1", "n2" };
+    try std.testing.expectEqual(Status.created, try Default.setReplaceMembers(&sess, "sr:exp", &fresh));
+    try expectLiveMembers(liveSetMap(&st, "sr:exp"), &fresh);
+
+    // Allocation failures before commit leave the destination untouched.
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const f_alloc = fa.allocator();
+        var st2 = store_mod.Store.init(f_alloc, 2) catch continue;
+        defer st2.deinit();
+        var locks2 = striped.ShardLocks.init(io);
+        var g2 = locks2.guard();
+        g2.addKey("or:dest");
+        g2.lock();
+        defer g2.unlock();
+        var sess2 = StorageSession.init(&st2, 0, 1000);
+        const base = [_][]const u8{ "a", "b", "c" };
+        const seeded = Default.setAdd(&sess2, "or:dest", &base) catch continue;
+        if (seeded.status != .created) continue;
+        if (Default.setExpireAt(&sess2, "or:dest", 5000) != .updated) continue;
+        const v_before = Default.watchVersion(&sess2, "or:dest");
+        const next = [_][]const u8{ "b", "c", "d", "e" };
+        if (Default.setReplaceMembers(&sess2, "or:dest", &next)) |status| {
+            try std.testing.expectEqual(Status.updated, status);
+            try expectLiveMembers(liveSetMap(&st2, "or:dest"), &next);
+            var oinfo = KeyInfo{};
+            try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "or:dest", &oinfo));
+            try std.testing.expectEqual(@as(?i64, null), oinfo.expire_at_ms);
+        } else |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                try expectLiveMembers(liveSetMap(&st2, "or:dest"), &base);
+                try std.testing.expectEqual(v_before, Default.watchVersion(&sess2, "or:dest"));
+                var oinfo = KeyInfo{};
+                try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "or:dest", &oinfo));
+                try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+            },
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

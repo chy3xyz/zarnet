@@ -35,6 +35,8 @@ const SetAddOutcome = api_types.SetAddOutcome;
 const SetRemoveOutcome = api_types.SetRemoveOutcome;
 const SetMoveStatus = api_types.SetMoveStatus;
 const SetMembersPage = api_types.SetMembersPage;
+const SetOpKind = api_types.SetOpKind;
+const SetOpMembers = api_types.SetOpMembers;
 const HashEntry = api_types.HashEntry;
 const HashOutput = api_types.HashOutput;
 const HashUpsert = api_types.HashUpsert;
@@ -1475,6 +1477,264 @@ pub const StoreBackend = struct {
         return .found;
     }
 
+    /// Compute the members of a set operation over live sets without
+    /// snapshotting the sources. Result member slices borrow the participating
+    /// sets; the outer slice is allocated with alloc and released with
+    /// SetOpMembers.deinit. Missing keys count as empty sets; any key holding a
+    /// non-set value yields .wrong_type (even when another key is missing).
+    /// Success returns .found, including for empty results. Read-only: key
+    /// versions are not bumped.
+    pub fn setOpMembers(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        keys: []const []const u8,
+        op: SetOpKind,
+        out: *SetOpMembers,
+    ) ApiError!Status {
+        out.* = .{};
+        if (keys.len == 0) return .found;
+        const sets = try alloc.alloc(?*std.StringHashMap(void), keys.len);
+        defer alloc.free(sets);
+        switch (collectSetPointers(sess, keys, sets)) {
+            .found => {},
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+
+        var result: std.ArrayList([]const u8) = .empty;
+        errdefer result.deinit(alloc);
+        switch (op) {
+            .union_ => {
+                var seen = std.StringHashMap(void).init(alloc);
+                defer seen.deinit();
+                for (sets) |maybe_set| {
+                    const set = maybe_set orelse continue;
+                    var it = set.iterator();
+                    while (it.next()) |kv| {
+                        const member = kv.key_ptr.*;
+                        const gop = try seen.getOrPut(member);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = member;
+                            try result.append(alloc, member);
+                        }
+                    }
+                }
+            },
+            .inter => {
+                var all_present = true;
+                for (sets) |maybe_set| {
+                    if (maybe_set == null) {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if (all_present) {
+                    var driver_idx: usize = 0;
+                    var driver_count: usize = @intCast(sets[0].?.count());
+                    for (sets[1..], 1..) |maybe_set, i| {
+                        const n: usize = @intCast(maybe_set.?.count());
+                        if (n < driver_count) {
+                            driver_count = n;
+                            driver_idx = i;
+                        }
+                    }
+                    if (driver_count != 0) {
+                        const driver = sets[driver_idx].?;
+                        var it = driver.iterator();
+                        while (it.next()) |kv| {
+                            const member = kv.key_ptr.*;
+                            var in_all = true;
+                            for (sets, 0..) |maybe_other, j| {
+                                if (j == driver_idx) continue;
+                                if (!maybe_other.?.contains(member)) {
+                                    in_all = false;
+                                    break;
+                                }
+                            }
+                            if (in_all) try result.append(alloc, member);
+                        }
+                    }
+                }
+            },
+            .diff => {
+                if (sets[0]) |first| {
+                    var it = first.iterator();
+                    while (it.next()) |kv| {
+                        const member = kv.key_ptr.*;
+                        var found_elsewhere = false;
+                        for (sets[1..]) |maybe_other| {
+                            const other = maybe_other orelse continue;
+                            if (other.contains(member)) {
+                                found_elsewhere = true;
+                                break;
+                            }
+                        }
+                        if (!found_elsewhere) try result.append(alloc, member);
+                    }
+                }
+            },
+        }
+        if (result.items.len == 0) {
+            result.deinit(alloc);
+            return .found;
+        }
+        out.members = try result.toOwnedSlice(alloc);
+        return .found;
+    }
+
+    /// Count members of the intersection of live sets without snapshotting.
+    /// limit == 0 means unlimited; a positive limit stops counting as soon as
+    /// it is reached. Any key holding a non-set value yields .wrong_type
+    /// (checked across all keys, even when another key is missing); otherwise
+    /// .found with out holding the count and missing keys counting as empty
+    /// sets. Read-only: key versions are not bumped.
+    pub fn setInterCard(
+        sess: *const StorageSession,
+        keys: []const []const u8,
+        limit: usize,
+        out: *usize,
+    ) ApiError!Status {
+        out.* = 0;
+        if (keys.len == 0) return .found;
+        const alloc = sess.store.alloc;
+        const sets = try alloc.alloc(?*std.StringHashMap(void), keys.len);
+        defer alloc.free(sets);
+        switch (collectSetPointers(sess, keys, sets)) {
+            .found => {},
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+        var driver_idx: usize = 0;
+        var driver_count: usize = std.math.maxInt(usize);
+        for (sets, 0..) |maybe_set, i| {
+            const set = maybe_set orelse return .found;
+            const n: usize = @intCast(set.count());
+            if (n < driver_count) {
+                driver_count = n;
+                driver_idx = i;
+            }
+        }
+        if (driver_count == 0) return .found;
+        const driver = sets[driver_idx].?;
+        var count: usize = 0;
+        var it = driver.iterator();
+        while (it.next()) |kv| {
+            const member = kv.key_ptr.*;
+            var in_all = true;
+            for (sets, 0..) |maybe_other, j| {
+                if (j == driver_idx) continue;
+                if (!maybe_other.?.contains(member)) {
+                    in_all = false;
+                    break;
+                }
+            }
+            if (in_all) {
+                count += 1;
+                if (limit != 0 and count >= limit) break;
+            }
+        }
+        out.* = count;
+        return .found;
+    }
+
+    /// Replace the contents of key with members, updating an existing set in
+    /// place: desired members already present are kept (stored bytes reused),
+    /// stale members are removed, and only missing members are copied. Member
+    /// bytes are copied with the store allocator. Empty members delete any
+    /// existing key regardless of type (bumping its version) and return
+    /// .deleted, or .not_found when absent. Non-empty results always overwrite
+    /// any existing type, clear the TTL, bump the key version, and return
+    /// .updated when the key existed or .created when it did not. Allocation
+    /// failures happen before mutation so the destination is left unchanged on
+    /// OOM.
+    pub fn setReplaceMembers(
+        sess: *const StorageSession,
+        key: []const u8,
+        members: []const []const u8,
+    ) ApiError!Status {
+        const db = sess.db();
+        if (members.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const alloc = sess.store.alloc;
+        const existing = db.getEntry(key, sess.now());
+        var existing_set: ?*std.StringHashMap(void) = null;
+        if (existing) |e| {
+            switch (e.value) {
+                .set => |*s| existing_set = s,
+                else => {},
+            }
+        }
+        if (existing_set) |dst| {
+            var wanted = std.StringHashMap(void).init(alloc);
+            defer wanted.deinit();
+            try wanted.ensureTotalCapacity(@intCast(members.len));
+            for (members) |member| {
+                const gop = wanted.getOrPutAssumeCapacity(member);
+                if (!gop.found_existing) gop.key_ptr.* = member;
+            }
+            var stale: std.ArrayList([]const u8) = .empty;
+            defer stale.deinit(alloc);
+            {
+                var it = dst.iterator();
+                while (it.next()) |kv| {
+                    if (!wanted.contains(kv.key_ptr.*)) try stale.append(alloc, kv.key_ptr.*);
+                }
+            }
+            var copies: std.ArrayList([]u8) = .empty;
+            var committed = false;
+            defer {
+                if (!committed) {
+                    for (copies.items) |copy| alloc.free(copy);
+                }
+                copies.deinit(alloc);
+            }
+            {
+                var wit = wanted.keyIterator();
+                while (wit.next()) |member_ptr| {
+                    if (dst.contains(member_ptr.*)) continue;
+                    const copy = try alloc.dupe(u8, member_ptr.*);
+                    errdefer alloc.free(copy);
+                    try copies.append(alloc, copy);
+                }
+            }
+            // Reserve capacity so the mutation below cannot fail.
+            try dst.ensureTotalCapacity(@intCast(wanted.count()));
+            for (stale.items) |member| {
+                if (dst.fetchRemove(member)) |kv| alloc.free(kv.key);
+            }
+            for (copies.items) |copy| {
+                const gop = dst.getOrPutAssumeCapacity(copy);
+                if (gop.found_existing) {
+                    alloc.free(copy);
+                } else {
+                    gop.key_ptr.* = copy;
+                    gop.value_ptr.* = {};
+                }
+            }
+            committed = true;
+            if (existing) |e| e.expire_at = null;
+            db.bumpVersion(key);
+            return .updated;
+        }
+        const existed = existing != null;
+        var set = std.StringHashMap(void).init(alloc);
+        errdefer {
+            var it = set.iterator();
+            while (it.next()) |e| alloc.free(e.key_ptr.*);
+            set.deinit();
+        }
+        try set.ensureTotalCapacity(@intCast(members.len));
+        for (members) |member| _ = try store_mod.setAdd(alloc, &set, member);
+        try db.putEntry(key, .{ .value = .{ .set = set }, .expire_at = null });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
+
     /// Clone a hash into caller-owned memory, sorted by field for deterministic
     /// iteration. Slices are allocated with alloc and freed by
     /// HashOutput.deinit. Returns .not_found or .wrong_type with out empty.
@@ -1867,6 +2127,36 @@ fn pushListItems(
         list.appendSliceAssumeCapacity(copies);
     }
     alloc.free(copies);
+}
+
+/// Resolve the sets backing keys in two phases. The first pass calls getEntry
+/// for every key, validating types and performing any lazy expiration deletion;
+/// the second pass records pointers knowing no shard entry can be purged while
+/// later keys are visited. Returns .wrong_type when any key holds a non-set
+/// value (even if an earlier key was missing); missing keys leave null slots.
+fn collectSetPointers(
+    sess: *const StorageSession,
+    keys: []const []const u8,
+    out_sets: []?*std.StringHashMap(void),
+) Status {
+    for (keys) |key| {
+        const e = sess.db().getEntry(key, sess.now()) orelse continue;
+        switch (e.value) {
+            .set => {},
+            else => return .wrong_type,
+        }
+    }
+    for (keys, 0..) |key, i| {
+        const e = sess.db().getEntry(key, sess.now()) orelse {
+            out_sets[i] = null;
+            continue;
+        };
+        out_sets[i] = switch (e.value) {
+            .set => |*s| s,
+            else => unreachable,
+        };
+    }
+    return .found;
 }
 
 /// Deterministic SplitMix64 step used for SPOP selection. The caller seeds it
