@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const server = @import("server.zig");
-const store = @import("store.zig");
 const resp = @import("resp.zig");
 const util = @import("util.zig");
 const storage_session = @import("storage/session/storage_session.zig");
@@ -29,6 +28,10 @@ pub const SetUpsert = garnet_api.SetUpsert;
 pub const HashEntry = garnet_api.HashEntry;
 pub const HashOutput = garnet_api.HashOutput;
 pub const HashUpsert = garnet_api.HashUpsert;
+pub const HashSetStatus = garnet_api.HashSetStatus;
+pub const HashSetOutcome = garnet_api.HashSetOutcome;
+pub const HashDeleteStatus = garnet_api.HashDeleteStatus;
+pub const HashDeleteOutcome = garnet_api.HashDeleteOutcome;
 pub const DbStats = garnet_api.DbStats;
 pub const Status = garnet_api.Status;
 
@@ -52,10 +55,6 @@ pub fn syntaxErr(out: *Out) !void {
 
 pub fn eqi(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
-}
-
-pub fn dbOf(srv: *Server, c: *Client) *store.Database {
-    return srv.store.db(c.db);
 }
 
 /// Build a storage session for the client's currently selected database.

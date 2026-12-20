@@ -13,7 +13,9 @@ const CommandId = specs.CommandId;
 const ReadOutcome = enum { found, missing, wrong_type };
 
 /// Snapshot a hash through GarnetApi. On .found the caller owns out and must
-/// release it with out.deinit(allocator).
+/// release it with out.deinit(allocator). Whole-value commands (HGETALL,
+/// HKEYS, HVALS, HRANDFIELD, HSCAN) use this; single-field reads and writes
+/// use the incremental API so they stay O(1) per field.
 fn readHash(
     sess: *const c.StorageSession,
     alloc: c.Allocator,
@@ -26,56 +28,6 @@ fn readHash(
         .wrong_type => return .wrong_type,
         else => unreachable,
     }
-}
-
-/// Binary search for a field in a readHash snapshot (sorted by field).
-fn findField(entries: []const c.HashEntry, field: []const u8) ?usize {
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        switch (std.mem.order(u8, entries[mid].field, field)) {
-            .eq => return mid,
-            .lt => lo = mid + 1,
-            .gt => hi = mid,
-        }
-    }
-    return null;
-}
-
-fn hashEntryLess(_: void, a: c.HashEntry, b: c.HashEntry) bool {
-    return std.mem.order(u8, a.field, b.field) == .lt;
-}
-
-/// Write a full hash snapshot back through GarnetApi. Empty entries delete the
-/// key. New keys get no TTL; existing keys keep their original expiry.
-fn writeHash(
-    sess: *const c.StorageSession,
-    key: []const u8,
-    existed: bool,
-    expire_at_ms: ?i64,
-    entries: []const c.HashEntry,
-) !void {
-    _ = try c.GarnetApi.upsertHash(sess, key, .{
-        .entries = entries,
-        .expire_at_ms = if (existed) expire_at_ms else null,
-        .overwrite = false,
-    });
-}
-
-/// Copy a snapshot into a borrowed-slice work list for mutation. Extra
-/// capacity avoids reallocation while adding fields. Slices stay owned by the
-/// snapshot, arguments, or caller-owned buffers.
-fn snapshotWork(
-    alloc: c.Allocator,
-    entries: []const c.HashEntry,
-    extra: usize,
-) !std.ArrayList(c.HashEntry) {
-    var work: std.ArrayList(c.HashEntry) = .empty;
-    errdefer work.deinit(alloc);
-    try work.ensureTotalCapacity(alloc, entries.len + extra);
-    for (entries) |e| work.appendAssumeCapacity(e);
-    return work;
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
@@ -91,110 +43,80 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             }
             const key = args[1];
-            var hout = c.HashOutput{};
-            var existed = false;
-            switch (try readHash(&sess, temp, key, &hout)) {
-                .missing => {},
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => existed = true,
-            }
-            defer hout.deinit(temp);
-
             const pairs = (args.len - 2) / 2;
-            var work = try snapshotWork(temp, hout.entries, pairs);
-            defer work.deinit(temp);
-            var index = std.StringHashMap(usize).init(temp);
-            defer index.deinit();
-            for (work.items, 0..) |e, idx| try index.put(e.field, idx);
-
-            var added: i64 = 0;
+            const entries = try temp.alloc(c.HashEntry, pairs);
             var i: usize = 2;
-            while (i < args.len) : (i += 2) {
-                const field = args[i];
-                const value = args[i + 1];
-                const gop = try index.getOrPut(field);
-                if (gop.found_existing) {
-                    work.items[gop.value_ptr.*].value = value;
-                } else {
-                    gop.key_ptr.* = field;
-                    gop.value_ptr.* = work.items.len;
-                    work.appendAssumeCapacity(.{ .field = field, .value = value });
-                    added += 1;
-                }
+            for (entries) |*entry| {
+                entry.* = .{ .field = args[i], .value = args[i + 1] };
+                i += 2;
             }
-            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
-            if (id == .HMSET) try out.ok() else try out.int(added);
+            const outcome = try c.GarnetApi.hashSetFields(&sess, key, entries);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
+            }
+            if (id == .HMSET) try out.ok() else try out.int(@intCast(outcome.added));
             return true;
         },
 
         .HSETNX => {
             const key = args[1];
             const field = args[2];
-            const value = args[3];
-            var hout = c.HashOutput{};
-            var existed = false;
-            switch (try readHash(&sess, temp, key, &hout)) {
-                .missing => {},
+            var current: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, key, field, &current)) {
+                .found => if (current != null) {
+                    try out.int(0);
+                    return true;
+                },
+                .not_found => {},
                 .wrong_type => {
                     try c.wrongType(out);
                     return true;
                 },
-                .found => existed = true,
+                else => unreachable,
             }
-            defer hout.deinit(temp);
-
-            if (findField(hout.entries, field) != null) {
-                try out.int(0);
+            const entries = [_]c.HashEntry{.{ .field = field, .value = args[3] }};
+            if ((try c.GarnetApi.hashSetFields(&sess, key, &entries)).status == .wrong_type) {
+                try c.wrongType(out);
                 return true;
             }
-            var work = try snapshotWork(temp, hout.entries, 1);
-            defer work.deinit(temp);
-            work.appendAssumeCapacity(.{ .field = field, .value = value });
-            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.int(1);
             return true;
         },
 
         .HGET => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.nil(),
-                .wrong_type => try c.wrongType(out),
+            var value: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, args[1], args[2], &value)) {
                 .found => {
-                    defer hout.deinit(temp);
-                    if (findField(hout.entries, args[2])) |idx| {
-                        try out.bulk(hout.entries[idx].value);
-                    } else {
-                        try out.nil();
-                    }
+                    if (value) |v| try out.bulk(v) else try out.nil();
                 },
+                .not_found => try out.nil(),
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
             }
             return true;
         },
 
         .HMGET => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => {
-                    try out.arrayLen(args.len - 2);
-                    var i: usize = 2;
-                    while (i < args.len) : (i += 1) try out.nil();
+            const count = args.len - 2;
+            switch (c.GarnetApi.valueType(&sess, args[1])) {
+                .none => {
+                    try out.arrayLen(count);
+                    for (args[2..]) |_| try out.nil();
                 },
-                .wrong_type => try c.wrongType(out),
-                .found => {
-                    defer hout.deinit(temp);
-                    try out.arrayLen(args.len - 2);
-                    for (args[2..]) |f| {
-                        if (findField(hout.entries, f)) |idx| {
-                            try out.bulk(hout.entries[idx].value);
-                        } else {
-                            try out.nil();
+                .hash => {
+                    try out.arrayLen(count);
+                    for (args[2..]) |field| {
+                        var value: ?[]const u8 = null;
+                        switch (c.GarnetApi.hashField(&sess, args[1], field, &value)) {
+                            .found => {
+                                if (value) |v| try out.bulk(v) else try out.nil();
+                            },
+                            else => try out.nil(),
                         }
                     }
                 },
+                else => try c.wrongType(out),
             }
             return true;
         },
@@ -218,40 +140,12 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
 
         .HDEL => {
             const key = args[1];
-            var hout = c.HashOutput{};
-            var existed = false;
-            switch (try readHash(&sess, temp, key, &hout)) {
-                .missing => {
-                    try out.int(0);
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => existed = true,
+            const outcome = c.GarnetApi.hashDeleteFields(&sess, key, args[2..]);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
             }
-            defer hout.deinit(temp);
-
-            var requested = std.StringHashMap(void).init(temp);
-            defer requested.deinit();
-            for (args[2..]) |field| try requested.put(field, {});
-
-            var remaining: std.ArrayList(c.HashEntry) = .empty;
-            defer remaining.deinit(temp);
-            try remaining.ensureTotalCapacity(temp, hout.entries.len);
-            var removed: i64 = 0;
-            for (hout.entries) |e| {
-                if (requested.contains(e.field)) {
-                    removed += 1;
-                } else {
-                    remaining.appendAssumeCapacity(e);
-                }
-            }
-            if (removed > 0) {
-                try writeHash(&sess, key, existed, hout.expire_at_ms, remaining.items);
-            }
-            try out.int(removed);
+            try out.int(@intCast(outcome.removed));
             return true;
         },
 
@@ -273,44 +167,34 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .HLEN => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.int(0),
+            var count: usize = 0;
+            switch (c.GarnetApi.hashLen(&sess, args[1], &count)) {
+                .found => try out.int(@intCast(count)),
+                .not_found => try out.int(0),
                 .wrong_type => try c.wrongType(out),
-                .found => {
-                    defer hout.deinit(temp);
-                    try out.int(@intCast(hout.entries.len));
-                },
+                else => unreachable,
             }
             return true;
         },
 
         .HEXISTS => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.int(0),
+            var value: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, args[1], args[2], &value)) {
+                .found => try out.int(if (value != null) 1 else 0),
+                .not_found => try out.int(0),
                 .wrong_type => try c.wrongType(out),
-                .found => {
-                    defer hout.deinit(temp);
-                    try out.int(if (findField(hout.entries, args[2]) != null) 1 else 0);
-                },
+                else => unreachable,
             }
             return true;
         },
 
         .HSTRLEN => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.int(0),
+            var value: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, args[1], args[2], &value)) {
+                .found => try out.int(@intCast(if (value) |v| v.len else 0)),
+                .not_found => try out.int(0),
                 .wrong_type => try c.wrongType(out),
-                .found => {
-                    defer hout.deinit(temp);
-                    if (findField(hout.entries, args[2])) |idx| {
-                        try out.int(@intCast(hout.entries[idx].value.len));
-                    } else {
-                        try out.int(0);
-                    }
-                },
+                else => unreachable,
             }
             return true;
         },
@@ -322,22 +206,18 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             };
             const key = args[1];
             const field = args[2];
-            var hout = c.HashOutput{};
-            var existed = false;
-            switch (try readHash(&sess, temp, key, &hout)) {
-                .missing => {},
+            var current: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, key, field, &current)) {
+                .found, .not_found => {},
                 .wrong_type => {
                     try c.wrongType(out);
                     return true;
                 },
-                .found => existed = true,
+                else => unreachable,
             }
-            defer hout.deinit(temp);
-
-            const field_idx = findField(hout.entries, field);
             var cur: i64 = 0;
-            if (field_idx) |idx| {
-                cur = util.parseInt(hout.entries[idx].value) catch {
+            if (current) |raw| {
+                cur = util.parseInt(raw) catch {
                     try out.err("ERR hash value is not an integer");
                     return true;
                 };
@@ -348,15 +228,11 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             };
             var buf: [32]u8 = undefined;
             const s = std.fmt.bufPrint(&buf, "{d}", .{next}) catch unreachable;
-
-            var work = try snapshotWork(temp, hout.entries, 1);
-            defer work.deinit(temp);
-            if (field_idx) |idx| {
-                work.items[idx].value = s;
-            } else {
-                work.appendAssumeCapacity(.{ .field = field, .value = s });
+            const entries = [_]c.HashEntry{.{ .field = field, .value = s }};
+            if ((try c.GarnetApi.hashSetFields(&sess, key, &entries)).status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
             }
-            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.int(next);
             return true;
         },
@@ -372,22 +248,18 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             const key = args[1];
             const field = args[2];
-            var hout = c.HashOutput{};
-            var existed = false;
-            switch (try readHash(&sess, temp, key, &hout)) {
-                .missing => {},
+            var current: ?[]const u8 = null;
+            switch (c.GarnetApi.hashField(&sess, key, field, &current)) {
+                .found, .not_found => {},
                 .wrong_type => {
                     try c.wrongType(out);
                     return true;
                 },
-                .found => existed = true,
+                else => unreachable,
             }
-            defer hout.deinit(temp);
-
-            const field_idx = findField(hout.entries, field);
             var cur: f64 = 0;
-            if (field_idx) |idx| {
-                cur = util.parseFloat(hout.entries[idx].value) catch {
+            if (current) |raw| {
+                cur = util.parseFloat(raw) catch {
                     try out.err("ERR hash value is not a float");
                     return true;
                 };
@@ -399,15 +271,11 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             var buf: [64]u8 = undefined;
             const s = util.formatFloat(&buf, next);
-
-            var work = try snapshotWork(temp, hout.entries, 1);
-            defer work.deinit(temp);
-            if (field_idx) |idx| {
-                work.items[idx].value = s;
-            } else {
-                work.appendAssumeCapacity(.{ .field = field, .value = s });
+            const entries = [_]c.HashEntry{.{ .field = field, .value = s }};
+            if ((try c.GarnetApi.hashSetFields(&sess, key, &entries)).status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
             }
-            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.bulk(s);
             return true;
         },
@@ -523,7 +391,6 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 }
                 try matches.append(temp, e);
             }
-            std.mem.sort(c.HashEntry, matches.items, {}, hashEntryLess);
             const start: usize = @intCast(cursor);
             if (start >= matches.items.len) {
                 try out.arrayLen(2);

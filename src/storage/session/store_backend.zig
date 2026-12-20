@@ -26,6 +26,8 @@ const SetUpsert = api_types.SetUpsert;
 const HashEntry = api_types.HashEntry;
 const HashOutput = api_types.HashOutput;
 const HashUpsert = api_types.HashUpsert;
+const HashSetOutcome = api_types.HashSetOutcome;
+const HashDeleteOutcome = api_types.HashDeleteOutcome;
 const DbStats = api_types.DbStats;
 
 pub const StoreBackend = struct {
@@ -609,7 +611,156 @@ pub const StoreBackend = struct {
         db.bumpVersion(key);
         return if (existed) .updated else .created;
     }
+
+    /// Look up a single hash field without cloning the hash. On .found
+    /// out.* points at the stored value or null when the field is absent.
+    /// The slice stays valid only while the caller holds the key shard lock
+    /// and does not mutate the hash.
+    pub fn hashField(
+        sess: *const StorageSession,
+        key: []const u8,
+        field: []const u8,
+        out: *?[]const u8,
+    ) Status {
+        out.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .hash => |*h| {
+                out.* = h.get(field);
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Field count of a live hash. Sets out to 0 for missing keys and wrong
+    /// types.
+    pub fn hashLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+        out.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .hash => |*h| {
+                out.* = h.count();
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Insert or update hash fields in place. Only changed fields are copied;
+    /// untouched entries stay where they are. An existing hash keeps its TTL
+    /// and its key version is bumped only when a stored value actually
+    /// changed. A missing key is created with no TTL (bumping the version)
+    /// when entries is non-empty.
+    pub fn hashSetFields(
+        sess: *const StorageSession,
+        key: []const u8,
+        entries: []const HashEntry,
+    ) ApiError!HashSetOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        if (db.getEntry(key, sess.now())) |e| {
+            switch (e.value) {
+                .hash => |*h| {
+                    const applied = try hashApplyFields(alloc, h, entries);
+                    if (applied.changed) db.bumpVersion(key);
+                    return .{
+                        .status = if (applied.changed) .updated else .unchanged,
+                        .added = applied.added,
+                    };
+                },
+                else => return .{ .status = .wrong_type },
+            }
+        }
+        if (entries.len == 0) return .{ .status = .unchanged };
+        var hash = std.StringHashMap([]u8).init(alloc);
+        errdefer {
+            var it = hash.iterator();
+            while (it.next()) |kv| {
+                alloc.free(kv.key_ptr.*);
+                alloc.free(kv.value_ptr.*);
+            }
+            hash.deinit();
+        }
+        const applied = try hashApplyFields(alloc, &hash, entries);
+        try db.putEntry(key, .{ .value = .{ .hash = hash }, .expire_at = null });
+        db.bumpVersion(key);
+        return .{ .status = .created, .added = applied.added };
+    }
+
+    /// Remove fields from a hash in place, freeing their storage. Returns
+    /// .not_found for a missing key, .wrong_type for another type, .unchanged
+    /// when no field matched, .updated when some fields remain, and .deleted
+    /// when the last field was removed (the key is removed and its version
+    /// bumped).
+    pub fn hashDeleteFields(
+        sess: *const StorageSession,
+        key: []const u8,
+        fields: []const []const u8,
+    ) HashDeleteOutcome {
+        const db = sess.db();
+        const e = db.getEntry(key, sess.now()) orelse return .{ .status = .not_found };
+        const h = switch (e.value) {
+            .hash => |*map| map,
+            else => return .{ .status = .wrong_type },
+        };
+        const alloc = sess.store.alloc;
+        var removed: usize = 0;
+        for (fields) |field| {
+            if (h.fetchRemove(field)) |kv| {
+                alloc.free(kv.key);
+                alloc.free(kv.value);
+                removed += 1;
+            }
+        }
+        if (removed == 0) return .{ .status = .unchanged };
+        if (h.count() == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            return .{ .status = .deleted, .removed = removed };
+        }
+        db.bumpVersion(key);
+        return .{ .status = .updated, .removed = removed };
+    }
 };
+
+const HashApplyResult = struct {
+    added: usize = 0,
+    changed: bool = false,
+};
+
+/// Apply field updates directly to an owned hash map. Each update allocates
+/// its replacement before freeing the previous value so a failed allocation
+/// never leaves a dangling slot. Returns the number of new fields and whether
+/// any stored value changed.
+fn hashApplyFields(
+    alloc: std.mem.Allocator,
+    h: *std.StringHashMap([]u8),
+    entries: []const HashEntry,
+) ApiError!HashApplyResult {
+    var result: HashApplyResult = .{};
+    for (entries) |entry| {
+        if (h.getPtr(entry.field)) |slot| {
+            if (std.mem.eql(u8, slot.*, entry.value)) continue;
+            const copy = try alloc.dupe(u8, entry.value);
+            alloc.free(slot.*);
+            slot.* = copy;
+            result.changed = true;
+            continue;
+        }
+        const key_copy = try alloc.dupe(u8, entry.field);
+        errdefer alloc.free(key_copy);
+        const value_copy = try alloc.dupe(u8, entry.value);
+        errdefer alloc.free(value_copy);
+        const gop = try h.getOrPut(key_copy);
+        std.debug.assert(!gop.found_existing);
+        gop.key_ptr.* = key_copy;
+        gop.value_ptr.* = value_copy;
+        result.added += 1;
+        result.changed = true;
+    }
+    return result;
+}
 
 fn lessKey(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;

@@ -32,6 +32,10 @@ pub const SetUpsert = api_types.SetUpsert;
 pub const HashEntry = api_types.HashEntry;
 pub const HashOutput = api_types.HashOutput;
 pub const HashUpsert = api_types.HashUpsert;
+pub const HashSetStatus = api_types.HashSetStatus;
+pub const HashSetOutcome = api_types.HashSetOutcome;
+pub const HashDeleteStatus = api_types.HashDeleteStatus;
+pub const HashDeleteOutcome = api_types.HashDeleteOutcome;
 pub const DbStats = api_types.DbStats;
 
 pub fn GarnetApi(comptime Backend: type) type {
@@ -227,6 +231,49 @@ pub fn GarnetApi(comptime Backend: type) type {
             input: HashUpsert,
         ) ApiError!Status {
             return Backend.upsertHash(sess, key, input);
+        }
+
+        /// Look up one hash field without cloning the whole hash. On .found
+        /// out.* borrows the stored value (null when the field is absent) and
+        /// stays valid only while the caller holds the key shard lock without
+        /// mutating the hash. Returns .not_found or .wrong_type with out null.
+        pub fn hashField(
+            sess: *const StorageSession,
+            key: []const u8,
+            field: []const u8,
+            out: *?[]const u8,
+        ) Status {
+            return Backend.hashField(sess, key, field, out);
+        }
+
+        /// Field count of a live hash. out is zeroed for missing keys and
+        /// wrong types.
+        pub fn hashLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+            return Backend.hashLen(sess, key, out);
+        }
+
+        /// Insert or update hash fields in place without cloning untouched
+        /// entries. The backend copies only changed field/value bytes and
+        /// preserves any existing TTL. Returns the number of new fields and
+        /// whether the key was created, updated, unchanged or held another
+        /// type.
+        pub fn hashSetFields(
+            sess: *const StorageSession,
+            key: []const u8,
+            entries: []const HashEntry,
+        ) ApiError!HashSetOutcome {
+            return Backend.hashSetFields(sess, key, entries);
+        }
+
+        /// Remove fields from a hash in place. Deletes the key when the last
+        /// field is removed and reports the removed count and resulting
+        /// status.
+        pub fn hashDeleteFields(
+            sess: *const StorageSession,
+            key: []const u8,
+            fields: []const []const u8,
+        ) HashDeleteOutcome {
+            return Backend.hashDeleteFields(sess, key, fields);
         }
     };
 }
@@ -916,4 +963,107 @@ test "garnet api keyspace control and stats" {
     Default.flushAll(&sess0);
     try std.testing.expectEqual(@as(usize, 0), Default.liveCount(&sess0));
     try std.testing.expectEqual(@as(usize, 0), Default.liveCount(&sess3));
+}
+
+test "garnet api incremental hash writes preserve ttl and versions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("ih:key");
+    g.addKey("ih:str");
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var value: ?[]const u8 = null;
+    var len: usize = 0;
+
+    // Missing key: both lookups report .not_found and zero the outputs.
+    try std.testing.expectEqual(Status.not_found, Default.hashField(&sess, "ih:key", "a", &value));
+    try std.testing.expectEqual(@as(?[]const u8, null), value);
+    try std.testing.expectEqual(Status.not_found, Default.hashLen(&sess, "ih:key", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+
+    // Creating with duplicate fields counts distinct additions once and
+    // keeps the last value; the key is created and bumped once.
+    const seed = [_]HashEntry{
+        .{ .field = "a", .value = "1" },
+        .{ .field = "b", .value = "2" },
+        .{ .field = "a", .value = "3" },
+    };
+    const v0 = Default.watchVersion(&sess, "ih:key");
+    const created = try Default.hashSetFields(&sess, "ih:key", &seed);
+    try std.testing.expectEqual(HashSetStatus.created, created.status);
+    try std.testing.expectEqual(@as(usize, 2), created.added);
+    try std.testing.expect(Default.watchVersion(&sess, "ih:key") != v0);
+    try std.testing.expectEqual(Status.found, Default.hashLen(&sess, "ih:key", &len));
+    try std.testing.expectEqual(@as(usize, 2), len);
+    try std.testing.expectEqual(Status.found, Default.hashField(&sess, "ih:key", "a", &value));
+    try std.testing.expectEqualStrings("3", value.?);
+
+    // Setting identical values reports .unchanged without bumping version.
+    const v1 = Default.watchVersion(&sess, "ih:key");
+    const same_entries = [_]HashEntry{
+        .{ .field = "a", .value = "3" },
+        .{ .field = "b", .value = "2" },
+    };
+    const same = try Default.hashSetFields(&sess, "ih:key", &same_entries);
+    try std.testing.expectEqual(HashSetStatus.unchanged, same.status);
+    try std.testing.expectEqual(@as(usize, 0), same.added);
+    try std.testing.expectEqual(v1, Default.watchVersion(&sess, "ih:key"));
+
+    // Mixed update/add flips one value and adds one field, bumping version.
+    const mix = [_]HashEntry{
+        .{ .field = "a", .value = "9" },
+        .{ .field = "c", .value = "4" },
+    };
+    const updated = try Default.hashSetFields(&sess, "ih:key", &mix);
+    try std.testing.expectEqual(HashSetStatus.updated, updated.status);
+    try std.testing.expectEqual(@as(usize, 1), updated.added);
+    try std.testing.expect(Default.watchVersion(&sess, "ih:key") != v1);
+    try std.testing.expectEqual(Status.found, Default.hashLen(&sess, "ih:key", &len));
+    try std.testing.expectEqual(@as(usize, 3), len);
+
+    // An existing TTL survives incremental writes.
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "ih:key", 5000));
+    const exp = [_]HashEntry{.{ .field = "d", .value = "5" }};
+    try std.testing.expectEqual(HashSetStatus.updated, (try Default.hashSetFields(&sess, "ih:key", &exp)).status);
+    var hout = HashOutput{};
+    try std.testing.expectEqual(Status.found, try Default.readHash(&sess, alloc, "ih:key", &hout));
+    try std.testing.expectEqual(@as(?i64, 5000), hout.expire_at_ms);
+    hout.deinit(alloc);
+
+    // A non-hash key refuses writes and deletes without being modified.
+    _ = try Default.upsertString(&sess, "ih:str", .{ .value = "text" });
+    try std.testing.expectEqual(HashSetStatus.wrong_type, (try Default.hashSetFields(&sess, "ih:str", &seed)).status);
+    try std.testing.expectEqual(Status.wrong_type, Default.hashField(&sess, "ih:str", "a", &value));
+    try std.testing.expectEqual(Status.wrong_type, Default.hashLen(&sess, "ih:str", &len));
+    try std.testing.expectEqual(HashDeleteStatus.wrong_type, Default.hashDeleteFields(&sess, "ih:str", &.{"a"}).status);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "ih:str"));
+
+    // Deleting missing fields leaves the hash and version untouched.
+    const v2 = Default.watchVersion(&sess, "ih:key");
+    const none = Default.hashDeleteFields(&sess, "ih:key", &.{"zzz"});
+    try std.testing.expectEqual(HashDeleteStatus.unchanged, none.status);
+    try std.testing.expectEqual(@as(usize, 0), none.removed);
+    try std.testing.expectEqual(v2, Default.watchVersion(&sess, "ih:key"));
+
+    // Deleting a subset reports duplicates once and bumps the version.
+    const v3 = Default.watchVersion(&sess, "ih:key");
+    const partial = Default.hashDeleteFields(&sess, "ih:key", &.{ "a", "a", "missing" });
+    try std.testing.expectEqual(HashDeleteStatus.updated, partial.status);
+    try std.testing.expectEqual(@as(usize, 1), partial.removed);
+    try std.testing.expect(Default.watchVersion(&sess, "ih:key") != v3);
+    try std.testing.expectEqual(Status.found, Default.hashField(&sess, "ih:key", "a", &value));
+    try std.testing.expectEqual(@as(?[]const u8, null), value);
+
+    // Deleting the last fields removes the key entirely.
+    const rest = Default.hashDeleteFields(&sess, "ih:key", &.{ "b", "c", "d" });
+    try std.testing.expectEqual(HashDeleteStatus.deleted, rest.status);
+    try std.testing.expectEqual(@as(usize, 3), rest.removed);
+    try std.testing.expect(!Default.exists(&sess, "ih:key"));
+    try std.testing.expectEqual(HashDeleteStatus.not_found, Default.hashDeleteFields(&sess, "ih:key", &.{"b"}).status);
 }

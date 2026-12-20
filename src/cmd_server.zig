@@ -157,6 +157,7 @@ fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
     if (c.eqi(key, "slowlog-log-slower-than")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getSlowlogLogSlowerThan()});
     if (c.eqi(key, "slowlog-max-len")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getSlowlogMaxLen()});
     if (c.eqi(key, "latency-monitor-threshold")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getLatencyMonitorThreshold()});
+    if (c.eqi(key, "latency-tracking")) return try alloc.dupe(u8, if (srv.getLatencyTracking()) "yes" else "no");
     return null;
 }
 
@@ -422,7 +423,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     for (pairs.items) |p| srv.gpa.free(p.value);
                     pairs.deinit(srv.gpa);
                 }
-                const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync", "slowlog-log-slower-than", "slowlog-max-len", "latency-monitor-threshold" };
+                const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync", "slowlog-log-slower-than", "slowlog-max-len", "latency-monitor-threshold", "latency-tracking" };
                 for (all_keys) |k| {
                     var matched = false;
                     for (patterns) |p| {
@@ -486,6 +487,18 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     try out.ok();
                     return true;
                 }
+                if (c.eqi(param, "latency-tracking")) {
+                    if (c.eqi(value, "yes") or c.eqi(value, "1") or c.eqi(value, "true")) {
+                        srv.setLatencyTracking(true);
+                    } else if (c.eqi(value, "no") or c.eqi(value, "0") or c.eqi(value, "false")) {
+                        srv.setLatencyTracking(false);
+                    } else {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}'", .{ value, param });
+                        return true;
+                    }
+                    try out.ok();
+                    return true;
+                }
                 if (c.eqi(param, "maxmemory") or c.eqi(param, "timeout") or c.eqi(param, "save") or c.eqi(param, "appendfsync") or c.eqi(param, "maxmemory-policy")) {
                     try out.ok();
                     return true;
@@ -502,6 +515,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 srv.network_input_bytes.store(0, .monotonic);
                 srv.network_output_bytes.store(0, .monotonic);
                 srv.slow_client_disconnects.store(0, .monotonic);
+                srv.clearLatencyHistogram();
                 try out.ok();
                 return true;
             }
@@ -757,6 +771,10 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
 
         .LATENCY => {
             const sub = args[1];
+            if (c.eqi(sub, "HISTOGRAM")) {
+                try srv.writeLatencyHistogram(out, args[2..]);
+                return true;
+            }
             if (c.eqi(sub, "LATEST") and args.len == 2) {
                 srv.latency_mu.lockUncancelable(srv.io);
                 defer srv.latency_mu.unlock(srv.io);
@@ -786,29 +804,16 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             }
             if (c.eqi(sub, "RESET")) {
-                srv.latency_mu.lockUncancelable(srv.io);
-                defer srv.latency_mu.unlock(srv.io);
-                var reset_count: i64 = 0;
-                if (args.len == 2) {
-                    var it = srv.latency_events.iterator();
-                    while (it.next()) |e| {
-                        srv.freeLatencyEvent(e.value_ptr.*);
-                        reset_count += 1;
-                    }
-                    srv.latency_events.clearRetainingCapacity();
-                } else {
-                    for (args[2..]) |name| {
-                        if (srv.latency_events.fetchRemove(name)) |kv| {
-                            srv.freeLatencyEvent(kv.value);
-                            reset_count += 1;
-                        }
-                    }
-                }
+                const reset_count = if (args.len == 2)
+                    srv.latencyClear()
+                else
+                    srv.latencyClearNames(args[2..]);
                 try out.int(reset_count);
                 return true;
             }
             if (c.eqi(sub, "HELP") and args.len == 2) {
                 const lines = [_][]const u8{
+                    "LATENCY HISTOGRAM [command ...] -- Return a cumulative distribution of latencies in the format of a histogram",
                     "LATENCY LATEST -- Return the latest latency samples for all events",
                     "LATENCY HISTORY <event> -- Return time-latency samples for an event",
                     "LATENCY RESET [event ...] -- Reset latency data for one or all events",

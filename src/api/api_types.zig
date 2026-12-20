@@ -218,3 +218,43 @@ pub const HashUpsert = struct {
     expire_at_ms: ?i64 = null,
     overwrite: bool = false,
 };
+
+/// Outcome status of an incremental hash write (HSET/HMSET/HSETNX/HINCRBY).
+pub const HashSetStatus = enum {
+    /// A new hash key was created.
+    created,
+    /// An existing hash was modified.
+    updated,
+    /// The hash already held the requested values; nothing was written.
+    unchanged,
+    /// The key exists with a non-hash type; nothing was written.
+    wrong_type,
+};
+
+/// Incremental hash write outcome. added counts fields that did not exist
+/// before the call (the HSET return value).
+pub const HashSetOutcome = struct {
+    status: HashSetStatus = .unchanged,
+    added: usize = 0,
+};
+
+/// Outcome status of an incremental hash field delete (HDEL).
+pub const HashDeleteStatus = enum {
+    /// Every field was removed and the empty hash key was deleted.
+    deleted,
+    /// Some fields were removed; the hash still holds entries.
+    updated,
+    /// No requested field existed; the hash was left untouched.
+    unchanged,
+    /// The key does not exist.
+    not_found,
+    /// The key exists with a non-hash type.
+    wrong_type,
+};
+
+/// Incremental hash delete outcome. removed counts distinct fields that
+/// existed and were removed (the HDEL return value).
+pub const HashDeleteOutcome = struct {
+    status: HashDeleteStatus = .unchanged,
+    removed: usize = 0,
+};
