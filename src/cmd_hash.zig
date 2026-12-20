@@ -3,7 +3,6 @@
 const std = @import("std");
 const c = @import("cmd_common.zig");
 const specs = @import("specs.zig");
-const store = @import("store.zig");
 const util = @import("util.zig");
 
 const Server = c.Server;
@@ -11,26 +10,79 @@ const Client = c.Client;
 const Out = c.Out;
 const CommandId = specs.CommandId;
 
-fn createHash(db: *store.Database, key: []const u8) !*std.StringHashMap([]u8) {
-    try db.putEntry(key, .{ .value = .{ .hash = std.StringHashMap([]u8).init(db.alloc) } });
-    return &db.entryPtr(key).?.value.hash;
+const ReadOutcome = enum { found, missing, wrong_type };
+
+/// Snapshot a hash through GarnetApi. On .found the caller owns out and must
+/// release it with out.deinit(allocator).
+fn readHash(
+    sess: *const c.StorageSession,
+    alloc: c.Allocator,
+    key: []const u8,
+    out: *c.HashOutput,
+) !ReadOutcome {
+    switch (try c.GarnetApi.readHash(sess, alloc, key, out)) {
+        .found => return .found,
+        .not_found => return .missing,
+        .wrong_type => return .wrong_type,
+        else => unreachable,
+    }
 }
 
-fn maybeDeleteEmptyHash(db: *store.Database, key: []const u8, count: usize) void {
-    if (count == 0) _ = db.remove(key);
-    db.bumpVersion(key);
+/// Binary search for a field in a readHash snapshot (sorted by field).
+fn findField(entries: []const c.HashEntry, field: []const u8) ?usize {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, entries[mid].field, field)) {
+            .eq => return mid,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return null;
 }
 
-fn updateField(srv: *Server, map: *std.StringHashMap([]u8), field: []const u8, value: []const u8) !void {
-    const copy = try srv.gpa.dupe(u8, value);
-    const old = map.getPtr(field).?;
-    srv.gpa.free(old.*);
-    old.* = copy;
+fn hashEntryLess(_: void, a: c.HashEntry, b: c.HashEntry) bool {
+    return std.mem.order(u8, a.field, b.field) == .lt;
+}
+
+/// Write a full hash snapshot back through GarnetApi. Empty entries delete the
+/// key. New keys get no TTL; existing keys keep their original expiry.
+fn writeHash(
+    sess: *const c.StorageSession,
+    key: []const u8,
+    existed: bool,
+    expire_at_ms: ?i64,
+    entries: []const c.HashEntry,
+) !void {
+    _ = try c.GarnetApi.upsertHash(sess, key, .{
+        .entries = entries,
+        .expire_at_ms = if (existed) expire_at_ms else null,
+        .overwrite = false,
+    });
+}
+
+/// Copy a snapshot into a borrowed-slice work list for mutation. Extra
+/// capacity avoids reallocation while adding fields. Slices stay owned by the
+/// snapshot, arguments, or caller-owned buffers.
+fn snapshotWork(
+    alloc: c.Allocator,
+    entries: []const c.HashEntry,
+    extra: usize,
+) !std.ArrayList(c.HashEntry) {
+    var work: std.ArrayList(c.HashEntry) = .empty;
+    errdefer work.deinit(alloc);
+    try work.ensureTotalCapacity(alloc, entries.len + extra);
+    for (entries) |e| work.appendAssumeCapacity(e);
+    return work;
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
-    const db = c.dbOf(srv, cl);
-    const now = c.nowMs(srv);
+    var arena_state = std.heap.ArenaAllocator.init(srv.gpa);
+    defer arena_state.deinit();
+    const temp = arena_state.allocator();
+    var sess = c.openSession(srv, cl, c.nowMs(srv));
 
     switch (id) {
         .HSET, .HMSET => {
@@ -39,170 +91,227 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             }
             const key = args[1];
-            var map: *std.StringHashMap([]u8) = undefined;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| map = h,
-                    else => {
-                        try c.wrongType(out);
-                        return true;
-                    },
-                }
-            } else {
-                map = try createHash(db, key);
+            var hout = c.HashOutput{};
+            var existed = false;
+            switch (try readHash(&sess, temp, key, &hout)) {
+                .missing => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => existed = true,
             }
+            defer hout.deinit(temp);
+
+            const pairs = (args.len - 2) / 2;
+            var work = try snapshotWork(temp, hout.entries, pairs);
+            defer work.deinit(temp);
+            var index = std.StringHashMap(usize).init(temp);
+            defer index.deinit();
+            for (work.items, 0..) |e, idx| try index.put(e.field, idx);
+
             var added: i64 = 0;
             var i: usize = 2;
             while (i < args.len) : (i += 2) {
-                if (try store.hashSet(srv.gpa, map, args[i], args[i + 1])) added += 1;
+                const field = args[i];
+                const value = args[i + 1];
+                const gop = try index.getOrPut(field);
+                if (gop.found_existing) {
+                    work.items[gop.value_ptr.*].value = value;
+                } else {
+                    gop.key_ptr.* = field;
+                    gop.value_ptr.* = work.items.len;
+                    work.appendAssumeCapacity(.{ .field = field, .value = value });
+                    added += 1;
+                }
             }
-            db.bumpVersion(key);
+            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             if (id == .HMSET) try out.ok() else try out.int(added);
             return true;
         },
 
         .HSETNX => {
             const key = args[1];
-            var map: *std.StringHashMap([]u8) = undefined;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| map = h,
-                    else => {
-                        try c.wrongType(out);
-                        return true;
-                    },
-                }
-            } else {
-                map = try createHash(db, key);
+            const field = args[2];
+            const value = args[3];
+            var hout = c.HashOutput{};
+            var existed = false;
+            switch (try readHash(&sess, temp, key, &hout)) {
+                .missing => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => existed = true,
             }
-            if (map.contains(args[2])) {
+            defer hout.deinit(temp);
+
+            if (findField(hout.entries, field) != null) {
                 try out.int(0);
                 return true;
             }
-            _ = try store.hashSet(srv.gpa, map, args[2], args[3]);
-            db.bumpVersion(key);
+            var work = try snapshotWork(temp, hout.entries, 1);
+            defer work.deinit(temp);
+            work.appendAssumeCapacity(.{ .field = field, .value = value });
+            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.int(1);
             return true;
         },
 
         .HGET => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| {
-                        if (h.get(args[2])) |v| try out.bulk(v) else try out.nil();
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else try out.nil();
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.nil(),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    if (findField(hout.entries, args[2])) |idx| {
+                        try out.bulk(hout.entries[idx].value);
+                    } else {
+                        try out.nil();
+                    }
+                },
+            }
             return true;
         },
 
         .HMGET => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| {
-                        try out.arrayLen(args.len - 2);
-                        for (args[2..]) |f| {
-                            if (h.get(f)) |v| try out.bulk(v) else try out.nil();
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => {
+                    try out.arrayLen(args.len - 2);
+                    var i: usize = 2;
+                    while (i < args.len) : (i += 1) try out.nil();
+                },
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    try out.arrayLen(args.len - 2);
+                    for (args[2..]) |f| {
+                        if (findField(hout.entries, f)) |idx| {
+                            try out.bulk(hout.entries[idx].value);
+                        } else {
+                            try out.nil();
                         }
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else {
-                try out.arrayLen(args.len - 2);
-                var i: usize = 2;
-                while (i < args.len) : (i += 1) try out.nil();
+                    }
+                },
             }
             return true;
         },
 
         .HGETALL => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| {
-                        try out.mapLen(h.count());
-                        var it = h.iterator();
-                        while (it.next()) |kv| {
-                            try out.bulk(kv.key_ptr.*);
-                            try out.bulk(kv.value_ptr.*);
-                        }
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else try out.mapLen(0);
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.mapLen(0),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    try out.mapLen(hout.entries.len);
+                    for (hout.entries) |e| {
+                        try out.bulk(e.field);
+                        try out.bulk(e.value);
+                    }
+                },
+            }
             return true;
         },
 
         .HDEL => {
             const key = args[1];
-            const e = db.getEntry(key, now) orelse {
-                try out.int(0);
-                return true;
-            };
-            switch (e.value) {
-                .hash => |*h| {
-                    var removed: i64 = 0;
-                    for (args[2..]) |field| {
-                        if (h.fetchRemove(field)) |kv| {
-                            srv.gpa.free(kv.key);
-                            srv.gpa.free(kv.value);
-                            removed += 1;
-                        }
-                    }
-                    if (removed > 0) maybeDeleteEmptyHash(db, key, h.count());
-                    try out.int(removed);
+            var hout = c.HashOutput{};
+            var existed = false;
+            switch (try readHash(&sess, temp, key, &hout)) {
+                .missing => {
+                    try out.int(0);
+                    return true;
                 },
-                else => try c.wrongType(out),
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => existed = true,
             }
+            defer hout.deinit(temp);
+
+            var requested = std.StringHashMap(void).init(temp);
+            defer requested.deinit();
+            for (args[2..]) |field| try requested.put(field, {});
+
+            var remaining: std.ArrayList(c.HashEntry) = .empty;
+            defer remaining.deinit(temp);
+            try remaining.ensureTotalCapacity(temp, hout.entries.len);
+            var removed: i64 = 0;
+            for (hout.entries) |e| {
+                if (requested.contains(e.field)) {
+                    removed += 1;
+                } else {
+                    remaining.appendAssumeCapacity(e);
+                }
+            }
+            if (removed > 0) {
+                try writeHash(&sess, key, existed, hout.expire_at_ms, remaining.items);
+            }
+            try out.int(removed);
             return true;
         },
 
         .HKEYS, .HVALS => {
             const want_keys = id == .HKEYS;
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| {
-                        try out.arrayLen(h.count());
-                        var it = h.iterator();
-                        while (it.next()) |kv| {
-                            try out.bulk(if (want_keys) kv.key_ptr.* else kv.value_ptr.*);
-                        }
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else try out.arrayLen(0);
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.arrayLen(0),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    try out.arrayLen(hout.entries.len);
+                    for (hout.entries) |e| {
+                        try out.bulk(if (want_keys) e.field else e.value);
+                    }
+                },
+            }
             return true;
         },
 
         .HLEN => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| try out.int(@intCast(h.count())),
-                    else => try c.wrongType(out),
-                }
-            } else try out.int(0);
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.int(0),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    try out.int(@intCast(hout.entries.len));
+                },
+            }
             return true;
         },
 
         .HEXISTS => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| try out.int(if (h.contains(args[2])) 1 else 0),
-                    else => try c.wrongType(out),
-                }
-            } else try out.int(0);
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.int(0),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    try out.int(if (findField(hout.entries, args[2]) != null) 1 else 0);
+                },
+            }
             return true;
         },
 
         .HSTRLEN => {
-            if (db.getEntry(args[1], now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| {
-                        if (h.get(args[2])) |v| try out.int(@intCast(v.len)) else try out.int(0);
-                    },
-                    else => try c.wrongType(out),
-                }
-            } else try out.int(0);
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => try out.int(0),
+                .wrong_type => try c.wrongType(out),
+                .found => {
+                    defer hout.deinit(temp);
+                    if (findField(hout.entries, args[2])) |idx| {
+                        try out.int(@intCast(hout.entries[idx].value.len));
+                    } else {
+                        try out.int(0);
+                    }
+                },
+            }
             return true;
         },
 
@@ -213,21 +322,22 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             };
             const key = args[1];
             const field = args[2];
-            var map: *std.StringHashMap([]u8) = undefined;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| map = h,
-                    else => {
-                        try c.wrongType(out);
-                        return true;
-                    },
-                }
-            } else {
-                map = try createHash(db, key);
+            var hout = c.HashOutput{};
+            var existed = false;
+            switch (try readHash(&sess, temp, key, &hout)) {
+                .missing => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => existed = true,
             }
+            defer hout.deinit(temp);
+
+            const field_idx = findField(hout.entries, field);
             var cur: i64 = 0;
-            if (map.get(field)) |v| {
-                cur = util.parseInt(v) catch {
+            if (field_idx) |idx| {
+                cur = util.parseInt(hout.entries[idx].value) catch {
                     try out.err("ERR hash value is not an integer");
                     return true;
                 };
@@ -238,12 +348,15 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             };
             var buf: [32]u8 = undefined;
             const s = std.fmt.bufPrint(&buf, "{d}", .{next}) catch unreachable;
-            if (map.getPtr(field) != null) {
-                try updateField(srv, map, field, s);
+
+            var work = try snapshotWork(temp, hout.entries, 1);
+            defer work.deinit(temp);
+            if (field_idx) |idx| {
+                work.items[idx].value = s;
             } else {
-                _ = try store.hashSet(srv.gpa, map, field, s);
+                work.appendAssumeCapacity(.{ .field = field, .value = s });
             }
-            db.bumpVersion(key);
+            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.int(next);
             return true;
         },
@@ -259,21 +372,22 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             const key = args[1];
             const field = args[2];
-            var map: *std.StringHashMap([]u8) = undefined;
-            if (db.getEntry(key, now)) |e| {
-                switch (e.value) {
-                    .hash => |*h| map = h,
-                    else => {
-                        try c.wrongType(out);
-                        return true;
-                    },
-                }
-            } else {
-                map = try createHash(db, key);
+            var hout = c.HashOutput{};
+            var existed = false;
+            switch (try readHash(&sess, temp, key, &hout)) {
+                .missing => {},
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => existed = true,
             }
+            defer hout.deinit(temp);
+
+            const field_idx = findField(hout.entries, field);
             var cur: f64 = 0;
-            if (map.get(field)) |v| {
-                cur = util.parseFloat(v) catch {
+            if (field_idx) |idx| {
+                cur = util.parseFloat(hout.entries[idx].value) catch {
                     try out.err("ERR hash value is not a float");
                     return true;
                 };
@@ -285,12 +399,15 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             var buf: [64]u8 = undefined;
             const s = util.formatFloat(&buf, next);
-            if (map.getPtr(field) != null) {
-                try updateField(srv, map, field, s);
+
+            var work = try snapshotWork(temp, hout.entries, 1);
+            defer work.deinit(temp);
+            if (field_idx) |idx| {
+                work.items[idx].value = s;
             } else {
-                _ = try store.hashSet(srv.gpa, map, field, s);
+                work.appendAssumeCapacity(.{ .field = field, .value = s });
             }
-            db.bumpVersion(key);
+            try writeHash(&sess, key, existed, hout.expire_at_ms, work.items);
             try out.bulk(s);
             return true;
         },
@@ -313,41 +430,47 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 };
             }
-            const e = db.getEntry(args[1], now) orelse {
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => {
+                    if (count != null) try out.arrayLen(0) else try out.nil();
+                    return true;
+                },
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => {},
+            }
+            defer hout.deinit(temp);
+
+            const entries = hout.entries;
+            if (entries.len == 0) {
                 if (count != null) try out.arrayLen(0) else try out.nil();
                 return true;
-            };
-            switch (e.value) {
-                .hash => |*h| {
-                    var items: std.ArrayList(struct { f: []const u8, v: []const u8 }) = .empty;
-                    defer items.deinit(srv.gpa);
-                    var it = h.iterator();
-                    while (it.next()) |kv| try items.append(srv.gpa, .{ .f = kv.key_ptr.*, .v = kv.value_ptr.* });
-                    if (count) |n| {
-                        if (n >= 0) {
-                            c.shuffle(srv, @TypeOf(items.items[0]), items.items);
-                            const take = @min(@as(usize, @intCast(n)), items.items.len);
-                            try out.arrayLen(if (want_values) take * 2 else take);
-                            for (items.items[0..take]) |item| {
-                                try out.bulk(item.f);
-                                if (want_values) try out.bulk(item.v);
-                            }
-                        } else {
-                            const take: usize = @intCast(-n);
-                            try out.arrayLen(if (want_values) take * 2 else take);
-                            var i: usize = 0;
-                            while (i < take) : (i += 1) {
-                                const item = items.items[c.randomBelow(srv, items.items.len)];
-                                try out.bulk(item.f);
-                                if (want_values) try out.bulk(item.v);
-                            }
-                        }
-                    } else {
-                        const item = items.items[c.randomBelow(srv, items.items.len)];
-                        try out.bulk(item.f);
+            }
+            if (count) |n| {
+                if (n >= 0) {
+                    c.shuffle(srv, c.HashEntry, entries);
+                    const take = @min(@as(usize, @intCast(n)), entries.len);
+                    try out.arrayLen(if (want_values) take * 2 else take);
+                    for (entries[0..take]) |item| {
+                        try out.bulk(item.field);
+                        if (want_values) try out.bulk(item.value);
                     }
-                },
-                else => try c.wrongType(out),
+                } else {
+                    const take: usize = @intCast(-n);
+                    try out.arrayLen(if (want_values) take * 2 else take);
+                    var i: usize = 0;
+                    while (i < take) : (i += 1) {
+                        const item = entries[c.randomBelow(srv, entries.len)];
+                        try out.bulk(item.field);
+                        if (want_values) try out.bulk(item.value);
+                    }
+                }
+            } else {
+                const item = entries[c.randomBelow(srv, entries.len)];
+                try out.bulk(item.field);
             }
             return true;
         },
@@ -376,52 +499,52 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 }
             }
-            const e = db.getEntry(args[1], now);
-            if (e == null) {
+            var hout = c.HashOutput{};
+            switch (try readHash(&sess, temp, args[1], &hout)) {
+                .missing => {
+                    try out.arrayLen(2);
+                    try out.bulk("0");
+                    try out.arrayLen(0);
+                    return true;
+                },
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return true;
+                },
+                .found => {},
+            }
+            defer hout.deinit(temp);
+
+            var matches: std.ArrayList(c.HashEntry) = .empty;
+            defer matches.deinit(temp);
+            for (hout.entries) |e| {
+                if (pattern.len != 1 or pattern[0] != '*') {
+                    if (!util.globMatch(pattern, e.field)) continue;
+                }
+                try matches.append(temp, e);
+            }
+            std.mem.sort(c.HashEntry, matches.items, {}, hashEntryLess);
+            const start: usize = @intCast(cursor);
+            if (start >= matches.items.len) {
                 try out.arrayLen(2);
                 try out.bulk("0");
                 try out.arrayLen(0);
                 return true;
             }
-            switch (e.?.value) {
-                .hash => |*h| {
-                    var fields: std.ArrayList([]const u8) = .empty;
-                    defer fields.deinit(srv.gpa);
-                    var it = h.iterator();
-                    while (it.next()) |kv| {
-                        if (pattern.len != 1 or pattern[0] != '*') {
-                            if (!util.globMatch(pattern, kv.key_ptr.*)) continue;
-                        }
-                        try fields.append(srv.gpa, kv.key_ptr.*);
-                    }
-                    std.mem.sort([]const u8, fields.items, {}, struct {
-                        fn lt(_: void, a: []const u8, b: []const u8) bool {
-                            return std.mem.order(u8, a, b) == .lt;
-                        }
-                    }.lt);
-                    const start: usize = @intCast(cursor);
-                    if (start >= fields.items.len) {
-                        try out.arrayLen(2);
-                        try out.bulk("0");
-                        try out.arrayLen(0);
-                        return true;
-                    }
-                    const end = @min(fields.items.len, start + count);
-                    const next: u64 = if (end >= fields.items.len) 0 else @intCast(end);
-                    var cbuf: [24]u8 = undefined;
-                    const cs = std.fmt.bufPrint(&cbuf, "{d}", .{next}) catch unreachable;
-                    try out.arrayLen(2);
-                    try out.bulk(cs);
-                    try out.arrayLen((end - start) * 2);
-                    for (fields.items[start..end]) |f| {
-                        try out.bulk(f);
-                        try out.bulk(h.get(f).?);
-                    }
-                },
-                else => try c.wrongType(out),
+            const end = @min(matches.items.len, start + count);
+            const next: u64 = if (end >= matches.items.len) 0 else @intCast(end);
+            var cbuf: [24]u8 = undefined;
+            const cs = std.fmt.bufPrint(&cbuf, "{d}", .{next}) catch unreachable;
+            try out.arrayLen(2);
+            try out.bulk(cs);
+            try out.arrayLen((end - start) * 2);
+            for (matches.items[start..end]) |e| {
+                try out.bulk(e.field);
+                try out.bulk(e.value);
             }
             return true;
         },
+
         else => return false,
     }
 }
