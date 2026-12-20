@@ -35,7 +35,8 @@ pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) 
     const start_len = out.buf.items.len;
     const observe = args.len > 0 and srv.observabilityEnabled();
     const started_us = if (observe) std.Io.Clock.awake.now(srv.io).toMicroseconds() else 0;
-    dispatchInner(srv, cl, args, out, false, null) catch |err| {
+    var cmd_id: ?specs.CommandId = null;
+    dispatchInner(srv, cl, args, out, false, null, &cmd_id) catch |err| {
         out.buf.shrinkRetainingCapacity(start_len);
         out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
     };
@@ -45,7 +46,7 @@ pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) 
     // already released here; the fast path only loads atomics.
     if (observe) {
         const duration_us = std.Io.Clock.awake.now(srv.io).toMicroseconds() - started_us;
-        srv.observeCommand(cl, args, duration_us);
+        srv.observeCommand(cl, cmd_id, args, duration_us);
     }
 }
 
@@ -191,6 +192,7 @@ fn dispatchInner(
     out: *Out,
     from_exec: bool,
     prelocked: ?*striped.ShardGuard,
+    cmd_out: ?*?specs.CommandId,
 ) !void {
     if (args.len == 0) return;
     const raw_cmd = args[0];
@@ -206,6 +208,7 @@ fn dispatchInner(
     const spec = resolved.spec;
     const id = resolved.id;
     const flags = resolved.flags;
+    if (cmd_out) |slot| slot.* = id;
 
     const argc: i32 = @intCast(args.len);
     const arity_ok = if (spec.arity > 0) argc == spec.arity else argc >= -spec.arity;
@@ -347,7 +350,7 @@ fn dispatchInner(
         try out.arrayLen(queue.items.len);
         for (queue.items) |q| {
             const nested_start = out.buf.items.len;
-            dispatchInner(srv, cl, q.args, out, true, &guard) catch |err| {
+            dispatchInner(srv, cl, q.args, out, true, &guard, null) catch |err| {
                 out.buf.shrinkRetainingCapacity(nested_start);
                 out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
             };

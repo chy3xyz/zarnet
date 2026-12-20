@@ -19,4 +19,6 @@ test {
     _ = @import("cmd_geo.zig");
     _ = @import("cmd_zset.zig");
     _ = @import("commands.zig");
+    _ = @import("server.zig");
+    _ = @import("observability.zig");
 }

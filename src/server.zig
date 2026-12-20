@@ -7,6 +7,8 @@ const store = @import("store.zig");
 const resp = @import("resp.zig");
 const commands = @import("commands.zig");
 const util = @import("util.zig");
+const specs = @import("specs.zig");
+const observability = @import("observability.zig");
 const memory_budget_mod = @import("common/memory_budget.zig");
 const buffer_pool_mod = @import("common/buffer_pool.zig");
 const request = @import("protocol/request.zig");
@@ -36,6 +38,8 @@ pub const Config = struct {
     slowlog_max_len: usize = 128,
     /// LATENCY monitor threshold in milliseconds; 0 disables monitoring.
     latency_monitor_threshold: i64 = 0,
+    /// Accumulate per-command latency histogram buckets when true (default).
+    latency_tracking: bool = true,
 };
 
 pub const Aof = struct {
@@ -65,10 +69,7 @@ pub const SlowlogEntry = struct {
     client_name: []u8,
 };
 
-pub const LatencySample = struct {
-    timestamp_s: i64,
-    latency_ms: i64,
-};
+pub const LatencySample = observability.LatencySample;
 
 pub const LatencyEvent = struct {
     name: []u8,
@@ -79,10 +80,16 @@ pub const LatencyEvent = struct {
 };
 
 /// Maximum samples retained per latency event (matches Redis LATENCY_TS_LEN).
-pub const latency_samples_max: usize = 160;
+pub const latency_samples_max: usize = observability.latency_samples_max;
 /// Placeholder client address reported in SLOWLOG entries; consistent with
 /// the address printed by CLIENT INFO/LIST.
 pub const slowlog_client_addr_default = "127.0.0.1:0";
+
+/// Fixed sidecar file names under Config.dir. They are independent of the AOF
+/// and never participate in AOF replay.
+pub const slowlog_state_filename = "slowlog.state";
+pub const latency_state_filename = "latency.state";
+const state_file_max_bytes: usize = 64 * 1024 * 1024;
 
 pub const Client = struct {
     srv: *Server,
@@ -169,6 +176,11 @@ pub const Server = struct {
     latency_mu: std.Io.Mutex = .init,
     latency_events: std.StringHashMap(*LatencyEvent),
     latency_monitor_threshold: std.atomic.Value(i64) = .init(0),
+    /// Per-command latency histogram: [command][stripe][bucket] atomics.
+    /// Indexed by CommandId backing value, client id modulo latency_stripes,
+    /// and observability bucket index. Lock-free on the recording path.
+    latency_tracking: std.atomic.Value(bool) = .init(true),
+    latency_histogram: []std.atomic.Value(u64),
 
     pubsub_channels: std.StringHashMap(std.ArrayList(*Client)),
     pubsub_patterns: std.StringHashMap(std.ArrayList(*Client)),
@@ -190,6 +202,10 @@ pub const Server = struct {
         errdefer gpa.destroy(budget);
         var pool = try buffer_pool_mod.BufferPool.init(gpa, io, .{ .budget = budget });
         errdefer pool.deinit();
+        const hist_cells = specs.count() * observability.latency_stripes * observability.bucket_count;
+        const hist = try gpa.alloc(std.atomic.Value(u64), hist_cells);
+        errdefer gpa.free(hist);
+        for (hist) |*cell| cell.* = .init(0);
         const now = nowMs(io);
         self.* = .{
             .gpa = gpa,
@@ -205,6 +221,8 @@ pub const Server = struct {
             .slowlog_log_slower_than = .init(cfg.slowlog_log_slower_than),
             .slowlog_max_len = .init(cfg.slowlog_max_len),
             .latency_monitor_threshold = .init(cfg.latency_monitor_threshold),
+            .latency_tracking = .init(cfg.latency_tracking),
+            .latency_histogram = hist,
             .latency_events = std.StringHashMap(*LatencyEvent).init(gpa),
             .pubsub_channels = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
             .pubsub_patterns = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
@@ -223,6 +241,7 @@ pub const Server = struct {
         var lat_it = self.latency_events.iterator();
         while (lat_it.next()) |e| self.freeLatencyEvent(e.value_ptr.*);
         self.latency_events.deinit();
+        gpa.free(self.latency_histogram);
         self.clients.deinit(gpa);
         self.store.deinit();
         self.buffer_pool.deinit();
@@ -477,16 +496,33 @@ pub const Server = struct {
             const old = self.slowlog.orderedRemove(0);
             self.freeSlowlogEntry(old);
         }
+        self.persistSlowlogStateLocked();
     }
 
     pub fn setLatencyMonitorThreshold(self: *Server, value: i64) void {
         self.latency_monitor_threshold.store(value, .monotonic);
     }
 
+    pub fn getLatencyTracking(self: *Server) bool {
+        return self.latency_tracking.load(.monotonic);
+    }
+
+    pub fn setLatencyTracking(self: *Server, value: bool) void {
+        self.latency_tracking.store(value, .monotonic);
+    }
+
+    /// Zero every per-command latency histogram counter. Safe to call
+    /// concurrently with recorders; concurrent increments may be lost.
+    pub fn clearLatencyHistogram(self: *Server) void {
+        for (self.latency_histogram) |*cell| cell.store(0, .monotonic);
+    }
+
     /// True when at least one observability sink is enabled, so the dispatch
-    /// hot path can skip clock reads when both SLOWLOG and LATENCY are off.
+    /// hot path can skip clock reads when histogram tracking, SLOWLOG and
+    /// LATENCY are all off.
     pub fn observabilityEnabled(self: *Server) bool {
         if (self.replaying) return false;
+        if (self.latency_tracking.load(.monotonic)) return true;
         const slow = self.slowlog_log_slower_than.load(.monotonic);
         const max_len = self.slowlog_max_len.load(.monotonic);
         return (slow >= 0 and max_len > 0) or self.latency_monitor_threshold.load(.monotonic) > 0;
@@ -499,6 +535,7 @@ pub const Server = struct {
         defer self.slowlog_mu.unlock(self.io);
         for (self.slowlog.items) |e| self.freeSlowlogEntry(e);
         self.slowlog.clearRetainingCapacity();
+        self.persistSlowlogStateLocked();
     }
 
     fn slowlogRecord(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
@@ -561,6 +598,7 @@ pub const Server = struct {
             const old = self.slowlog.orderedRemove(0);
             self.freeSlowlogEntry(old);
         }
+        self.persistSlowlogStateLocked();
     }
 
     fn latencyRecordLocked(self: *Server, event_name: []const u8, latency_ms: i64, timestamp_s: i64) void {
@@ -596,16 +634,18 @@ pub const Server = struct {
         defer self.latency_mu.unlock(self.io);
         if (self.latency_monitor_threshold.load(.monotonic) <= 0) return;
         self.latencyRecordLocked(event_name, latency_ms, @divFloor(nowMs(self.io), 1000));
+        self.persistLatencyStateLocked();
     }
 
     /// Record observability data for a completed top-level command. Called
-    /// after the handler returns and shard locks are released. Thresholds are
-    /// loaded atomically so the common fast path takes no mutex at all; only a
-    /// command that actually exceeds a threshold acquires slowlog_mu or
-    /// latency_mu (meta_mu -> slowlog_mu; latency_mu standalone).
-    pub fn observeCommand(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
+    /// after the handler returns and shard locks are released. The latency
+    /// histogram is lock-free; thresholds are loaded atomically so the common
+    /// fast path takes no mutex at all. Only a command that exceeds a
+    /// threshold acquires slowlog_mu or latency_mu.
+    pub fn observeCommand(self: *Server, cl: *Client, cmd_id: ?specs.CommandId, args: []const []const u8, duration_us: i64) void {
         if (self.replaying) return;
         if (duration_us < 0) return;
+        if (cmd_id) |id| self.recordLatencyHistogram(id, cl.id, duration_us);
         const slow_threshold = self.slowlog_log_slower_than.load(.monotonic);
         const max_len = self.slowlog_max_len.load(.monotonic);
         if (slow_threshold >= 0 and max_len > 0 and duration_us >= slow_threshold) {
@@ -616,7 +656,379 @@ pub const Server = struct {
         const threshold_us = std.math.mul(i64, threshold_ms, 1000) catch return;
         if (duration_us < threshold_us) return;
         const latency_ms = @max(@as(i64, 1), @divTrunc(duration_us, 1000));
-        self.latencyRecord("command", latency_ms);
+        // Match Redis: latency events below the slowlog threshold are
+        // reported as fast-command, everything else as command.
+        const event_name: []const u8 = if (slow_threshold >= 0 and duration_us < slow_threshold) "fast-command" else "command";
+        self.latencyRecord(event_name, latency_ms);
+    }
+
+    // ------------------------------------------------------------------
+    // Observability: latency histogram and sidecar persistence
+    // ------------------------------------------------------------------
+
+    fn latencyHistogramIndex(id: specs.CommandId, stripe: usize, bucket: usize) usize {
+        const cmd_idx: usize = @backingInt(id);
+        return (cmd_idx * observability.latency_stripes + stripe) * observability.bucket_count + bucket;
+    }
+
+    fn recordLatencyHistogram(self: *Server, id: specs.CommandId, client_id: u64, duration_us: i64) void {
+        if (self.replaying) return;
+        if (!self.latency_tracking.load(.monotonic)) return;
+        const us: u64 = if (duration_us <= 0) 0 else @intCast(duration_us);
+        const bucket = observability.bucketIndexFor(us);
+        const stripe: usize = @intCast(client_id % observability.latency_stripes);
+        const idx = latencyHistogramIndex(id, stripe, bucket);
+        _ = self.latency_histogram[idx].fetchAdd(1, .monotonic);
+    }
+
+    const HistogramSnapshot = struct {
+        id: specs.CommandId,
+        counts: [observability.bucket_count]u64,
+        cumulative: [observability.bucket_count]u64,
+        calls: u64 = 0,
+        nonempty: usize = 0,
+    };
+
+    fn snapshotCommandHistogram(self: *Server, id: specs.CommandId) HistogramSnapshot {
+        var snap: HistogramSnapshot = .{
+            .id = id,
+            .counts = undefined,
+            .cumulative = undefined,
+        };
+        var calls: u64 = 0;
+        var b: usize = 0;
+        while (b < observability.bucket_count) : (b += 1) {
+            var total: u64 = 0;
+            var s: usize = 0;
+            while (s < observability.latency_stripes) : (s += 1) {
+                const idx = latencyHistogramIndex(id, s, b);
+                total += self.latency_histogram[idx].load(.monotonic);
+            }
+            snap.counts[b] = total;
+            calls += total;
+        }
+        snap.calls = calls;
+        observability.cumulativeCounts(&snap.counts, &snap.cumulative);
+        snap.nonempty = observability.nonEmptyBucketCount(&snap.counts);
+        return snap;
+    }
+
+    fn matchesRequestedName(spec_name: []const u8, requested_names: []const []const u8) bool {
+        if (requested_names.len == 0) return true;
+        for (requested_names) |name| {
+            if (std.ascii.eqlIgnoreCase(name, spec_name)) return true;
+        }
+        return false;
+    }
+
+    /// Write a Redis 7 compatible LATENCY HISTOGRAM reply. The outer map maps
+    /// lowercase command names to a map with "calls" and "histogram_usec";
+    /// histogram_usec maps bucket upper bounds (microseconds) to cumulative
+    /// call counts, omitting empty buckets. With requested_names empty every
+    /// command with recorded calls is returned; otherwise names are matched
+    /// case-insensitively, unknown names are ignored and duplicates collapse.
+    pub fn writeLatencyHistogram(self: *Server, out: *resp.Out, requested_names: []const []const u8) !void {
+        var matches: std.ArrayList(HistogramSnapshot) = .empty;
+        defer matches.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < specs.count()) : (i += 1) {
+            const id: specs.CommandId = @fromBackingInt(@intCast(@as(u8, @intCast(i))));
+            const spec = specs.specOf(id);
+            if (!matchesRequestedName(spec.name, requested_names)) continue;
+            const snap = self.snapshotCommandHistogram(id);
+            if (snap.calls == 0) continue;
+            try matches.append(self.gpa, snap);
+        }
+        try out.mapLen(matches.items.len);
+        for (matches.items) |snap| {
+            const spec = specs.specOf(snap.id);
+            var name_buf: [64]u8 = undefined;
+            std.debug.assert(spec.name.len <= name_buf.len);
+            var lname = name_buf[0..spec.name.len];
+            for (spec.name, 0..) |ch, j| lname[j] = std.ascii.toLower(ch);
+            try out.bulk(lname);
+            try out.mapLen(2);
+            try out.bulk("calls");
+            try out.int(@intCast(snap.calls));
+            try out.bulk("histogram_usec");
+            try out.mapLen(snap.nonempty);
+            var b: usize = 0;
+            while (b < observability.bucket_count) : (b += 1) {
+                if (snap.counts[b] == 0) continue;
+                try out.int(@intCast(observability.bucketUpperUs(b)));
+                try out.int(@intCast(snap.cumulative[b]));
+            }
+        }
+    }
+
+    fn sidecarPath(self: *Server, alloc: Allocator, filename: []const u8) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.cfg.dir, filename });
+    }
+
+    fn writeStateFile(self: *Server, filename: []const u8, data: []const u8) void {
+        const path = self.sidecarPath(self.gpa, filename) catch |err| {
+            log.warn("failed to allocate observability state path for {s}: {s}", .{ filename, @errorName(err) });
+            return;
+        };
+        defer self.gpa.free(path);
+        const file = std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = true }) catch |err| {
+            log.warn("failed to create observability state file {s}: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        defer file.close(self.io);
+        file.writeStreamingAll(self.io, data) catch |err| {
+            log.warn("failed to write observability state file {s}: {s}", .{ path, @errorName(err) });
+            return;
+        };
+    }
+
+    fn readStateFile(self: *Server, filename: []const u8) ?[]u8 {
+        const path = self.sidecarPath(self.gpa, filename) catch |err| {
+            log.warn("failed to allocate observability state path for {s}: {s}", .{ filename, @errorName(err) });
+            return null;
+        };
+        defer self.gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(state_file_max_bytes)) catch |err| {
+            if (err != error.FileNotFound) {
+                log.warn("failed to read observability state file {s}: {s}", .{ path, @errorName(err) });
+            }
+            return null;
+        };
+    }
+
+    /// Persist SLOWLOG entries and the next id counter. Caller must hold
+    /// slowlog_mu. Failures are logged and never bubble up to the command.
+    pub fn persistSlowlogStateLocked(self: *Server) void {
+        var arg_total: usize = 0;
+        for (self.slowlog.items) |entry| arg_total += entry.args.len;
+        const arg_views = self.gpa.alloc([]const u8, arg_total) catch |err| {
+            log.warn("failed to persist slowlog state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(arg_views);
+        const entry_views = self.gpa.alloc(observability.SlowlogEntryView, self.slowlog.items.len) catch |err| {
+            log.warn("failed to persist slowlog state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(entry_views);
+        var off: usize = 0;
+        for (self.slowlog.items, 0..) |entry, i| {
+            const start = off;
+            for (entry.args) |arg| {
+                arg_views[off] = arg;
+                off += 1;
+            }
+            entry_views[i] = .{
+                .id = entry.id,
+                .unix_sec = entry.unix_sec,
+                .duration_us = entry.duration_us,
+                .args = arg_views[start..off],
+                .client_addr = entry.client_addr,
+                .client_name = entry.client_name,
+            };
+        }
+        const data = observability.encodeSlowlog(self.gpa, self.slowlog_next_id, entry_views) catch |err| {
+            log.warn("failed to encode slowlog state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(data);
+        self.writeStateFile(slowlog_state_filename, data);
+    }
+
+    pub fn persistSlowlogState(self: *Server) void {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        self.persistSlowlogStateLocked();
+    }
+
+    /// Persist LATENCY events. Caller must hold latency_mu.
+    pub fn persistLatencyStateLocked(self: *Server) void {
+        const views = self.gpa.alloc(observability.LatencyEventView, self.latency_events.count()) catch |err| {
+            log.warn("failed to persist latency state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(views);
+        var it = self.latency_events.iterator();
+        var i: usize = 0;
+        while (it.next()) |entry| : (i += 1) {
+            const ev = entry.value_ptr.*;
+            views[i] = .{
+                .name = ev.name,
+                .samples = ev.samples.items,
+                .last_ts = ev.last_ts,
+                .last_latency_ms = ev.last_latency_ms,
+                .max_latency_ms = ev.max_latency_ms,
+            };
+        }
+        const data = observability.encodeLatency(self.gpa, views[0..i]) catch |err| {
+            log.warn("failed to encode latency state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(data);
+        self.writeStateFile(latency_state_filename, data);
+    }
+
+    pub fn persistLatencyState(self: *Server) void {
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        self.persistLatencyStateLocked();
+    }
+
+    /// Remove every latency event and persist the empty state. Returns the
+    /// number of removed events.
+    pub fn latencyClear(self: *Server) i64 {
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        var removed: i64 = 0;
+        var it = self.latency_events.iterator();
+        while (it.next()) |entry| {
+            self.freeLatencyEvent(entry.value_ptr.*);
+            removed += 1;
+        }
+        self.latency_events.clearRetainingCapacity();
+        self.persistLatencyStateLocked();
+        return removed;
+    }
+
+    /// Remove named latency events and persist; missing names are ignored.
+    pub fn latencyClearNames(self: *Server, names: []const []const u8) i64 {
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        var removed: i64 = 0;
+        for (names) |name| {
+            if (self.latency_events.fetchRemove(name)) |kv| {
+                self.freeLatencyEvent(kv.value);
+                removed += 1;
+            }
+        }
+        if (removed > 0) self.persistLatencyStateLocked();
+        return removed;
+    }
+
+    /// Load SLOWLOG and LATENCY sidecars from Config.dir. Missing files are
+    /// normal; corrupt or truncated tails are ignored safely. Called once at
+    /// startup after AOF replay.
+    pub fn loadObservabilityState(self: *Server) void {
+        self.loadSlowlogState();
+        self.loadLatencyState();
+    }
+
+    fn copySlowlogEntry(self: *Server, rec: *const observability.SlowlogEntryOwned) Allocator.Error!SlowlogEntry {
+        const args = try self.gpa.alloc([]u8, rec.args.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (args[0..initialized]) |arg| self.gpa.free(arg);
+            self.gpa.free(args);
+        }
+        for (rec.args) |arg| {
+            args[initialized] = try self.gpa.dupe(u8, arg);
+            initialized += 1;
+        }
+        const addr = try self.gpa.dupe(u8, rec.client_addr);
+        errdefer self.gpa.free(addr);
+        const cname = try self.gpa.dupe(u8, rec.client_name);
+        errdefer self.gpa.free(cname);
+        return .{
+            .id = rec.id,
+            .unix_sec = rec.unix_sec,
+            .duration_us = rec.duration_us,
+            .args = args,
+            .client_addr = addr,
+            .client_name = cname,
+        };
+    }
+
+    fn loadSlowlogState(self: *Server) void {
+        const data = self.readStateFile(slowlog_state_filename) orelse return;
+        defer self.gpa.free(data);
+        var state = observability.decodeSlowlog(self.gpa, data) catch |err| {
+            log.warn("failed to decode slowlog state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer state.deinit(self.gpa);
+
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+
+        var next_id = state.next_id;
+        for (state.entries) |entry| {
+            if (entry.id < std.math.maxInt(u64)) {
+                next_id = @max(next_id, entry.id + 1);
+            } else {
+                next_id = @max(next_id, entry.id);
+            }
+        }
+        if (next_id > self.slowlog_next_id) self.slowlog_next_id = next_id;
+
+        const max_len = self.slowlog_max_len.load(.monotonic);
+        const total = state.entries.len;
+        const start = if (total > max_len) total - max_len else 0;
+        var trimmed = start > 0;
+        for (state.entries[start..]) |*rec| {
+            const entry = self.copySlowlogEntry(rec) catch |err| {
+                log.warn("failed to restore slowlog entry: {s}", .{@errorName(err)});
+                continue;
+            };
+            self.slowlog.append(self.gpa, entry) catch {
+                self.freeSlowlogEntry(entry);
+                continue;
+            };
+        }
+        while (self.slowlog.items.len > max_len) {
+            const old = self.slowlog.orderedRemove(0);
+            self.freeSlowlogEntry(old);
+            trimmed = true;
+        }
+        if (trimmed) self.persistSlowlogStateLocked();
+    }
+
+    fn insertDecodedLatencyEvent(self: *Server, rec: *const observability.LatencyEventOwned) void {
+        if (self.latency_events.contains(rec.name)) return;
+        const ev = self.gpa.create(LatencyEvent) catch return;
+        const name_copy = self.gpa.dupe(u8, rec.name) catch {
+            self.gpa.destroy(ev);
+            return;
+        };
+        var samples: std.ArrayList(LatencySample) = .empty;
+        samples.ensureTotalCapacity(self.gpa, rec.samples.len) catch {
+            self.gpa.free(name_copy);
+            self.gpa.destroy(ev);
+            return;
+        };
+        for (rec.samples) |sample| samples.appendAssumeCapacity(sample);
+        ev.* = .{
+            .name = name_copy,
+            .samples = samples,
+            .last_ts = rec.last_ts,
+            .last_latency_ms = rec.last_latency_ms,
+            .max_latency_ms = rec.max_latency_ms,
+        };
+        const gop = self.latency_events.getOrPut(name_copy) catch {
+            self.freeLatencyEvent(ev);
+            return;
+        };
+        if (gop.found_existing) {
+            self.freeLatencyEvent(ev);
+            return;
+        }
+        gop.key_ptr.* = name_copy;
+        gop.value_ptr.* = ev;
+    }
+
+    fn loadLatencyState(self: *Server) void {
+        const data = self.readStateFile(latency_state_filename) orelse return;
+        defer self.gpa.free(data);
+        var state = observability.decodeLatency(self.gpa, data) catch |err| {
+            log.warn("failed to decode latency state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer state.deinit(self.gpa);
+
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        for (state.events) |*rec| {
+            self.insertDecodedLatencyEvent(rec);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1009,3 +1421,367 @@ pub const Server = struct {
         }
     }
 };
+
+const TestHarness = struct {
+    tmp: std.testing.TmpDir,
+    dir_path: []u8,
+    srv: *Server,
+
+    fn init(alloc: Allocator, cfg_in: Config) !TestHarness {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        errdefer alloc.free(dir_path);
+        var cfg = cfg_in;
+        cfg.dir = dir_path;
+        const srv = try Server.create(alloc, std.testing.io, cfg);
+        return .{ .tmp = tmp, .dir_path = dir_path, .srv = srv };
+    }
+
+    fn deinit(self: *TestHarness, alloc: Allocator) void {
+        self.srv.destroy();
+        alloc.free(self.dir_path);
+        self.tmp.cleanup();
+        self.* = undefined;
+    }
+
+    fn restart(self: *TestHarness, alloc: Allocator, cfg_in: Config) !void {
+        self.srv.destroy();
+        var cfg = cfg_in;
+        cfg.dir = self.dir_path;
+        self.srv = try Server.create(alloc, std.testing.io, cfg);
+        self.srv.loadObservabilityState();
+    }
+};
+
+fn newTestClient(srv: *Server, id: u64) Client {
+    return .{
+        .srv = srv,
+        .stream = undefined,
+        .id = id,
+        .proto = 2,
+        .authed = true,
+    };
+}
+
+fn freeTestClient(cl: *Client) void {
+    const gpa = cl.srv.gpa;
+    for (cl.multi_queue.items) |q| {
+        for (q.args) |a| gpa.free(a);
+        gpa.free(q.args);
+    }
+    cl.multi_queue.deinit(gpa);
+    for (cl.watched.items) |w| gpa.free(w.key);
+    cl.watched.deinit(gpa);
+    cl.sub_channels.deinit(gpa);
+    cl.sub_patterns.deinit(gpa);
+    if (cl.name) |n| gpa.free(n);
+    if (cl.last_cmd) |l| gpa.free(l);
+}
+
+test "latency histogram write, filtering, tracking toggle and clear" {
+    const alloc = std.testing.allocator;
+    var h = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = -1,
+        .latency_monitor_threshold = 0,
+    });
+    defer h.deinit(alloc);
+    const srv = h.srv;
+
+    var cl = newTestClient(srv, 1);
+    defer freeTestClient(&cl);
+    var cl2 = newTestClient(srv, 17);
+    defer freeTestClient(&cl2);
+
+    srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 5);
+    srv.observeCommand(&cl2, .GET, &.{ "GET", "k" }, 5);
+    srv.observeCommand(&cl, .SET, &.{ "SET", "k", "v" }, 0);
+    srv.observeCommand(&cl, null, &.{"BOGUS"}, 5);
+
+    var out = resp.Out.init(alloc, 2);
+    defer out.deinit();
+    try srv.writeLatencyHistogram(&out, &.{});
+    const expected_resp2 = "*4\r\n" ++
+        "$3\r\nget\r\n" ++
+        "*4\r\n$5\r\ncalls\r\n:2\r\n$14\r\nhistogram_usec\r\n*2\r\n:8\r\n:2\r\n" ++
+        "$3\r\nset\r\n" ++
+        "*4\r\n$5\r\ncalls\r\n:1\r\n$14\r\nhistogram_usec\r\n*2\r\n:1\r\n:1\r\n";
+    try std.testing.expectEqualStrings(expected_resp2, out.bytes());
+
+    var out3 = resp.Out.init(alloc, 3);
+    defer out3.deinit();
+    try srv.writeLatencyHistogram(&out3, &.{ "GeT", "unknown", "get" });
+    const expected_resp3 = "%1\r\n" ++
+        "$3\r\nget\r\n" ++
+        "%2\r\n$5\r\ncalls\r\n:2\r\n$14\r\nhistogram_usec\r\n%1\r\n:8\r\n:2\r\n";
+    try std.testing.expectEqualStrings(expected_resp3, out3.bytes());
+
+    var out_unknown = resp.Out.init(alloc, 2);
+    defer out_unknown.deinit();
+    try srv.writeLatencyHistogram(&out_unknown, &.{"NOPE"});
+    try std.testing.expectEqualStrings("*0\r\n", out_unknown.bytes());
+
+    try std.testing.expect(srv.observabilityEnabled());
+    srv.setLatencyTracking(false);
+    try std.testing.expect(!srv.getLatencyTracking());
+    try std.testing.expect(!srv.observabilityEnabled());
+    srv.observeCommand(&cl, .PING, &.{"PING"}, 7);
+
+    var out_ping = resp.Out.init(alloc, 2);
+    defer out_ping.deinit();
+    try srv.writeLatencyHistogram(&out_ping, &.{"ping"});
+    try std.testing.expectEqualStrings("*0\r\n", out_ping.bytes());
+
+    srv.setLatencyTracking(true);
+    srv.replaying = true;
+    try std.testing.expect(!srv.observabilityEnabled());
+    srv.observeCommand(&cl, .PING, &.{"PING"}, 7);
+    srv.replaying = false;
+    try std.testing.expect(srv.observabilityEnabled());
+    out_ping.clear();
+    try srv.writeLatencyHistogram(&out_ping, &.{"ping"});
+    try std.testing.expectEqualStrings("*0\r\n", out_ping.bytes());
+
+    srv.observeCommand(&cl, .PING, &.{"PING"}, 7);
+    out_ping.clear();
+    try srv.writeLatencyHistogram(&out_ping, &.{"ping"});
+    const expected_ping = "*2\r\n" ++
+        "$4\r\nping\r\n" ++
+        "*4\r\n$5\r\ncalls\r\n:1\r\n$14\r\nhistogram_usec\r\n*2\r\n:8\r\n:1\r\n";
+    try std.testing.expectEqualStrings(expected_ping, out_ping.bytes());
+
+    srv.clearLatencyHistogram();
+    out_ping.clear();
+    try srv.writeLatencyHistogram(&out_ping, &.{"ping"});
+    try std.testing.expectEqualStrings("*0\r\n", out_ping.bytes());
+}
+
+test "dispatch records command id once per top-level command" {
+    const alloc = std.testing.allocator;
+    var h = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = -1,
+        .latency_monitor_threshold = 0,
+    });
+    defer h.deinit(alloc);
+    var cl = newTestClient(h.srv, 3);
+    defer freeTestClient(&cl);
+    var out = resp.Out.init(alloc, 2);
+    defer out.deinit();
+
+    commands.dispatch(h.srv, &cl, &.{"PING"}, &out);
+    out.clear();
+    commands.dispatch(h.srv, &cl, &.{"NOPE"}, &out);
+    out.clear();
+    commands.dispatch(h.srv, &cl, &.{"GET"}, &out);
+    out.clear();
+    commands.dispatch(h.srv, &cl, &.{"MULTI"}, &out);
+    out.clear();
+    commands.dispatch(h.srv, &cl, &.{ "SET", "k", "v" }, &out);
+    out.clear();
+    commands.dispatch(h.srv, &cl, &.{"EXEC"}, &out);
+
+    var hist = resp.Out.init(alloc, 3);
+    defer hist.deinit();
+    try h.srv.writeLatencyHistogram(&hist, &.{ "ping", "get", "set", "exec" });
+    const bytes = hist.bytes();
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "%4\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "$4\r\nping\r\n%2\r\n$5\r\ncalls\r\n:1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "$3\r\nget\r\n%2\r\n$5\r\ncalls\r\n:1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "$3\r\nset\r\n%2\r\n$5\r\ncalls\r\n:1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "$4\r\nexec\r\n%2\r\n$5\r\ncalls\r\n:1\r\n") != null);
+}
+
+test "latency events classify fast-command vs command" {
+    const alloc = std.testing.allocator;
+    var h = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = 10_000,
+        .slowlog_max_len = 8,
+        .latency_monitor_threshold = 1,
+    });
+    defer h.deinit(alloc);
+    var cl = newTestClient(h.srv, 1);
+    defer freeTestClient(&cl);
+
+    h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 5_000);
+    {
+        h.srv.latency_mu.lockUncancelable(h.srv.io);
+        defer h.srv.latency_mu.unlock(h.srv.io);
+        try std.testing.expect(h.srv.latency_events.get("fast-command") != null);
+        try std.testing.expect(h.srv.latency_events.get("command") == null);
+        const ev = h.srv.latency_events.get("fast-command").?;
+        try std.testing.expectEqual(@as(i64, 5), ev.last_latency_ms);
+        try std.testing.expectEqual(@as(i64, 5), ev.max_latency_ms);
+        try std.testing.expectEqual(@as(usize, 1), ev.samples.items.len);
+    }
+
+    h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 20_000);
+    {
+        h.srv.latency_mu.lockUncancelable(h.srv.io);
+        defer h.srv.latency_mu.unlock(h.srv.io);
+        try std.testing.expect(h.srv.latency_events.get("fast-command") != null);
+        const ev = h.srv.latency_events.get("command").?;
+        try std.testing.expectEqual(@as(i64, 20), ev.last_latency_ms);
+        try std.testing.expectEqual(@as(i64, 20), ev.max_latency_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.srv.slowlog.items.len);
+
+    h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 2_000);
+    {
+        h.srv.latency_mu.lockUncancelable(h.srv.io);
+        defer h.srv.latency_mu.unlock(h.srv.io);
+        const ev = h.srv.latency_events.get("fast-command").?;
+        try std.testing.expectEqual(@as(usize, 2), ev.samples.items.len);
+        try std.testing.expectEqual(@as(i64, 2), ev.last_latency_ms);
+        try std.testing.expectEqual(@as(i64, 5), ev.max_latency_ms);
+    }
+
+    // Disabling slowlog makes every event "command".
+    var h2 = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = -1,
+        .latency_monitor_threshold = 1,
+    });
+    defer h2.deinit(alloc);
+    var cl2 = newTestClient(h2.srv, 1);
+    defer freeTestClient(&cl2);
+    h2.srv.observeCommand(&cl2, .GET, &.{ "GET", "k" }, 5_000);
+    {
+        h2.srv.latency_mu.lockUncancelable(h2.srv.io);
+        defer h2.srv.latency_mu.unlock(h2.srv.io);
+        try std.testing.expect(h2.srv.latency_events.get("command") != null);
+        try std.testing.expect(h2.srv.latency_events.get("fast-command") == null);
+    }
+
+    // A non-positive latency threshold produces no latency events.
+    var h3 = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = 10_000,
+        .latency_monitor_threshold = 0,
+    });
+    defer h3.deinit(alloc);
+    var cl3 = newTestClient(h3.srv, 1);
+    defer freeTestClient(&cl3);
+    h3.srv.observeCommand(&cl3, .GET, &.{ "GET", "k" }, 50_000);
+    try std.testing.expectEqual(@as(usize, 0), h3.srv.latency_events.count());
+    try std.testing.expectEqual(@as(usize, 1), h3.srv.slowlog.items.len);
+}
+
+test "slowlog sidecar persists entries, trimming and reset" {
+    const alloc = std.testing.allocator;
+    var h = try TestHarness.init(alloc, .{
+        .slowlog_log_slower_than = 0,
+        .slowlog_max_len = 2,
+        .latency_monitor_threshold = 0,
+    });
+    defer h.deinit(alloc);
+    // Missing sidecars are a normal first start.
+    h.srv.loadObservabilityState();
+    try std.testing.expectEqual(@as(usize, 0), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(usize, 0), h.srv.latency_events.count());
+    {
+        var cl = newTestClient(h.srv, 1);
+        defer freeTestClient(&cl);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "a" }, 100);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "b" }, 200);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "c" }, 300);
+    }
+    try std.testing.expectEqual(@as(usize, 2), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 1), h.srv.slowlog.items[0].id);
+    try std.testing.expectEqual(@as(i64, 300), h.srv.slowlog.items[1].duration_us);
+    try std.testing.expectEqualStrings("c", h.srv.slowlog.items[1].args[1]);
+    try std.testing.expectEqual(@as(u64, 3), h.srv.slowlog_next_id);
+
+    try h.restart(alloc, .{
+        .slowlog_log_slower_than = 0,
+        .slowlog_max_len = 2,
+        .latency_monitor_threshold = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 2), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 1), h.srv.slowlog.items[0].id);
+    try std.testing.expectEqual(@as(i64, 200), h.srv.slowlog.items[0].duration_us);
+    try std.testing.expectEqual(@as(u64, 2), h.srv.slowlog.items[1].id);
+    try std.testing.expectEqual(@as(i64, 300), h.srv.slowlog.items[1].duration_us);
+    try std.testing.expectEqualStrings("b", h.srv.slowlog.items[0].args[1]);
+    try std.testing.expectEqualStrings("c", h.srv.slowlog.items[1].args[1]);
+    try std.testing.expectEqualStrings(slowlog_client_addr_default, h.srv.slowlog.items[0].client_addr);
+    try std.testing.expectEqualStrings("", h.srv.slowlog.items[0].client_name);
+    try std.testing.expectEqual(@as(u64, 3), h.srv.slowlog_next_id);
+
+    h.srv.setSlowlogMaxLen(1);
+    try std.testing.expectEqual(@as(usize, 1), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 2), h.srv.slowlog.items[0].id);
+    try h.restart(alloc, .{
+        .slowlog_log_slower_than = 0,
+        .slowlog_max_len = 1,
+        .latency_monitor_threshold = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 1), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 2), h.srv.slowlog.items[0].id);
+
+    h.srv.slowlogClear();
+    try std.testing.expectEqual(@as(usize, 0), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 3), h.srv.slowlog_next_id);
+    try h.restart(alloc, .{
+        .slowlog_log_slower_than = 0,
+        .slowlog_max_len = 1,
+        .latency_monitor_threshold = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 0), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 3), h.srv.slowlog_next_id);
+
+    {
+        var cl = newTestClient(h.srv, 1);
+        defer freeTestClient(&cl);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "d" }, 400);
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.srv.slowlog.items.len);
+    try std.testing.expectEqual(@as(u64, 3), h.srv.slowlog.items[0].id);
+}
+
+test "latency sidecar persists events and resets" {
+    const alloc = std.testing.allocator;
+    const cfg: Config = .{
+        .slowlog_log_slower_than = 10_000,
+        .slowlog_max_len = 8,
+        .latency_monitor_threshold = 1,
+    };
+    var h = try TestHarness.init(alloc, cfg);
+    defer h.deinit(alloc);
+    {
+        var cl = newTestClient(h.srv, 1);
+        defer freeTestClient(&cl);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 5_000);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 7_000);
+    }
+    try h.restart(alloc, cfg);
+    {
+        h.srv.latency_mu.lockUncancelable(h.srv.io);
+        defer h.srv.latency_mu.unlock(h.srv.io);
+        try std.testing.expectEqual(@as(usize, 1), h.srv.latency_events.count());
+        const ev = h.srv.latency_events.get("fast-command").?;
+        try std.testing.expectEqual(@as(usize, 2), ev.samples.items.len);
+        try std.testing.expectEqual(@as(i64, 5), ev.samples.items[0].latency_ms);
+        try std.testing.expectEqual(@as(i64, 7), ev.samples.items[1].latency_ms);
+        try std.testing.expectEqual(@as(i64, 7), ev.last_latency_ms);
+        try std.testing.expectEqual(@as(i64, 7), ev.max_latency_ms);
+    }
+
+    try std.testing.expectEqual(@as(i64, 1), h.srv.latencyClear());
+    try std.testing.expectEqual(@as(usize, 0), h.srv.latency_events.count());
+    try h.restart(alloc, cfg);
+    try std.testing.expectEqual(@as(usize, 0), h.srv.latency_events.count());
+
+    {
+        var cl = newTestClient(h.srv, 1);
+        defer freeTestClient(&cl);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 2_000);
+        h.srv.observeCommand(&cl, .GET, &.{ "GET", "k" }, 30_000);
+    }
+    try std.testing.expectEqual(@as(i64, 1), h.srv.latencyClearNames(&.{"fast-command"}));
+    try h.restart(alloc, cfg);
+    {
+        h.srv.latency_mu.lockUncancelable(h.srv.io);
+        defer h.srv.latency_mu.unlock(h.srv.io);
+        try std.testing.expectEqual(@as(usize, 1), h.srv.latency_events.count());
+        try std.testing.expect(h.srv.latency_events.get("command") != null);
+        try std.testing.expect(h.srv.latency_events.get("fast-command") == null);
+    }
+}

@@ -106,6 +106,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("zarnet: failed to open AOF in '{s}': {s}\n", .{ cfg.dir, @errorName(err) });
         std.process.exit(1);
     };
+    srv.loadObservabilityState();
 
     const address = std.Io.net.IpAddress.parse(cfg.bind, cfg.port) catch |err| {
         std.debug.print("zarnet: invalid bind address '{s}': {s}\n", .{ cfg.bind, @errorName(err) });
