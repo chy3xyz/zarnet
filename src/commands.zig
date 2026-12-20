@@ -18,6 +18,8 @@ const cmd_set = @import("cmd_set.zig");
 const cmd_zset = @import("cmd_zset.zig");
 const cmd_pubsub = @import("cmd_pubsub.zig");
 const cmd_server = @import("cmd_server.zig");
+const cmd_hll = @import("cmd_hll.zig");
+const cmd_geo = @import("cmd_geo.zig");
 
 const Server = server.Server;
 const Client = server.Client;
@@ -97,6 +99,8 @@ const HandlerModule = enum {
     zset,
     pubsub,
     server,
+    hll,
+    geo,
     /// MULTI/EXEC/DISCARD/WATCH/UNWATCH are handled by transaction control
     /// before regular handler dispatch.
     transaction,
@@ -108,7 +112,7 @@ const HandlerModule = enum {
 fn moduleOf(id: specs.CommandId) HandlerModule {
     return switch (id) {
         // string
-        .GET, .SET, .SETNX, .SETEX, .PSETEX, .GETSET, .GETDEL, .GETEX, .MGET, .MSET, .MSETNX, .APPEND, .STRLEN, .GETRANGE, .SUBSTR, .SETRANGE, .INCR, .DECR, .INCRBY, .DECRBY, .INCRBYFLOAT, .SETBIT, .GETBIT, .BITCOUNT => .string,
+        .GET, .SET, .SETNX, .SETEX, .PSETEX, .GETSET, .GETDEL, .GETEX, .MGET, .MSET, .MSETNX, .APPEND, .STRLEN, .GETRANGE, .SUBSTR, .SETRANGE, .INCR, .DECR, .INCRBY, .DECRBY, .INCRBYFLOAT, .SETBIT, .GETBIT, .BITCOUNT, .BITOP, .BITPOS, .BITFIELD, .BITFIELD_RO => .string,
         // key
         .DEL, .UNLINK, .EXISTS, .TOUCH, .TYPE, .KEYS, .SCAN, .RANDOMKEY, .RENAME, .RENAMENX, .COPY, .MOVE, .EXPIRE, .PEXPIRE, .EXPIREAT, .PEXPIREAT, .TTL, .PTTL, .EXPIRETIME, .PEXPIRETIME, .PERSIST, .DBSIZE, .FLUSHDB, .FLUSHALL, .SELECT => .key,
         // list
@@ -123,6 +127,10 @@ fn moduleOf(id: specs.CommandId) HandlerModule {
         .SUBSCRIBE, .PSUBSCRIBE, .UNSUBSCRIBE, .PUNSUBSCRIBE, .PUBLISH, .PUBSUB => .pubsub,
         // server
         .PING, .ECHO, .QUIT, .AUTH, .HELLO, .RESET, .CLIENT, .CONFIG, .INFO, .COMMAND, .TIME, .SAVE, .BGSAVE, .LASTSAVE, .SHUTDOWN, .DEBUG, .MEMORY, .OBJECT, .ROLE, .WAIT, .LOLWUT => .server,
+        // hyperloglog
+        .PFADD, .PFCOUNT, .PFMERGE => .hll,
+        // geo
+        .GEOADD, .GEODIST, .GEOHASH, .GEOPOS, .GEOSEARCH, .GEOSEARCHSTORE, .GEORADIUS, .GEORADIUS_RO, .GEORADIUSBYMEMBER, .GEORADIUSBYMEMBER_RO => .geo,
         .MULTI, .EXEC, .DISCARD, .WATCH, .UNWATCH => .transaction,
     };
 }
@@ -143,6 +151,8 @@ fn dispatchHandlers(
         .zset => try cmd_zset.dispatch(srv, cl, id, args, out),
         .pubsub => try cmd_pubsub.dispatch(srv, cl, id, args, out),
         .server => try cmd_server.dispatch(srv, cl, id, args, out),
+        .hll => try cmd_hll.dispatch(srv, cl, id, args, out),
+        .geo => try cmd_geo.dispatch(srv, cl, id, args, out),
         .transaction => false,
     };
 }
@@ -406,7 +416,7 @@ test "static module routing covers every command id exactly once" {
     const enum_fields = @typeInfo(specs.CommandId).@"enum".field_names;
     try std.testing.expectEqual(specs.count(), enum_fields.len);
 
-    var counts = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var counts = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     inline for (enum_fields, 0..) |name, i| {
         const id: specs.CommandId = @fromBackingInt(@intCast(@as(u8, @intCast(i))));
         const mod = moduleOf(id);
@@ -418,7 +428,7 @@ test "static module routing covers every command id exactly once" {
         }
     }
     // Per-module counts must match the switch prongs in each handler module.
-    try std.testing.expectEqual(@as(usize, 24), counts[@backingInt(HandlerModule.string)]);
+    try std.testing.expectEqual(@as(usize, 28), counts[@backingInt(HandlerModule.string)]);
     try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.key)]);
     try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.list)]);
     try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.hash)]);
@@ -426,6 +436,8 @@ test "static module routing covers every command id exactly once" {
     try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.zset)]);
     try std.testing.expectEqual(@as(usize, 6), counts[@backingInt(HandlerModule.pubsub)]);
     try std.testing.expectEqual(@as(usize, 21), counts[@backingInt(HandlerModule.server)]);
+    try std.testing.expectEqual(@as(usize, 3), counts[@backingInt(HandlerModule.hll)]);
+    try std.testing.expectEqual(@as(usize, 10), counts[@backingInt(HandlerModule.geo)]);
     try std.testing.expectEqual(@as(usize, 5), counts[@backingInt(HandlerModule.transaction)]);
     // Representative checks per module.
     try std.testing.expectEqual(HandlerModule.string, moduleOf(.GET));
@@ -436,8 +448,11 @@ test "static module routing covers every command id exactly once" {
     try std.testing.expectEqual(HandlerModule.zset, moduleOf(.ZUNIONSTORE));
     try std.testing.expectEqual(HandlerModule.pubsub, moduleOf(.PUBLISH));
     try std.testing.expectEqual(HandlerModule.server, moduleOf(.COMMAND));
+    try std.testing.expectEqual(HandlerModule.string, moduleOf(.BITFIELD));
+    try std.testing.expectEqual(HandlerModule.hll, moduleOf(.PFADD));
+    try std.testing.expectEqual(HandlerModule.geo, moduleOf(.GEOADD));
     try std.testing.expectEqual(HandlerModule.transaction, moduleOf(.EXEC));
-    // Every non-transaction command is routed to one of the 8 handler modules.
+    // Every non-transaction command is routed to one of the 10 handler modules.
     var total: usize = 0;
     for (counts) |n| total += n;
     try std.testing.expectEqual(specs.count(), total);

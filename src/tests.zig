@@ -14,5 +14,8 @@ test {
     _ = @import("api/garnet_api.zig");
     _ = @import("specs.zig");
     _ = @import("cmd_common.zig");
+    _ = @import("cmd_string.zig");
+    _ = @import("cmd_hll.zig");
+    _ = @import("cmd_geo.zig");
     _ = @import("commands.zig");
 }

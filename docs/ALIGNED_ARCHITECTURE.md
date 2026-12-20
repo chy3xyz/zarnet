@@ -237,7 +237,7 @@ flowchart TD
 **(12) 命令覆盖基线（快照统计）**
 
 按 `website/docs/commands/api-compatibility.md` 现有表格行统计（含子命令拆分与预览模块）：约 **299 条支持 / 101 条不支持**。分类支持/不支持数（支持/不支持）：ACL 10/3、BITMAP 8/0、CLIENT 8/10、CLUSTER 27/5、COMMAND 6/2、CONNECTION 6/0、FUNCTIONS 0/11、GENERIC 13/5、GEO 10/0、HASH 25/0、HYPERLOGLOG 3/2、KEYS 8/2、LATENCY 3/4、LIST 22/0、MEMORY 1/5、MODULE 0/5、OBJECT 5/0、PUB/SUB 8/3、SCRIPTING 5/5、SERVER 17/10、SET 19/1、SLOWLOG 4/0、SORTED SET 44/0、STREAM 0/23、STRING 25/0、TRANSACTIONS 5/0、JSON Module 1/0、RANGE INDEX(Preview) 9/0、VECTOR SET(Preview) 7/5。
-Zarnet 当前 155 条父命令（`specs.zig` 的统计口径不拆子命令），两者不是同一计数口径；对齐全景见 §5 与 M6。
+Zarnet 当前 172 条父命令（`specs.zig` 的统计口径不拆子命令），两者不是同一计数口径；对齐全景见 §5 与 M6。
 
 ## 3. Zarnet 目标架构（Zig 0.17.1）
 
@@ -569,6 +569,7 @@ pub const GarnetApi = struct {
 - **M1 第二批已落地（过渡实现）**：`src/api/api_types.zig`（`Status`/`ApiError`/`ValueType`/`StringOutput`/`StringUpsert`）、`src/storage/session/storage_session.zig`（`StorageSession{store, db_index, now_ms}`）、`src/storage/session/store_backend.zig`（在分片内存 store 上实现 `readString/exists/valueType/upsertString/delete/incrementInt/setExpireAt/watchVersion`，要求调用方持分片锁）、`src/api/garnet_api.zig`（编译期泛型 `GarnetApi(Backend)` 与默认 `GarnetApi(StoreBackend)`）。`WATCH/EXEC` 版本校验与 `TYPE/EXISTS` 已走该接口；对象级读写与集群路由仍按原计划在 M2/M4 扩展。`StringOutput.value` 借用存储内存，仅在持有对应分片锁期间有效。
 - **M1 第四批扩展**：`api_types.zig` 增加 `Status.overflow`（区分 INCR 溢出与非法整数字符串）、`StringUpsert.overwrite`（`false` 时非字符串返回 `.wrong_type`，`true` 对应 SET/SETEX 覆盖任意类型）与 `KeyInfo{value_type, expire_at_ms}`；`StoreBackend`/`GarnetApi` 增加 `keyInfo`，`incrementInt` 改用 `util.parseInt` 并对齐溢出状态。已迁移到该接口的命令：`GET/SET/SETNX/SETEX/PSETEX/GETSET/GETDEL/GETEX/MGET/MSET/MSETNX/STRLEN/GETRANGE/SUBSTR/GETBIT/INCR/DECR/INCRBY/DECRBY` 与 `DEL/UNLINK/TOUCH/TTL/PTTL/EXPIRETIME/PEXPIRETIME/PERSIST/EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT`（`EXISTS/TYPE/WATCH/EXEC` 此前已使用）；`GETDEL/GETSET/GETEX` 在读取借用切片后先复制/编码再修改存储，过期时间写入前判断 `abs <= now` 走删除路径。
 - **M1 第六批扩展（非热路径命令迁移）**：`api_types.zig` 增加 `Status.already_exists`（RENAMENX / COPY 无 REPLACE 的目标冲突）与 `KeysOutput{keys}`（借用键切片；外层 slice 使用调用方 allocator 分配/释放，仅在持有全分片锁期间有效）。`StoreBackend`/`GarnetApi` 新增：`listKeys(sess, alloc, pattern, type_filter, out)`（遍历全部分片、跳过过期键、glob 匹配与大小写不敏感类型过滤、字典序排序）、`liveCount(sess)`、`renameKey(sess, src, dst, nx)`（源缺失 `.not_found`、同键 nx `.already_exists` / 非 nx `.updated` 且不 bump 版本、目标冲突 nx `.already_exists`、移动后 bump 源/目标版本）、`copyKey(src_sess, dst_sess, src, dst, replace)`（先深拷贝源值并记录 TTL，再查询目标，避免目标过期删除触发 shard rehash 使源指针悬垂；保留源 TTL、只 bump 目标版本、冲突时显式释放克隆值）、`moveKey(src_sess, dst_sess, key)`（跨 DB 移动并 bump 两端版本）。命令迁移：`APPEND/SETRANGE/SETBIT/INCRBYFLOAT/BITCOUNT` 全部改走 `readString`/`upsertString`（在独立缓冲构造新值并回写旧 `expire_at_ms` 以保留 TTL；SETBIT 零填充扩容；空 SETRANGE 不创建键且不 bump；BITCOUNT 只读），`cmd_string.zig` 不再直接访问分片 store；`KEYS/SCAN/RANDOMKEY` 改走 `listKeys`（调用方释放外层数组），`DBSIZE` 改走 `liveCount`，`RENAME/RENAMENX/COPY/MOVE` 改走 `renameKey/copyKey/moveKey`（保留原参数校验顺序与错误消息）。仍未迁移：`FLUSHDB/FLUSHALL`（库级清空）、`SELECT`（连接状态）以及列表/哈希/集合/有序集合/服务器管理命令；Pub/Sub 不走存储 API（使用独立频道/模式注册表与发送队列）。
+- **M1 第七批扩展（功能对齐：Bitmap 扩展 / HyperLogLog / GEO）**：`specs.zig` 新增 17 条命令（`BITOP/BITPOS/BITFIELD/BITFIELD_RO`、`PFADD/PFCOUNT/PFMERGE`、`GEOADD/GEODIST/GEOHASH/GEOPOS/GEOSEARCH/GEOSEARCHSTORE/GEORADIUS/GEORADIUS_RO/GEORADIUSBYMEMBER/GEORADIUSBYMEMBER_RO`，命令总数 155 → 172）与 `k_arg2_all` 键元数据；`commands.zig` 新增 `HandlerModule.hll`/`.geo` 并扩展穷尽 `moduleOf` 路由（10 个处理器模块）。`cmd_string.zig` 新增四条 Bitmap 命令并全部经 `GarnetApi`：BITOP 空结果删除 dest（返回 0）、非空写入清 TTL，BITPOS 支持 start/end 负索引与 BYTE/BIT，BITFIELD/BITFIELD_RO 先解析全部子命令再在副本上执行（解析失败无部分写入；OVERFLOW WRAP/SAT/FAIL 仅影响 INCRBY；修改保留 TTL；`BITFIELD_RO` 仅允许 GET）。`cmd_hll.zig` 实现 Redis 风格 dense HLL（`HYLL` 头 + 16384×6-bit 寄存器区，12,304 字节字符串值，MurmurHash64A、`alpha_m` 估算 + 小基数线性计数），PFADD/PFCOUNT/PFMERGE 经 `GarnetApi`，PFADD 修改保留 TTL，PFMERGE 保留 dest 已有 TTL 并严格校验 dest 与 source（非法 HLL 字符串与 WRONGTYPE 报错）。`cmd_geo.zig` 以有序集合存储 52-bit geohash（26 bit×2 交错，与 Redis 分数一致）实现 10 条 GEO 命令：haversine 距离、m/km/ft/mi 单位、11 字符 geohash、FROMMEMBER/FROMLONLAT + BYRADIUS/BYBOX、ASC/DESC、COUNT [ANY]、WITHCOORD/WITHDIST/WITHHASH、STORE/STOREDIST（`_RO` 禁止 STORE、STORE 与 WITH* 冲突报错）。验证：`zig build test` 57/57；`tests/integration.py` 20/20（Debug 与 ReleaseFast）；redis-py RESP2/3 通过；三目标交叉编译通过。已知边界：HLL 仅 dense 编码（不读取 Redis sparse 编码字符串）；GEO 与 zset 共享表示并直接操作分片 store（尚未 API 化）；GEO 半径/矩形查询为全量扫描 + haversine 计算。
 - `Status` 对齐 Tsavorite 操作结果枚举（`Found`/`NotFound`/`InPlaceUpdated`/`CopyUpdated`/`Deleted`/`Created` 等），命令处理器据此产生 RESP 回复；只有真正的异常（OOM、设备 I/O、类型错误）走窄错误集。
 - 输入/输出为 tagged union：`Input = union(enum) { set: StringInput, list: ListInput, hash: HashInput, ... }`，`StringOutput`/`ObjectOutput`/`UnifiedOutput` 复用会话输出缓冲（零分配或仅临时 arena）。
 - 集群模式通过 `cluster_api.zig` 包装：命令进入前按 key specs 计算槽位、检查所有权、可能重定向；本地执行仍调用同一个 `GarnetApi`（与 Garnet ClusterSession 调本地 API 一致）。
@@ -673,14 +674,14 @@ pub fn readKey(kv: *TsavoriteKV, sess: *StorageSession, key: ArgSlice, out: *Str
 
 | 对象 | 0.1.0 现状 | 目标设计 | 里程碑 |
 | --- | --- | --- | --- |
-| String | `[]u8` 独占切片；完整常用命令 + 位操作子集 | 统一记录内联/溢出 + `MainStoreOps` 原地/复制更新；BITFIELD/BITOP/BITPOS 补齐 | M1/M2/M6 |
+| String | `[]u8` 独占切片；完整常用命令 + 位操作扩展（BITOP/BITPOS/BITFIELD(_RO) 已落地） | 统一记录内联/溢出 + `MainStoreOps` 原地/复制更新；位操作保持兼容 | M1/M2/M6 |
 | List | `ArrayList([]u8)` | 支持 L/R 两端 O(1)、索引访问；目标引入分块列表（chunk list）+ 元素压缩编码；`ListOps` 注册到对象回调 | M2 |
 | Hash | `StringHashMap([]u8)` | 保留哈希表实现，加 `HashOps` 与 HSCAN 游标一致性；必要时渐进 rehash（可选） | M2 |
 | Set | `StringHashMap(void)` | 保留 + 整数集合编码优化（可选）；`SetOps`、集合运算复用 | M2 |
 | ZSet | `StringHashMap(f64)` + 查询时收集排序 | **skiplist（按 (score, member) 排序）+ 哈希表（member→score）**：O(log n) 范围/秩/ZRANK；`ZSetOps` | M2 |
-| Geo | 未实现 | 基于 ZSet 的 geohash 编码与距离/半径查询（`geo.zig`）；GEO 10 条命令对齐 | M6 |
-| HyperLogLog | 未实现 | 稀疏/稠密 HLL 编码（`hll.zig`）；PFADD/PFCOUNT/PFMERGE | M6 |
-| Bitmap | 仅 SETBIT/GETBIT/BITCOUNT | 补齐 BITOP/BITPOS/BITFIELD(_RO) | M6 |
+| Geo | 已落地 `cmd_geo.zig`：基于 ZSet 52-bit geohash 的 10 条 GEO 命令 | 迁入对象层 `objects/geo.zig`，保持 52-bit geohash 分值兼容并按查询形状优化检索 | M1（功能已落地）/M6（分层重构） |
+| HyperLogLog | 已落地 `cmd_hll.zig`：`HYLL` dense 编码（12,304 B），PFADD/PFCOUNT/PFMERGE | 迁入 `objects/hll.zig`；评估 sparse 编码与 Redis 格式互通 | M1（功能已落地）/M6（分层重构） |
+| Bitmap | 已补齐 SETBIT/GETBIT/BITCOUNT/BITOP/BITPOS/BITFIELD(_RO) | 迁入 `objects/bitmap.zig` 并保持编码语义 | M1（功能已落地）/M6（分层重构） |
 | Stream | 未实现 | Garnet 本身 STREAM 支持 0/23，按“对齐 Garnet 支持集”**不列为目标**（预留 `stream.zig` 占位与 ADR） | — |
 | JSON/RangeIndex/VectorSet | 未实现 | Garnet 侧属模块/预览特性；列为可选扩展，不作为全对齐必须项 | 可选 |
 
@@ -1005,8 +1006,8 @@ pub const Routing = union(enum) {
 | 网络缓冲池 | LimitedFixedBufferPool 大小类池 + native 大缓冲 + 增长策略；发送缓冲栈 + throttle | 已落地 `BufferPool` 池化接收缓冲、`MemoryBudget` 原子记账、每连接 `net/sender.zig` 有界异步发送队列（写者线程批量写、硬/软上限 + 看门狗慢客户端策略、`shutdown(.both)` 解除阻塞） | 输出块零拷贝/池化、面向固定 I/O workers 的发送缓冲栈与并发发送 throttle | M1 |
 | 网络传输/连接模型 | 可插拔 NetworkHandler，异步完成模型，可选 TLS | 每连接一线程（`std.Thread.spawn`），阻塞读写 | 目标线程模型 + 可插拔传输；TLS 缺 | M1/M3/M6 |
 | RESP 解析 | SIMD 快路径 + hash 查表 + ArrayParseCommand | `resp.zig` multibulk/inline 解析、管道、RESP2/3、512MB 校验（已测试） | 增加快速分派路径与更严格的长度/边界校验、零拷贝 `ArgSlice` | M1 |
-| 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 155 条（名称/arity/flags/manual_aof/KeySpec）+`KeySpec.addKeyLocks`；编译期解析 packed `CommandFlags`、`CommandId` 枚举与 `StaticStringMap` O(1) 查表（`lookup/specOf/flagsOf`）；全部 8 个处理器模块 `switch(CommandId)` 静态分派 + `commands.zig` 穷尽 `moduleOf(id)` 路由；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 补子命令/DOCS 与完整 flags 输出、口径对齐 | M1 |
-| 命令覆盖 | 支持集约 299 条子命令（含 GEO/HLL/Bitmap/ACL/Scripting/Cluster/Server）；STREAM/FUNCTIONS/MODULE 不支持 | 155 条父命令：字符串/键/列表/哈希/集合/有序集合/PubSub/事务/服务器；GEO/HLL/Streams/ACL/Cluster/Lua 缺；Bitmap 仅 3 条 | 按 Garnet 支持集补齐（§7 M6），不实现 Garnet 不支持的类别 | M5/M6 |
+| 命令表/自省 | `RespCommandsInfo.json` 全字段 + KeySpecs；`COMMAND` 完整 | `specs.zig` 172 条（名称/arity/flags/manual_aof/KeySpec）+`KeySpec.addKeyLocks`；编译期解析 packed `CommandFlags`、`CommandId` 枚举与 `StaticStringMap` O(1) 查表（`lookup/specOf/flagsOf`）；全部 10 个处理器模块 `switch(CommandId)` 静态分派 + `commands.zig` 穷尽 `moduleOf(id)` 路由；COMMAND COUNT/LIST/INFO/DOCS 部分支持 | 补子命令/DOCS 与完整 flags 输出、口径对齐 | M1 |
+| 命令覆盖 | 支持集约 299 条子命令（含 GEO/HLL/Bitmap/ACL/Scripting/Cluster/Server）；STREAM/FUNCTIONS/MODULE 不支持 | 172 条父命令：字符串（含完整 Bitmap 扩展）/键/列表/哈希/集合/有序集合/HyperLogLog/GEO/PubSub/事务/服务器；Streams/ACL/Cluster/Lua/阻塞命令/SLOWLOG 等缺 | 按 Garnet 支持集补齐（§7 M6），不实现 Garnet 不支持的类别 | M5/M6 |
 | 并发模型 | 多线程存储、哈希桶锁、epoch、异步网络 | 每连接读线程 + 每连接 Sender 写者线程；64 分片键锁 + 固定锁序，全局 `Server.mutex` 已移除；命令在分片锁内执行，锁内不写 socket | epoch 回收、目标多 worker 网络与线程模型（M2/M3） | M1/M2 |
 | 存储结构 | 统一 Tsavorite：混合日志、哈希索引、对象日志、ReadCache、tiered、compaction、revivification、状态机 checkpoint/恢复 | 每 DB `StringHashMap(Entry)`；值与容器独占堆内存；无日志/索引/checkpoint | 整体替换/演进为目标存储引擎（ADR-002） | M2 |
 | 有序集合 | 排序集合（按 score/member 有序结构） | 哈希表 + 查询时收集排序（大集合查询 O(n log n)） | 换为 skiplist + 哈希表 | M2 |
@@ -1025,7 +1026,7 @@ pub const Routing = union(enum) {
 | 可观测 | Metrics/INFO 分段/CONFIG/CLIENT/SLOWLOG/LATENCY | 基本 INFO/CONFIG/CLIENT/COMMAND/MEMORY/OBJECT/DEBUG/SAVE 等；已输出 `network_input_bytes/network_output_bytes/slow_client_disconnects` 与三项输出缓冲限制配置 | 补 SLOWLOG/LATENCY、CONFIG REWRITE 真实落盘、统一 metrics 模块 | M1/M6 |
 | 内存淘汰 | maxmemory + eviction 策略（Garnet 支持对应命令） | `maxmemory` 仅返回配置值；无淘汰 | 预算 + 淘汰策略（M6，按 Garnet 支持集） | M6 |
 | 配置体系 | GarnetServerOptions + JSON + defaults.conf + CONFIG 运行时 | CLI 含端口/绑定/目录/AOF/requirepass/DB 数/输出缓冲限制等 + 部分 CONFIG GET/SET（requirepass 动态） | 完整 Config 类型/文件解析/校验/运行时约束 | M1/M6 |
-| 测试 | Garnet.test + cluster 测试 + 基准 | 44 单测（含 `CommandId/CommandFlags` 查表一致性、`moduleOf` 穷尽路由覆盖全部 155 个 `CommandId`、`keyInfo/overwrite/overflow`、`listKeys/liveCount` 过滤排序与 `renameKey/copyKey/moveKey` TTL/版本/冲突）、19 组集成（含分片锁压力、慢客户端/软上限看门狗、混合大小写静态路由与 `COMMAND INFO` flags、非热路径迁移 TTL/WRONGTYPE/冲突回归）、redis-py RESP2/3 通过、`bench/bench.py` 与 `bench/bench_concurrent.py`、`bench/RESULTS.md` 1/4/8/16/32 客户端扩展表；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、延迟分位数与混合负载基准 | 各里程碑 |
+| 测试 | Garnet.test + cluster 测试 + 基准 | 57 单测（含 `CommandId/CommandFlags` 查表一致性、`moduleOf` 穷尽路由覆盖全部 172 个 `CommandId`、`keyInfo/overwrite/overflow`、`listKeys/liveCount` 过滤排序与 `renameKey/copyKey/moveKey` TTL/版本/冲突、Bitmap 位域类型/偏移边界与溢出模式 2 项、HLL 寄存器/哈希/估算/合并/头部 5 项、GEO 编码/精度/距离/单位/geohash/格式化 6 项）、20 组集成（含分片锁压力、慢客户端/软上限看门狗、混合大小写静态路由与 `COMMAND INFO` flags、非热路径迁移 TTL/WRONGTYPE/冲突回归、Bitmap/HLL/GEO 功能对齐组）、redis-py RESP2/3 通过、`bench/bench.py` 与 `bench/bench_concurrent.py`、`bench/RESULTS.md` 1/4/8/16/32 客户端扩展表；无失败注入/集群/模糊测试 | 增加 fuzz、故障注入、集群/复制 harness、延迟分位数与混合负载基准 | 各里程碑 |
 
 ## 6. 现有代码迁移映射
 
@@ -1091,7 +1092,7 @@ pub const Routing = union(enum) {
   - 验证：`zig build test` 41/41；`tests/integration.py` 19/19（Debug 与 ReleaseFast，新增迁移路径回归：SET KEEPTTL 覆盖非字符串并保留 TTL、SET GET 遇非字符串不覆盖、INCR 拒绝 `1_0`、GETEX 缺键、EXPIRE GT/LT 无过期键语义、PERSIST 作用于列表）；redis-py RESP2/3 通过；三目标交叉编译通过；155 条命令在分派模块中均有引用；
 - **实施进度（第五批，已完成）**：
   - `src/cmd_list.zig`/`cmd_hash.zig`/`cmd_set.zig`/`cmd_zset.zig`/`cmd_server.zig`：全部命令改为 `switch(CommandId)` 静态分派；模块内复合分支（LPUSH/LPOP/LMOVE、HSET/HMSET、HKEYS/HVALS、集合运算与 `handleSetOp`、ZRANK/ZPOPMIN/ZUNIONSTORE 等）改为枚举比较或直接 prong 合并，移除命令名 `c.eqi(cmd, ...)` 比较；`cmd_server` 其余子命令解析与 `COMMAND` 自省逻辑保持不变；
-  - `src/commands.zig`：新增穷尽 `moduleOf(id)`（8 个处理器模块 + 事务控制）把 `dispatchHandlers` 从顺序尝试改为单次路由，编译期强制每个 `CommandId` 恰好出现一次；新增单测验证枚举数量与 `specs` 一致、事务命令恰为 5 条、各模块代表命令映射正确、路由总数等于 155；
+  - `src/commands.zig`：新增穷尽 `moduleOf(id)`（第五批时为 8 个处理器模块 + 事务控制，第七批扩展为 10 个）把 `dispatchHandlers` 从顺序尝试改为单次路由，编译期强制每个 `CommandId` 恰好出现一次；新增单测验证枚举数量与 `specs` 一致、事务命令恰为 5 条、各模块代表命令映射正确、路由总数等于 155；
   - 测试：`tests/integration.py` 增加混合大小写命令名跨模块路由（`gEt`/`lPuSh`/`LLeN`/`hSeT`/`sAdD`/`zAdD`/`pInG`/`dEl`）与 `COMMAND INFO` flags 断言（`GET`/`GETBIT`/`SET`，验证字符串 flags 真源未变）；
   - 验证：`zig build test` 42/42；`tests/integration.py` 19/19（Debug 与 ReleaseFast）；ReleaseFast 基准复跑单连接 SET 1,392,170 / GET 1,334,290 ops/sec、32 客户端 SET 2,705,495 / GET 2,759,460，处于既有 ±10%–20% 波动范围，未观察到退化；
   - 当时待完成（非热路径迁移已由第六批覆盖）：输出块零拷贝/池化、非热路径命令 `GarnetApi` 迁移、延迟分位数与混合负载基准。
@@ -1101,7 +1102,14 @@ pub const Routing = union(enum) {
   - `src/cmd_key.zig`：`KEYS/SCAN/RANDOMKEY` 改用 `listKeys`（排序、过滤、跳过过期、调用方释放键数组）、`DBSIZE` 改用 `liveCount`、`RENAME/RENAMENX/COPY/MOVE` 改用 `renameKey/copyKey/moveKey`（保留校验顺序与错误消息，移除本地 `collectKeys`）；
   - 测试：`garnet_api.zig` 新增 `listKeys` 过滤/排序/过期/空结果/`liveCount` 与 `renameKey/copyKey/moveKey` 冲突/TTL/版本/复合类型深拷贝单测（44/44）；`tests/integration.py` 新增 TTL 保留（`APPEND/SETRANGE/SETBIT/INCRBYFLOAT`）、`WRONGTYPE`/`BITCOUNT` 类型错误、`RENAME/RENAMENX` 同键与缺键、`COPY` 缺源与 TTL、`MOVE` 复合类型与 TTL、空库 `RANDOMKEY` 断言；
   - 验证：`zig build test` 44/44；`tests/integration.py` 19/19（Debug 与 ReleaseFast）；redis-py RESP2/3 通过；三目标交叉编译通过；ReleaseFast 基准复跑单连接 SET 1,454,367 / GET 1,502,393 ops/sec，8 客户端 SET 2,896,281 / GET 3,112,707，32 客户端 SET 2,941,511 / GET 3,070,064，处于既有 ±10%–20% 波动范围，未观察到退化；
-  - 待完成（M1 剩余）：输出块零拷贝/池化、列表/哈希/集合/有序集合/服务器管理命令与 `FLUSHDB/FLUSHALL/SELECT` 的 `GarnetApi` 迁移、延迟分位数与混合负载基准。
+  - 待完成（M1 剩余）：输出块零拷贝/池化、列表/哈希/集合/有序集合/GEO/服务器管理命令与 `FLUSHDB/FLUSHALL/SELECT` 的 `GarnetApi` 迁移、延迟分位数与混合负载基准。
+- **实施进度（第七批，已完成；功能对齐）**：
+  - `src/specs.zig`/`src/commands.zig`：新增 17 条 CommandId（155–171）与 specs 表项（BITOP/BITPOS/BITFIELD/BITFIELD_RO、PFADD/PFCOUNT/PFMERGE、GEO 10 条）及 `k_arg2_all`；新增 `HandlerModule.hll`/`.geo` 并扩展 `moduleOf` 穷尽路由（string 28、key 25、list 16、hash 16、set 17、zset 25、pubsub 6、server 21、hll 3、geo 10、transaction 5，共 172），路由单测计数同步；
+  - `src/cmd_string.zig`：实现 BITOP（AND/OR/XOR/NOT，大小写不敏感；NOT 多源报错；先校验全部源再按最大长度计算，缺失源按零字节补齐；空结果删除 dest 返回 0、非空 upsert 清 TTL）、BITPOS（start/end 负索引归一化与 BYTE/BIT、缺失 key 语义、非法 bit/单位报错）、BITFIELD/BITFIELD_RO（u1..u63/i1..i64、`#` 偏移、先解析全部子命令后执行、解析失败无部分写入、副本上顺序执行、OVERFLOW WRAP/SAT/FAIL、仅写时 upsert 并保留 TTL、缺键不创建、RO 仅允许 GET），全部经 `GarnetApi`；
+  - `src/cmd_hll.zig`：Redis 风格 dense HLL（`HYLL` 头 16 B + 16384×6-bit 寄存器 12288 B = 12,304 B），MurmurHash64A seed `0xadc83b19`、52-bit 索引/rank、`alpha_m` 估算 + 小基数线性计数；PFADD（幂等、修改保留 TTL、缺失创建返回 1）、PFCOUNT（多键点阵 max 合并、只读）、PFMERGE（覆盖 dest、合并并校验所有 source、非法 HLL 字符串与 WRONGTYPE 报错），全部经 `GarnetApi`；
+  - `src/cmd_geo.zig`：52-bit geohash（26 bit×2 交错，Palermo 分值 3479099956230698 与 Redis 一致）+ haversine（6,372,797.560856 m），实现 GEOADD（NX/XX/CH、先校验全部坐标）、GEODIST、GEOHASH（11 字符）、GEOPOS、GEOSEARCH、GEOSEARCHSTORE、GEORADIUS(_RO)、GEORADIUSBYMEMBER(_RO)，支持 FROMMEMBER/FROMLONLAT、BYRADIUS/BYBOX、ASC/DESC、COUNT [ANY]、WITHCOORD/WITHDIST/WITHHASH、STORE/STOREDIST（`_RO` 禁止 STORE、STORE 与 WITH* 冲突报错）；与 zset 共享表示直接操作分片 store；
+  - 测试：`cmd_string.zig` 新增 2 个 Bitmap 位域/溢出单测、`cmd_hll.zig` 新增 5 个单测、`cmd_geo.zig` 新增 6 个单测（合计 57 项，`cmd_string.zig` 已加入 `tests.zig` 导入）；`tests/integration.py` 新增 `bitmap / hyperloglog / geo` 集成组（BITOP/BITPOS/BITFIELD(_RO)/HLL/GEO 全命令、PFMERGE 目标 TTL 保留与错误路径）并更新为 20 组；
+  - 验证：`zig build test` 57/57；`tests/integration.py` 20/20（Debug 与 ReleaseFast）；redis-py RESP2/3 通过；三目标交叉编译通过；未运行新的吞吐基准（新命令为功能补齐，不涉及既有热路径改动）。
 
 ### M2：存储引擎 v1（Tsavorite 风格）
 
@@ -1150,12 +1158,12 @@ pub const Routing = union(enum) {
 
 ### M6：安全、扩展、命令补齐与运维完善
 
-- 范围：`security/{auth,acl,acl_parser}.zig`、`net/tls.zig`、`scripting/*`、`extensions/*`、`objects/{geo,hll,bitmap}.zig`、`server/metrics.zig`、SLOWLOG/LATENCY、CONFIG REWRITE、内存淘汰（`maxmemory` 策略）、命令覆盖补齐（按 Garnet 支持集：GEO 10、HLL 3、Bitmap 补 5、ACL 10、Scripting 5、CLIENT/SERVER/等差异项核对）。
+- 范围：`security/{auth,acl,acl_parser}.zig`、`net/tls.zig`、`scripting/*`、`extensions/*`、`objects/{geo,hll,bitmap}.zig`（功能已在第七批通过 `cmd_geo.zig`/`cmd_hll.zig`/`cmd_string.zig` 落地，M6 做对象层重构与编码优化）、`server/metrics.zig`、SLOWLOG/LATENCY、CONFIG REWRITE、内存淘汰（`maxmemory` 策略）、命令覆盖补齐（按 Garnet 支持集：ACL 10、Scripting 5、CLIENT/SERVER 差异项、阻塞命令等）。
 - 验收：
   1. ACL：`ACL SETUSER/GETUSER/LIST/USERS/WHOAMI/CAT/DELUSER/GENPASS/LOAD/SAVE` 用例；命令/键/通道权限拒绝与放行；`AUTH user pass`；默认用户配置；权限配置持久化；
   2. TLS：启动启用 TLS（证书/私钥）与 redis-py/`redis-cli` TLS 客户端握手、读写、Pub/Sub 用例（取决于 ADR-006 采纳的依赖）；
   3. Lua：EVAL/EVALSHA/SCRIPT LOAD/EXISTS/FLUSH；原子性/错误传播/超时/沙箱禁用危险库测试；
-  4. 新增数据类型：GEO/HLL/Bitmap 命令与边界测试；对拍 Garnet 支持集清单，缺口清零或有 ADR 记录（如 Streams/Functions/Modules 明确不支持）；
+  4. 新增数据类型：GEO/HLL/Bitmap 命令与边界测试（基础功能与回归已在第七批落地；M6 复核稀疏 HLL 兼容、GEO 检索优化与对象层重构）；对拍 Garnet 支持集清单，缺口清零或有 ADR 记录（如 Streams/Functions/Modules 明确不支持）；
   5. 运维：INFO 各段字段、CLIENT LIST/KILL、SLOWLOG、LATENCY、CONFIG REWRITE 落盘并在重启后生效；maxmemory 淘汰策略触发与指标；
   6. 性能与内存回归门禁：全里程碑基准汇总，无 >10% 回退。
 - 退出标准：与 Garnet `api-compatibility.md` 支持集对齐报告归档；本方案文档标注各子系统最终状态。

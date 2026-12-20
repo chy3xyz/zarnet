@@ -1513,6 +1513,147 @@ def test_shutdown(port):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_bitmap_hll_geo(port):
+    c = Client(port)
+    eq(c.cmd("FLUSHDB"), "OK")
+
+    # ---- Bitmap extensions ----
+    eq(c.cmd("SET", "b1", b"\xff\x0f"), "OK")
+    eq(c.cmd("SET", "b2", b"\x0f\xff"), "OK")
+    eq(c.cmd("BITOP", "AND", "bd", "b1", "b2"), 2)
+    eq(c.cmd("GET", "bd"), b"\x0f\x0f")
+    eq(c.cmd("BITOP", "OR", "bd", "b1", "b2"), 2)
+    eq(c.cmd("GET", "bd"), b"\xff\xff")
+    eq(c.cmd("BITOP", "XOR", "bd", "b1", "b2"), 2)
+    eq(c.cmd("GET", "bd"), b"\xf0\xf0")
+    eq(c.cmd("BITOP", "NOT", "bd", "b1"), 2)
+    eq(c.cmd("GET", "bd"), b"\x00\xf0")
+    eq(c.cmd("BITOP", "OR", "bd", "missing", "b2"), 2)
+    eq(c.cmd("GET", "bd"), b"\x0f\xff")
+    eq(c.cmd("BITOP", "AND", "bd", "missing", "b2"), 2)
+    eq(c.cmd("GET", "bd"), b"\x00\x00")
+    eq(c.cmd("SET", "bd", "x"), "OK")
+    eq(c.cmd("BITOP", "OR", "bd", "missing1", "missing2"), 0)
+    eq(c.cmd("EXISTS", "bd"), 0)
+    eq(c.cmd("SET", "bd", "x", "EX", "100"), "OK")
+    eq(c.cmd("BITOP", "OR", "bd", "b2"), 2)
+    eq(c.cmd("TTL", "bd"), -1)
+    expect_err(lambda: c.cmd("BITOP", "NOT", "bd", "b1", "b2"), "single source")
+    expect_err(lambda: c.cmd("BITOP", "BAD", "bd", "b1"), "syntax")
+    eq(c.cmd("LPUSH", "blist", "x"), 1)
+    expect_err(lambda: c.cmd("BITOP", "OR", "bd", "blist"), "WRONGTYPE")
+
+    eq(c.cmd("SET", "bits2", b"\x00\xff"), "OK")
+    eq(c.cmd("BITPOS", "bits2", "1"), 8)
+    eq(c.cmd("BITPOS", "bits2", "0"), 0)
+    eq(c.cmd("BITPOS", "bits2", "1", "1"), 8)
+    eq(c.cmd("BITPOS", "bits2", "0", "1"), 16)
+    eq(c.cmd("BITPOS", "bits2", "1", "0", "0"), -1)
+    eq(c.cmd("BITPOS", "bits2", "1", "8", "15", "BIT"), 8)
+    eq(c.cmd("BITPOS", "bits2", "0", "0", "7", "BIT"), 0)
+    eq(c.cmd("BITPOS", "bits:missing", "0"), 0)
+    eq(c.cmd("BITPOS", "bits:missing", "1"), -1)
+    expect_err(lambda: c.cmd("BITPOS", "bits2", "2"), "bit argument")
+    expect_err(lambda: c.cmd("BITPOS", "blist", "1"), "WRONGTYPE")
+
+    eq(c.cmd("BITFIELD", "bf", "SET", "u8", "0", "255"), [0])
+    eq(c.cmd("BITFIELD", "bf", "GET", "u8", "0"), [255])
+    eq(c.cmd("BITFIELD", "bf", "INCRBY", "u8", "0", "10"), [9])
+    eq(c.cmd("BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "250"), [255])
+    eq(c.cmd("BITFIELD", "bf", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1"), [None])
+    eq(c.cmd("BITFIELD_RO", "bf", "GET", "u8", "0"), [255])
+    eq(c.cmd("BITFIELD", "bf", "SET", "u8", "#1", "7", "GET", "u8", "8"), [0, 7])
+    eq(c.cmd("BITFIELD", "bf", "GET", "i8", "0"), [-1])
+    eq(c.cmd("SET", "bf:ttl", "abc", "EX", "100"), "OK")
+    eq(c.cmd("BITFIELD", "bf:ttl", "SET", "u8", "0", "65"), [97])
+    assert 90 <= c.cmd("TTL", "bf:ttl") <= 100
+    eq(c.cmd("BITFIELD", "bf:missing", "GET", "u8", "0"), [0])
+    eq(c.cmd("EXISTS", "bf:missing"), 0)
+    expect_err(lambda: c.cmd("BITFIELD_RO", "bf", "SET", "u8", "0", "1"), "only supports the GET")
+    expect_err(lambda: c.cmd("BITFIELD", "bf", "GET", "u64", "0"), "Invalid bitfield type")
+    expect_err(lambda: c.cmd("BITFIELD", "blist", "GET", "u8", "0"), "WRONGTYPE")
+
+    # ---- HyperLogLog ----
+    eq(c.cmd("PFADD", "hll:a", "a", "b", "c"), 1)
+    eq(c.cmd("PFADD", "hll:a", "a"), 0)
+    eq(c.cmd("TYPE", "hll:a"), "string")
+    assert c.cmd("GET", "hll:a").startswith(b"HYLL")
+    cnt = c.cmd("PFCOUNT", "hll:a")
+    assert 2 <= cnt <= 4, cnt
+    eq(c.cmd("PFCOUNT", "hll:missing"), 0)
+    for i in range(1000):
+        c.cmd("PFADD", "hll:big", "item-%d" % i)
+    big = c.cmd("PFCOUNT", "hll:big")
+    assert 900 <= big <= 1100, big
+    eq(c.cmd("PFADD", "hll:b", "x", "y", "z"), 1)
+    eq(c.cmd("PFMERGE", "hll:u", "hll:a", "hll:b"), "OK")
+    u = c.cmd("PFCOUNT", "hll:u")
+    assert 4 <= u <= 8, u
+    eq(c.cmd("PFADD", "hll:merge_ttl", "m1"), 1)
+    eq(c.cmd("EXPIRE", "hll:merge_ttl", "100"), 1)
+    eq(c.cmd("PFMERGE", "hll:merge_ttl", "hll:a"), "OK")
+    assert 90 <= c.cmd("TTL", "hll:merge_ttl") <= 100
+    eq(c.cmd("PFADD", "hll:ttl", "x"), 1)
+    eq(c.cmd("EXPIRE", "hll:ttl", "100"), 1)
+    eq(c.cmd("PFADD", "hll:ttl", "y"), 1)
+    assert 90 <= c.cmd("TTL", "hll:ttl") <= 100
+    eq(c.cmd("SET", "hll:bad", "not-hll"), "OK")
+    expect_err(lambda: c.cmd("PFADD", "hll:bad", "a"), "not a valid HyperLogLog")
+    expect_err(lambda: c.cmd("PFCOUNT", "hll:bad"), "not a valid HyperLogLog")
+    expect_err(lambda: c.cmd("PFADD", "blist", "a"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("PFMERGE", "hll:u", "blist"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("PFMERGE", "hll:bad", "hll:a"), "not a valid HyperLogLog")
+    expect_err(lambda: c.cmd("PFMERGE", "blist", "hll:a"), "WRONGTYPE")
+
+    # ---- GEO ----
+    eq(c.cmd("GEOADD", "geo:sicily", "13.361389", "38.115556", "Palermo"), 1)
+    eq(c.cmd("GEOADD", "geo:sicily", "15.087269", "37.502669", "Catania"), 1)
+    eq(c.cmd("GEOADD", "geo:sicily", "NX", "13.361389", "38.115556", "Palermo"), 0)
+    eq(c.cmd("GEOADD", "geo:sicily", "XX", "CH", "13.361389", "38.115556", "Palermo"), 0)
+    eq(c.cmd("TYPE", "geo:sicily"), "zset")
+    eq(c.cmd("ZCARD", "geo:sicily"), 2)
+    dist = float(c.cmd("GEODIST", "geo:sicily", "Palermo", "Catania"))
+    assert 165000 <= dist <= 168000, dist
+    dist_km = float(c.cmd("GEODIST", "geo:sicily", "Palermo", "Catania", "km"))
+    assert 165 <= dist_km <= 168, dist_km
+    eq(c.cmd("GEODIST", "geo:sicily", "Palermo", "Missing"), None)
+    pos = c.cmd("GEOPOS", "geo:sicily", "Palermo")
+    assert isinstance(pos, list) and len(pos) == 1
+    assert pos[0] is not None and len(pos[0]) == 2
+    assert abs(float(pos[0][0]) - 13.361389) < 0.01
+    assert abs(float(pos[0][1]) - 38.115556) < 0.01
+    eq(c.cmd("GEOPOS", "geo:sicily", "Missing"), [None])
+    gh = c.cmd("GEOHASH", "geo:sicily", "Palermo", "Missing")
+    assert isinstance(gh[0], bytes) and len(gh[0]) == 11
+    assert all(chr(ch) in "0123456789bcdefghjkmnpqrstuvwxyz" for ch in gh[0])
+    eq(gh[1], None)
+    res = c.cmd("GEOSEARCH", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC")
+    eq(res, [b"Palermo", b"Catania"])
+    res = c.cmd("GEOSEARCH", "geo:sicily", "FROMLONLAT", "15", "37", "BYBOX", "400", "400", "km", "ASC", "WITHCOORD", "WITHDIST", "WITHHASH")
+    eq([r[0] for r in res], [b"Catania", b"Palermo"])
+    assert len(res[0]) == 4 and isinstance(res[0][3], list) and len(res[0][3]) == 2
+    n = c.cmd("GEOSEARCHSTORE", "geo:dst", "geo:sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC", "COUNT", "1")
+    eq(n, 1)
+    eq(c.cmd("ZCARD", "geo:dst"), 1)
+    assert c.cmd("ZSCORE", "geo:dst", "Catania") is not None
+    n = c.cmd("GEOSEARCHSTORE", "geo:dstd", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "10", "km", "STOREDIST")
+    eq(n, 1)
+    d = float(c.cmd("ZSCORE", "geo:dstd", "Palermo"))
+    assert d < 1.0, d
+    res = c.cmd("GEORADIUS", "geo:sicily", "15", "37", "200", "km", "ASC")
+    eq(res, [b"Catania", b"Palermo"])
+    eq(c.cmd("GEORADIUS_RO", "geo:sicily", "15", "37", "200", "km", "ASC"), [b"Catania", b"Palermo"])
+    eq(c.cmd("GEORADIUS", "geo:sicily", "15", "37", "200", "km", "STORE", "geo:rstore"), 2)
+    eq(c.cmd("ZCARD", "geo:rstore"), 2)
+    res = c.cmd("GEORADIUSBYMEMBER", "geo:sicily", "Palermo", "200", "km", "ASC")
+    eq(res, [b"Palermo", b"Catania"])
+    eq(c.cmd("GEORADIUSBYMEMBER_RO", "geo:sicily", "Palermo", "200", "km", "ASC"), [b"Palermo", b"Catania"])
+    expect_err(lambda: c.cmd("GEOADD", "geo:sicily", "200", "0", "far"), "invalid longitude")
+    expect_err(lambda: c.cmd("GEODIST", "geo:sicily", "Palermo", "Catania", "yard"), "unsupported unit")
+    expect_err(lambda: c.cmd("GEOADD", "blist", "13", "38", "m"), "WRONGTYPE")
+    c.close()
+
+
 def main():
     if not os.path.exists(BIN):
         print("binary not found:", BIN)
@@ -1530,6 +1671,7 @@ def main():
         run_test("hashes", lambda: test_hashes(port))
         run_test("sets", lambda: test_sets(port))
         run_test("sorted sets", lambda: test_zsets(port))
+        run_test("bitmap / hyperloglog / geo", lambda: test_bitmap_hll_geo(port))
         run_test("pub/sub", lambda: test_pubsub(port))
         run_test("transactions / WATCH", lambda: test_transactions(port))
         run_test("server commands", lambda: test_server_commands(port))

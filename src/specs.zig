@@ -177,6 +177,23 @@ pub const CommandId = enum(u8) {
     ROLE = 152,
     WAIT = 153,
     LOLWUT = 154,
+    BITOP = 155,
+    BITPOS = 156,
+    BITFIELD = 157,
+    BITFIELD_RO = 158,
+    PFADD = 159,
+    PFCOUNT = 160,
+    PFMERGE = 161,
+    GEOADD = 162,
+    GEODIST = 163,
+    GEOHASH = 164,
+    GEOPOS = 165,
+    GEOSEARCH = 166,
+    GEOSEARCHSTORE = 167,
+    GEORADIUS = 168,
+    GEORADIUS_RO = 169,
+    GEORADIUSBYMEMBER = 170,
+    GEORADIUSBYMEMBER_RO = 171,
 };
 
 /// How a command locates the keys it reads or writes.
@@ -207,6 +224,7 @@ const k2 = KeySpec{ .mode = .range, .first = 1, .last = 2 };
 const k_all_args = KeySpec{ .mode = .range, .first = 1, .last = std.math.maxInt(usize) };
 const k_alt2 = KeySpec{ .mode = .range, .first = 1, .last = std.math.maxInt(usize), .step = 2 };
 const k_arg2 = KeySpec{ .mode = .range, .first = 2, .last = 2 };
+const k_arg2_all = KeySpec{ .mode = .range, .first = 2, .last = std.math.maxInt(usize) };
 const k_all_shards = KeySpec{ .mode = .all_shards };
 const k_zstore = KeySpec{ .mode = .numkeys, .numkeys_at = 2, .keys_start = 3, .dest = 1 };
 const k_sintercard = KeySpec{ .mode = .numkeys, .numkeys_at = 1, .keys_start = 2 };
@@ -447,6 +465,29 @@ pub const specs = [_]Spec{
     .{ .name = "ROLE", .arity = 1, .flags = "fast", .key = k_none },
     .{ .name = "WAIT", .arity = 3, .key = k_none },
     .{ .name = "LOLWUT", .arity = -1, .key = k_none },
+
+    // ---- bitmap extensions ----
+    .{ .name = "BITOP", .arity = -4, .flags = w(-4, "denyoom"), .key = k_arg2_all },
+    .{ .name = "BITPOS", .arity = -3, .flags = "readonly fast", .key = k1 },
+    .{ .name = "BITFIELD", .arity = -2, .flags = w(-2, "denyoom"), .key = k1 },
+    .{ .name = "BITFIELD_RO", .arity = -2, .flags = "readonly fast", .key = k1 },
+
+    // ---- hyperloglog ----
+    .{ .name = "PFADD", .arity = -2, .flags = w(-2, "denyoom fast"), .key = k1 },
+    .{ .name = "PFCOUNT", .arity = -2, .flags = "readonly", .key = k_all_args },
+    .{ .name = "PFMERGE", .arity = -2, .flags = w(-2, "denyoom"), .key = k_all_args },
+
+    // ---- geo ----
+    .{ .name = "GEOADD", .arity = -5, .flags = w(-5, "denyoom"), .key = k1 },
+    .{ .name = "GEODIST", .arity = -4, .flags = "readonly", .key = k1 },
+    .{ .name = "GEOHASH", .arity = -3, .flags = "readonly", .key = k1 },
+    .{ .name = "GEOPOS", .arity = -3, .flags = "readonly", .key = k1 },
+    .{ .name = "GEOSEARCH", .arity = -7, .flags = "readonly", .key = k1 },
+    .{ .name = "GEOSEARCHSTORE", .arity = -8, .flags = w(-8, "denyoom"), .key = k2 },
+    .{ .name = "GEORADIUS", .arity = -6, .flags = w(-6, "denyoom"), .key = k_all_args },
+    .{ .name = "GEORADIUS_RO", .arity = -6, .flags = "readonly", .key = k1 },
+    .{ .name = "GEORADIUSBYMEMBER", .arity = -5, .flags = w(-5, "denyoom"), .key = k_all_args },
+    .{ .name = "GEORADIUSBYMEMBER_RO", .arity = -5, .flags = "readonly", .key = k1 },
 };
 
 /// Compile-time parse of Spec.flags strings into packed flags. Unknown flag
