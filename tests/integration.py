@@ -1648,6 +1648,31 @@ def test_bitmap_hll_geo(port):
     res = c.cmd("GEORADIUSBYMEMBER", "geo:sicily", "Palermo", "200", "km", "ASC")
     eq(res, [b"Palermo", b"Catania"])
     eq(c.cmd("GEORADIUSBYMEMBER_RO", "geo:sicily", "Palermo", "200", "km", "ASC"), [b"Palermo", b"Catania"])
+    # GEOADD preserves the key TTL through GarnetApi readZSet/upsertZSet.
+    eq(c.cmd("GEOADD", "geo:ttl", "13", "38", "t1"), 1)
+    eq(c.cmd("EXPIRE", "geo:ttl", "100"), 1)
+    eq(c.cmd("GEOADD", "geo:ttl", "14", "39", "t2"), 1)
+    assert 90 <= c.cmd("TTL", "geo:ttl") <= 100
+    # GEOADD keeps non-GEO zset members and their scores intact.
+    eq(c.cmd("ZADD", "geo:mixed", "42", "plain"), 1)
+    eq(c.cmd("GEOADD", "geo:mixed", "13", "38", "m"), 1)
+    eq(c.cmd("ZSCORE", "geo:mixed", "plain"), b"42")
+    eq(c.cmd("ZCARD", "geo:mixed"), 2)
+    # GEOSEARCHSTORE with dest == source is safe (API snapshot owns members).
+    eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
+    eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:copy", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
+    eq(c.cmd("ZCARD", "geo:copy"), 2)
+    # STORE overwrites any destination type and clears its TTL.
+    eq(c.cmd("SET", "geo:over", "x", "EX", "100"), "OK")
+    eq(c.cmd("GEOSEARCHSTORE", "geo:over", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
+    eq(c.cmd("TYPE", "geo:over"), "zset")
+    eq(c.cmd("TTL", "geo:over"), -1)
+    # Empty results delete an existing destination of any type.
+    eq(c.cmd("SET", "geo:del", "v"), "OK")
+    eq(c.cmd("GEOSEARCHSTORE", "geo:del", "geo:sicily", "FROMLONLAT", "0", "0", "BYRADIUS", "1", "m"), 0)
+    eq(c.cmd("EXISTS", "geo:del"), 0)
+    eq(c.cmd("GEORADIUS", "geo:missing", "15", "37", "10", "km", "STORE", "geo:over"), 0)
+    eq(c.cmd("EXISTS", "geo:over"), 0)
     expect_err(lambda: c.cmd("GEOADD", "geo:sicily", "200", "0", "far"), "invalid longitude")
     expect_err(lambda: c.cmd("GEODIST", "geo:sicily", "Palermo", "Catania", "yard"), "unsupported unit")
     expect_err(lambda: c.cmd("GEOADD", "blist", "13", "38", "m"), "WRONGTYPE")

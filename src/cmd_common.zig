@@ -19,6 +19,9 @@ pub const StringOutput = garnet_api.StringOutput;
 pub const StringUpsert = garnet_api.StringUpsert;
 pub const KeyInfo = garnet_api.KeyInfo;
 pub const KeysOutput = garnet_api.KeysOutput;
+pub const ZSetEntry = garnet_api.ZSetEntry;
+pub const ZSetOutput = garnet_api.ZSetOutput;
+pub const ZSetUpsert = garnet_api.ZSetUpsert;
 pub const Status = garnet_api.Status;
 
 pub const msg_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";

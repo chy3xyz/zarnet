@@ -16,6 +16,9 @@ const StringUpsert = api_types.StringUpsert;
 const ValueType = api_types.ValueType;
 const KeyInfo = api_types.KeyInfo;
 const KeysOutput = api_types.KeysOutput;
+const ZSetEntry = api_types.ZSetEntry;
+const ZSetOutput = api_types.ZSetOutput;
+const ZSetUpsert = api_types.ZSetUpsert;
 
 pub const StoreBackend = struct {
     /// Reads a string value. `out.value` borrows from the store and stays
@@ -245,10 +248,89 @@ pub const StoreBackend = struct {
         dst_db.bumpVersion(key);
         return .created;
     }
+
+    /// Clone a sorted set into caller-owned memory, sorted by member for
+    /// deterministic iteration. Slices are allocated with alloc and freed by
+    /// ZSetOutput.deinit. Returns .not_found or .wrong_type with out empty.
+    /// out must be a fresh or already deinit'ed value: out.* = .{} does not
+    /// release any prior contents.
+    pub fn readZSet(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        out: *ZSetOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .zset => |*z| {
+                const count = z.scores.count();
+                if (count == 0) {
+                    out.* = .{ .entries = &.{}, .expire_at_ms = e.expire_at };
+                    return .found;
+                }
+                const entries = try alloc.alloc(ZSetEntry, count);
+                var filled: usize = 0;
+                errdefer {
+                    for (entries[0..filled]) |entry| alloc.free(entry.member);
+                    alloc.free(entries);
+                }
+                var it = z.scores.iterator();
+                while (it.next()) |kv| {
+                    const member = try alloc.dupe(u8, kv.key_ptr.*);
+                    entries[filled] = .{ .member = member, .score = kv.value_ptr.* };
+                    filled += 1;
+                }
+                std.mem.sort(ZSetEntry, entries, {}, zsetEntryLess);
+                out.* = .{ .entries = entries, .expire_at_ms = e.expire_at };
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Replace a sorted set value. Empty entries delete any existing key
+    /// regardless of its type (bumping its version) and return .deleted, or
+    /// .not_found if absent; overwrite is ignored in that case.
+    /// Otherwise an existing non-zset key yields .wrong_type unless overwrite
+    /// is true; member bytes are copied and the key version is bumped.
+    pub fn upsertZSet(sess: *const StorageSession, key: []const u8, input: ZSetUpsert) ApiError!Status {
+        const db = sess.db();
+        if (input.entries.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const existing = db.getEntry(key, sess.now());
+        if (existing) |e| {
+            switch (e.value) {
+                .zset => {},
+                else => {
+                    if (!input.overwrite) return .wrong_type;
+                },
+            }
+        }
+        const existed = existing != null;
+        const alloc = sess.store.alloc;
+        var z = store_mod.ZSet.init(alloc);
+        errdefer z.deinit(alloc);
+        for (input.entries) |entry| {
+            _ = try z.set(alloc, entry.member, entry.score);
+        }
+        try db.putEntry(key, .{ .value = .{ .zset = z }, .expire_at = input.expire_at_ms });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
 };
 
 fn lessKey(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+fn zsetEntryLess(_: void, a: ZSetEntry, b: ZSetEntry) bool {
+    return std.mem.order(u8, a.member, b.member) == .lt;
 }
 
 fn valueTypeOf(value: store_mod.Value) ValueType {

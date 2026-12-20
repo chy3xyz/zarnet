@@ -22,6 +22,9 @@ pub const StringOutput = api_types.StringOutput;
 pub const StringUpsert = api_types.StringUpsert;
 pub const KeyInfo = api_types.KeyInfo;
 pub const KeysOutput = api_types.KeysOutput;
+pub const ZSetEntry = api_types.ZSetEntry;
+pub const ZSetOutput = api_types.ZSetOutput;
+pub const ZSetUpsert = api_types.ZSetUpsert;
 
 pub fn GarnetApi(comptime Backend: type) type {
     return struct {
@@ -100,6 +103,29 @@ pub fn GarnetApi(comptime Backend: type) type {
             key: []const u8,
         ) ApiError!Status {
             return Backend.moveKey(src_sess, dst_sess, key);
+        }
+
+        /// Snapshot a live sorted set. Members are cloned with alloc and
+        /// owned by the caller through ZSetOutput.deinit. Returns .not_found
+        /// or .wrong_type without allocating.
+        pub fn readZSet(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            out: *ZSetOutput,
+        ) ApiError!Status {
+            return Backend.readZSet(sess, alloc, key, out);
+        }
+
+        /// Replace a sorted set value (or delete it when entries is empty).
+        /// Bumps the key version on success; preserves/sets expire_at_ms as
+        /// provided by the caller.
+        pub fn upsertZSet(
+            sess: *const StorageSession,
+            key: []const u8,
+            input: ZSetUpsert,
+        ) ApiError!Status {
+            return Backend.upsertZSet(sess, key, input);
         }
     };
 }
@@ -394,4 +420,91 @@ test "garnet api rename copy move preserve ttl and version semantics" {
     _ = try Default.upsertString(&s0, "mv", .{ .value = "second" });
     try std.testing.expectEqual(Status.already_exists, try Default.moveKey(&s0, &s1, "mv"));
     try std.testing.expect(Default.exists(&s0, "mv"));
+}
+
+test "garnet api zset lifecycle, overwrite, deletion and expiry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("geo:z");
+    g.addKey("geo:str");
+    g.addKey("geo:exp");
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var zout = ZSetOutput{};
+    var sout = StringOutput{};
+
+    // Missing key returns .not_found with an empty, non-owning output.
+    try std.testing.expectEqual(Status.not_found, try Default.readZSet(&sess, alloc, "geo:z", &zout));
+    try std.testing.expectEqual(@as(usize, 0), zout.entries.len);
+    try std.testing.expectEqual(@as(?i64, null), zout.expire_at_ms);
+    zout.deinit(alloc);
+
+    // Creating a zset copies members, bumps the version and keeps TTL metadata.
+    const seed = [_]ZSetEntry{
+        .{ .member = "Palermo", .score = 3479099956230698.0 },
+        .{ .member = "Catania", .score = 3479099956230699.0 },
+    };
+    const v0 = Default.watchVersion(&sess, "geo:z");
+    try std.testing.expectEqual(Status.created, try Default.upsertZSet(&sess, "geo:z", .{ .entries = &seed, .expire_at_ms = 9000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "geo:z") != v0);
+    try std.testing.expectEqual(ValueType.zset, Default.valueType(&sess, "geo:z"));
+    try std.testing.expectEqual(Status.found, try Default.readZSet(&sess, alloc, "geo:z", &zout));
+    try std.testing.expectEqual(@as(usize, 2), zout.entries.len);
+    // readZSet returns entries sorted by member.
+    try std.testing.expectEqualStrings("Catania", zout.entries[0].member);
+    try std.testing.expectEqual(@as(f64, 3479099956230699.0), zout.entries[0].score);
+    try std.testing.expectEqualStrings("Palermo", zout.entries[1].member);
+    try std.testing.expectEqual(@as(?i64, 9000), zout.expire_at_ms);
+    zout.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), zout.entries.len);
+
+    // Updating replaces the whole member set and uses the requested TTL.
+    const updated = [_]ZSetEntry{.{ .member = "Palermo", .score = 7.5 }};
+    const v1 = Default.watchVersion(&sess, "geo:z");
+    try std.testing.expectEqual(Status.updated, try Default.upsertZSet(&sess, "geo:z", .{ .entries = &updated, .expire_at_ms = 4000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "geo:z") != v1);
+    try std.testing.expectEqual(Status.found, try Default.readZSet(&sess, alloc, "geo:z", &zout));
+    try std.testing.expectEqual(@as(usize, 1), zout.entries.len);
+    try std.testing.expectEqualStrings("Palermo", zout.entries[0].member);
+    try std.testing.expectEqual(@as(f64, 7.5), zout.entries[0].score);
+    try std.testing.expectEqual(@as(?i64, 4000), zout.expire_at_ms);
+    zout.deinit(alloc);
+
+    // A non-zset key yields .wrong_type unless overwrite is requested.
+    _ = try Default.upsertString(&sess, "geo:str", .{ .value = "text", .expire_at_ms = 8000 });
+    try std.testing.expectEqual(Status.wrong_type, try Default.readZSet(&sess, alloc, "geo:str", &zout));
+    try std.testing.expectEqual(@as(usize, 0), zout.entries.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.upsertZSet(&sess, "geo:str", .{ .entries = &updated }));
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "geo:str"));
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, "geo:str", &sout));
+    try std.testing.expectEqualStrings("text", sout.value);
+    try std.testing.expectEqual(Status.updated, try Default.upsertZSet(&sess, "geo:str", .{ .entries = &updated, .overwrite = true }));
+    try std.testing.expectEqual(ValueType.zset, Default.valueType(&sess, "geo:str"));
+    try std.testing.expectEqual(Status.found, try Default.readZSet(&sess, alloc, "geo:str", &zout));
+    try std.testing.expectEqual(@as(?i64, null), zout.expire_at_ms);
+    zout.deinit(alloc);
+
+    // Empty entries delete the destination of any type and bump its version;
+    // deleting a missing key reports .not_found.
+    _ = try Default.upsertString(&sess, "geo:str", .{ .value = "again", .overwrite = true });
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "geo:str"));
+    const v2 = Default.watchVersion(&sess, "geo:str");
+    try std.testing.expectEqual(Status.deleted, try Default.upsertZSet(&sess, "geo:str", .{ .entries = &.{} }));
+    try std.testing.expect(Default.watchVersion(&sess, "geo:str") != v2);
+    try std.testing.expect(!Default.exists(&sess, "geo:str"));
+    try std.testing.expectEqual(Status.not_found, try Default.upsertZSet(&sess, "geo:missing", .{ .entries = &.{} }));
+
+    // Expiry is honored through the session timestamp.
+    try std.testing.expectEqual(Status.created, try Default.upsertZSet(&sess, "geo:exp", .{ .entries = &updated, .expire_at_ms = 1500 }));
+    try std.testing.expectEqual(Status.found, try Default.readZSet(&sess, alloc, "geo:exp", &zout));
+    zout.deinit(alloc);
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.not_found, try Default.readZSet(&sess, alloc, "geo:exp", &zout));
+    try std.testing.expectEqual(@as(usize, 0), zout.entries.len);
 }
