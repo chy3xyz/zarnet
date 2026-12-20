@@ -1,4 +1,6 @@
-//! Hash commands.
+//! Hash commands. Whole-value reads (HGETALL/HKEYS/HVALS/HSCAN/HRANDFIELD)
+//! stream through paged hash APIs without cloning the hash; single-field
+//! reads and writes use incremental APIs.
 
 const std = @import("std");
 const c = @import("cmd_common.zig");
@@ -9,26 +11,6 @@ const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
 const CommandId = specs.CommandId;
-
-const ReadOutcome = enum { found, missing, wrong_type };
-
-/// Snapshot a hash through GarnetApi. On .found the caller owns out and must
-/// release it with out.deinit(allocator). Whole-value commands (HGETALL,
-/// HKEYS, HVALS, HRANDFIELD, HSCAN) use this; single-field reads and writes
-/// use the incremental API so they stay O(1) per field.
-fn readHash(
-    sess: *const c.StorageSession,
-    alloc: c.Allocator,
-    key: []const u8,
-    out: *c.HashOutput,
-) !ReadOutcome {
-    switch (try c.GarnetApi.readHash(sess, alloc, key, out)) {
-        .found => return .found,
-        .not_found => return .missing,
-        .wrong_type => return .wrong_type,
-        else => unreachable,
-    }
-}
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
     var arena_state = std.heap.ArenaAllocator.init(srv.gpa);
@@ -122,18 +104,30 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .HGETALL => {
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.mapLen(0),
+            const key = args[1];
+            var total: usize = 0;
+            switch (c.GarnetApi.hashLen(&sess, key, &total)) {
+                .not_found => try out.mapLen(0),
                 .wrong_type => try c.wrongType(out),
                 .found => {
-                    defer hout.deinit(temp);
-                    try out.mapLen(hout.entries.len);
-                    for (hout.entries) |e| {
-                        try out.bulk(e.field);
-                        try out.bulk(e.value);
+                    try out.mapLen(total);
+                    var buf: [128]c.HashEntry = undefined;
+                    var cur: u64 = 0;
+                    while (true) {
+                        var page = c.HashPage{};
+                        switch (c.GarnetApi.hashEntriesPage(&sess, key, cur, buf[0..], &page)) {
+                            .found => {},
+                            else => unreachable,
+                        }
+                        for (page.entries) |entry| {
+                            try out.bulk(entry.field);
+                            try out.bulk(entry.value);
+                        }
+                        cur = page.next_cursor;
+                        if (cur == 0) break;
                     }
                 },
+                else => unreachable,
             }
             return true;
         },
@@ -151,17 +145,29 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
 
         .HKEYS, .HVALS => {
             const want_keys = id == .HKEYS;
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => try out.arrayLen(0),
+            const key = args[1];
+            var total: usize = 0;
+            switch (c.GarnetApi.hashLen(&sess, key, &total)) {
+                .not_found => try out.arrayLen(0),
                 .wrong_type => try c.wrongType(out),
                 .found => {
-                    defer hout.deinit(temp);
-                    try out.arrayLen(hout.entries.len);
-                    for (hout.entries) |e| {
-                        try out.bulk(if (want_keys) e.field else e.value);
+                    try out.arrayLen(total);
+                    var buf: [128]c.HashEntry = undefined;
+                    var cur: u64 = 0;
+                    while (true) {
+                        var page = c.HashPage{};
+                        switch (c.GarnetApi.hashEntriesPage(&sess, key, cur, buf[0..], &page)) {
+                            .found => {},
+                            else => unreachable,
+                        }
+                        for (page.entries) |entry| {
+                            try out.bulk(if (want_keys) entry.field else entry.value);
+                        }
+                        cur = page.next_cursor;
+                        if (cur == 0) break;
                     }
                 },
+                else => unreachable,
             }
             return true;
         },
@@ -298,47 +304,90 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 };
             }
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => {
-                    if (count != null) try out.arrayLen(0) else try out.nil();
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => {},
-            }
-            defer hout.deinit(temp);
-
-            const entries = hout.entries;
-            if (entries.len == 0) {
-                if (count != null) try out.arrayLen(0) else try out.nil();
-                return true;
-            }
+            const key = args[1];
             if (count) |n| {
+                var total: usize = 0;
+                switch (c.GarnetApi.hashLen(&sess, key, &total)) {
+                    .not_found => {
+                        try out.arrayLen(0);
+                        return true;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    .found => {},
+                    else => unreachable,
+                }
                 if (n >= 0) {
-                    c.shuffle(srv, c.HashEntry, entries);
-                    const take = @min(@as(usize, @intCast(n)), entries.len);
-                    try out.arrayLen(if (want_values) take * 2 else take);
-                    for (entries[0..take]) |item| {
-                        try out.bulk(item.field);
-                        if (want_values) try out.bulk(item.value);
+                    const take = @min(@as(usize, @intCast(n)), total);
+                    if (take == 0) {
+                        try out.arrayLen(0);
+                        return true;
+                    }
+                    const buf = try srv.gpa.alloc(c.HashEntry, take);
+                    defer srv.gpa.free(buf);
+                    var got: usize = 0;
+                    switch (c.GarnetApi.hashRandomDistinct(&sess, key, take, c.randomSeed(srv), buf, &got)) {
+                        .found => {
+                            try out.arrayLen(if (want_values) got * 2 else got);
+                            for (buf[0..got]) |item| {
+                                try out.bulk(item.field);
+                                if (want_values) try out.bulk(item.value);
+                            }
+                        },
+                        .not_found => try out.arrayLen(0),
+                        .wrong_type => try c.wrongType(out),
+                        else => unreachable,
                     }
                 } else {
-                    const take: usize = @intCast(-n);
-                    try out.arrayLen(if (want_values) take * 2 else take);
+                    const take: usize = @intCast(@abs(@as(i128, n)));
+                    if (total == 0) {
+                        try out.arrayLen(0);
+                        return true;
+                    }
+                    const elems: usize = if (want_values) blk: {
+                        const expanded: i128 = @as(i128, take) * 2;
+                        if (expanded > @as(i128, std.math.maxInt(usize))) {
+                            try out.err("ERR value is out of range");
+                            return true;
+                        }
+                        break :blk @intCast(expanded);
+                    } else take;
+                    try out.arrayLen(elems);
+                    var seed = c.randomSeed(srv);
                     var i: usize = 0;
                     while (i < take) : (i += 1) {
-                        const item = entries[c.randomBelow(srv, entries.len)];
-                        try out.bulk(item.field);
-                        if (want_values) try out.bulk(item.value);
+                        var item: ?c.HashEntry = null;
+                        switch (c.GarnetApi.hashRandomEntry(&sess, key, seed, &item)) {
+                            .found => {
+                                if (item) |entry| {
+                                    try out.bulk(entry.field);
+                                    if (want_values) try out.bulk(entry.value);
+                                } else {
+                                    try out.nil();
+                                    if (want_values) try out.nil();
+                                }
+                            },
+                            .not_found, .wrong_type => {
+                                try out.nil();
+                                if (want_values) try out.nil();
+                            },
+                            else => unreachable,
+                        }
+                        seed +%= 0x9e3779b97f4a7c15;
                     }
                 }
             } else {
-                const item = entries[c.randomBelow(srv, entries.len)];
-                try out.bulk(item.field);
+                var item: ?c.HashEntry = null;
+                switch (c.GarnetApi.hashRandomEntry(&sess, key, c.randomSeed(srv), &item)) {
+                    .found => {
+                        if (item) |entry| try out.bulk(entry.field) else try out.nil();
+                    },
+                    .not_found => try out.nil(),
+                    .wrong_type => try c.wrongType(out),
+                    else => unreachable,
+                }
             }
             return true;
         },
@@ -367,9 +416,10 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 }
             }
-            var hout = c.HashOutput{};
-            switch (try readHash(&sess, temp, args[1], &hout)) {
-                .missing => {
+            const key = args[1];
+            var total: usize = 0;
+            switch (c.GarnetApi.hashLen(&sess, key, &total)) {
+                .not_found => {
                     try out.arrayLen(2);
                     try out.bulk("0");
                     try out.arrayLen(0);
@@ -380,34 +430,46 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 },
                 .found => {},
+                else => unreachable,
             }
-            defer hout.deinit(temp);
 
-            var matches: std.ArrayList(c.HashEntry) = .empty;
-            defer matches.deinit(temp);
-            for (hout.entries) |e| {
-                if (pattern.len != 1 or pattern[0] != '*') {
-                    if (!util.globMatch(pattern, e.field)) continue;
+            var matched: std.ArrayList(c.HashEntry) = .empty;
+            defer matched.deinit(temp);
+            var buf: [64]c.HashEntry = undefined;
+            var cur: u64 = cursor;
+            while (true) {
+                const remaining = count - matched.items.len;
+                const limit = @min(remaining, buf.len);
+                var page = c.HashPage{};
+                switch (c.GarnetApi.hashEntriesPage(&sess, key, cur, buf[0..limit], &page)) {
+                    .found => {},
+                    .not_found => {
+                        cur = 0;
+                        break;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
                 }
-                try matches.append(temp, e);
+                for (page.entries) |entry| {
+                    if (pattern.len != 1 or pattern[0] != '*') {
+                        if (!util.globMatch(pattern, entry.field)) continue;
+                    }
+                    try matched.append(temp, entry);
+                }
+                cur = page.next_cursor;
+                if (cur == 0 or matched.items.len >= count) break;
             }
-            const start: usize = @intCast(cursor);
-            if (start >= matches.items.len) {
-                try out.arrayLen(2);
-                try out.bulk("0");
-                try out.arrayLen(0);
-                return true;
-            }
-            const end = @min(matches.items.len, start + count);
-            const next: u64 = if (end >= matches.items.len) 0 else @intCast(end);
             var cbuf: [24]u8 = undefined;
-            const cs = std.fmt.bufPrint(&cbuf, "{d}", .{next}) catch unreachable;
+            const cs = std.fmt.bufPrint(&cbuf, "{d}", .{cur}) catch unreachable;
             try out.arrayLen(2);
             try out.bulk(cs);
-            try out.arrayLen((end - start) * 2);
-            for (matches.items[start..end]) |e| {
-                try out.bulk(e.field);
-                try out.bulk(e.value);
+            try out.arrayLen(matched.items.len * 2);
+            for (matched.items) |entry| {
+                try out.bulk(entry.field);
+                try out.bulk(entry.value);
             }
             return true;
         },
