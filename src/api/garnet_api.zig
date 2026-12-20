@@ -35,6 +35,9 @@ pub const ListRemOutcome = api_types.ListRemOutcome;
 pub const ListInsertStatus = api_types.ListInsertStatus;
 pub const ListInsertOutcome = api_types.ListInsertOutcome;
 pub const ListMoveStatus = api_types.ListMoveStatus;
+pub const ListRangeView = api_types.ListRangeView;
+pub const ListPosQuery = api_types.ListPosQuery;
+pub const ListPosOutput = api_types.ListPosOutput;
 pub const SetOutput = api_types.SetOutput;
 pub const SetUpsert = api_types.SetUpsert;
 pub const SetAddStatus = api_types.SetAddStatus;
@@ -42,6 +45,7 @@ pub const SetAddOutcome = api_types.SetAddOutcome;
 pub const SetRemoveStatus = api_types.SetRemoveStatus;
 pub const SetRemoveOutcome = api_types.SetRemoveOutcome;
 pub const SetMoveStatus = api_types.SetMoveStatus;
+pub const SetMembersPage = api_types.SetMembersPage;
 pub const HashEntry = api_types.HashEntry;
 pub const HashOutput = api_types.HashOutput;
 pub const HashUpsert = api_types.HashUpsert;
@@ -210,6 +214,33 @@ pub fn GarnetApi(comptime Backend: type) type {
             return Backend.listIndex(sess, key, index, out);
         }
 
+        /// Borrow a range of a live list without cloning. Items remain valid
+        /// only while the caller holds the key shard lock without mutating the
+        /// list; out-of-range requests yield an empty view.
+        pub fn listRange(
+            sess: *const StorageSession,
+            key: []const u8,
+            start: i64,
+            stop: i64,
+            out: *ListRangeView,
+        ) Status {
+            return Backend.listRange(sess, key, start, stop, out);
+        }
+
+        /// Scan a live list for LPOS semantics and return matching indices in
+        /// caller-owned ListPosOutput (released with deinit). No element
+        /// snapshot is taken.
+        pub fn listPos(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            target: []const u8,
+            query: ListPosQuery,
+            out: *ListPosOutput,
+        ) ApiError!Status {
+            return Backend.listPos(sess, alloc, key, target, query, out);
+        }
+
         /// Push items onto a list in place (LPUSH/RPUSH/LPUSHX/RPUSHX).
         /// Preserves TTL, bumps the version on non-empty writes, and creates a
         /// new list without TTL unless only_existing is set.
@@ -319,6 +350,45 @@ pub fn GarnetApi(comptime Backend: type) type {
         /// O(1) membership check without snapshotting the set.
         pub fn setIsMember(sess: *const StorageSession, key: []const u8, member: []const u8, out: *bool) Status {
             return Backend.setIsMember(sess, key, member, out);
+        }
+
+        /// Read a page of set members without snapshotting. cursor is the
+        /// hash-map slot cursor returned by the previous page (0 to start);
+        /// members borrow storage into the caller-provided buf. next_cursor is
+        /// 0 once iteration is complete. Cursors past capacity are clamped.
+        pub fn setMembersPage(
+            sess: *const StorageSession,
+            key: []const u8,
+            cursor: u64,
+            buf: [][]const u8,
+            out: *SetMembersPage,
+        ) Status {
+            return Backend.setMembersPage(sess, key, cursor, buf, out);
+        }
+
+        /// Pick one random member of a live set without snapshotting. The
+        /// returned slice borrows storage; null only for an empty set.
+        pub fn setRandomMember(
+            sess: *const StorageSession,
+            key: []const u8,
+            seed: u64,
+            out_member: *?[]const u8,
+        ) Status {
+            return Backend.setRandomMember(sess, key, seed, out_member);
+        }
+
+        /// Reservoir-sample up to count distinct random members without a full
+        /// snapshot, writing borrowed slices into out_members and the actual
+        /// count into out_len.
+        pub fn setRandomDistinct(
+            sess: *const StorageSession,
+            key: []const u8,
+            count: usize,
+            seed: u64,
+            out_members: [][]const u8,
+            out_len: *usize,
+        ) Status {
+            return Backend.setRandomDistinct(sess, key, count, seed, out_members, out_len);
         }
 
         /// Add members to a set in place (SADD semantics).
@@ -1503,4 +1573,172 @@ test "garnet api incremental set writes preserve ttl and versions" {
     try std.testing.expectEqual(Status.wrong_type, try Default.setPopRandom(&sess, alloc, "is:str", null, 1, &sout));
     try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:m1", "c", &member));
     try std.testing.expect(member);
+}
+
+test "garnet api list range and pos read without full snapshot" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "ir:l", "ir:str" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    var view = ListRangeView{};
+    try std.testing.expectEqual(Status.not_found, Default.listRange(&sess, "ir:l", 0, -1, &view));
+    try std.testing.expectEqual(@as(usize, 0), view.items.len);
+    var pout = ListPosOutput{};
+    try std.testing.expectEqual(Status.not_found, try Default.listPos(&sess, alloc, "ir:l", "a", .{}, &pout));
+    try std.testing.expectEqual(@as(usize, 0), pout.indices.len);
+    pout.deinit(alloc);
+
+    const items = [_][]const u8{ "a", "b", "a", "c", "a", "d" };
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "ir:l", .{ .items = &items }));
+    const v0 = Default.watchVersion(&sess, "ir:l");
+
+    try std.testing.expectEqual(Status.found, Default.listRange(&sess, "ir:l", 0, -1, &view));
+    try std.testing.expectEqual(@as(usize, 6), view.items.len);
+    try std.testing.expectEqualStrings("a", view.items[0]);
+    try std.testing.expectEqualStrings("d", view.items[5]);
+    try std.testing.expectEqual(Status.found, Default.listRange(&sess, "ir:l", 1, 3, &view));
+    try std.testing.expectEqual(@as(usize, 3), view.items.len);
+    try std.testing.expectEqualStrings("b", view.items[0]);
+    try std.testing.expectEqualStrings("a", view.items[1]);
+    try std.testing.expectEqualStrings("c", view.items[2]);
+    try std.testing.expectEqual(Status.found, Default.listRange(&sess, "ir:l", -2, -1, &view));
+    try std.testing.expectEqual(@as(usize, 2), view.items.len);
+    try std.testing.expectEqualStrings("a", view.items[0]);
+    try std.testing.expectEqualStrings("d", view.items[1]);
+    try std.testing.expectEqual(Status.found, Default.listRange(&sess, "ir:l", 10, 20, &view));
+    try std.testing.expectEqual(@as(usize, 0), view.items.len);
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "ir:l"));
+
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{}, &pout));
+    try std.testing.expectEqual(@as(usize, 1), pout.indices.len);
+    try std.testing.expectEqual(@as(usize, 0), pout.indices[0]);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{ .count = 0 }, &pout));
+    try std.testing.expectEqual(@as(usize, 3), pout.indices.len);
+    try std.testing.expectEqual(@as(usize, 0), pout.indices[0]);
+    try std.testing.expectEqual(@as(usize, 2), pout.indices[1]);
+    try std.testing.expectEqual(@as(usize, 4), pout.indices[2]);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{ .rank = -1 }, &pout));
+    try std.testing.expectEqual(@as(usize, 1), pout.indices.len);
+    try std.testing.expectEqual(@as(usize, 4), pout.indices[0]);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{ .rank = -1, .count = 2 }, &pout));
+    try std.testing.expectEqual(@as(usize, 2), pout.indices.len);
+    try std.testing.expectEqual(@as(usize, 4), pout.indices[0]);
+    try std.testing.expectEqual(@as(usize, 2), pout.indices[1]);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{ .count = 0, .maxlen = 3 }, &pout));
+    try std.testing.expectEqual(@as(usize, 2), pout.indices.len);
+    try std.testing.expectEqual(@as(usize, 0), pout.indices[0]);
+    try std.testing.expectEqual(@as(usize, 2), pout.indices[1]);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "zzz", .{ .count = 0 }, &pout));
+    try std.testing.expectEqual(@as(usize, 0), pout.indices.len);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPos(&sess, alloc, "ir:l", "a", .{ .rank = std.math.minInt(i64) }, &pout));
+    try std.testing.expectEqual(@as(usize, 0), pout.indices.len);
+    pout.deinit(alloc);
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "ir:l"));
+
+    _ = try Default.upsertString(&sess, "ir:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.listRange(&sess, "ir:str", 0, -1, &view));
+    try std.testing.expectEqual(Status.wrong_type, try Default.listPos(&sess, alloc, "ir:str", "a", .{}, &pout));
+}
+
+test "garnet api set paged and random reads avoid snapshots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "ir:s", "ir:str" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    var buf: [2][]const u8 = undefined;
+    var page = SetMembersPage{};
+    try std.testing.expectEqual(Status.not_found, Default.setMembersPage(&sess, "ir:s", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.members.len);
+    var picked: ?[]const u8 = null;
+    try std.testing.expectEqual(Status.not_found, Default.setRandomMember(&sess, "ir:s", 1, &picked));
+    try std.testing.expectEqual(@as(?[]const u8, null), picked);
+    var sample: [5][]const u8 = undefined;
+    var sample_len: usize = 0;
+    try std.testing.expectEqual(Status.not_found, Default.setRandomDistinct(&sess, "ir:s", 3, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+
+    const members = [_][]const u8{ "a", "b", "c", "d", "e" };
+    try std.testing.expectEqual(SetAddStatus.created, (try Default.setAdd(&sess, "ir:s", &members)).status);
+    const v0 = Default.watchVersion(&sess, "ir:s");
+
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+    var cursor: u64 = 0;
+    var pages: usize = 0;
+    while (true) {
+        try std.testing.expectEqual(Status.found, Default.setMembersPage(&sess, "ir:s", cursor, buf[0..], &page));
+        for (page.members) |m| try seen.put(m, {});
+        pages += 1;
+        cursor = page.next_cursor;
+        if (cursor == 0) break;
+        try std.testing.expect(pages < 10);
+    }
+    try std.testing.expectEqual(@as(usize, 5), seen.count());
+
+    // Empty buffer and a cursor past capacity are safe and finish iteration.
+    try std.testing.expectEqual(Status.found, Default.setMembersPage(&sess, "ir:s", 0, &.{}, &page));
+    try std.testing.expectEqual(@as(usize, 0), page.members.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.found, Default.setMembersPage(&sess, "ir:s", std.math.maxInt(u64), buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.members.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+
+    // Single random picks always belong to the live set.
+    var seed: u64 = 7;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        try std.testing.expectEqual(Status.found, Default.setRandomMember(&sess, "ir:s", seed, &picked));
+        var present = false;
+        try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "ir:s", picked.?, &present));
+        try std.testing.expect(present);
+        seed +%= 0x9e3779b97f4a7c15;
+    }
+
+    // Distinct sampling caps at set size, uses only the caller's buffer, and
+    // never returns duplicates.
+    try std.testing.expectEqual(Status.found, Default.setRandomDistinct(&sess, "ir:s", 0, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.found, Default.setRandomDistinct(&sess, "ir:s", 3, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 3), sample_len);
+    for (sample[0..sample_len], 0..) |m, idx| {
+        var present = false;
+        try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "ir:s", m, &present));
+        try std.testing.expect(present);
+        for (sample[0..idx]) |prev| try std.testing.expect(!std.mem.eql(u8, prev, m));
+    }
+    try std.testing.expectEqual(Status.found, Default.setRandomDistinct(&sess, "ir:s", 10, 12, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 5), sample_len);
+    try std.testing.expectEqual(Status.found, Default.setRandomDistinct(&sess, "ir:s", 5, 13, buf[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 2), sample_len);
+    try std.testing.expect(!std.mem.eql(u8, buf[0], buf[1]));
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "ir:s"));
+
+    _ = try Default.upsertString(&sess, "ir:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.setMembersPage(&sess, "ir:str", 0, buf[0..], &page));
+    try std.testing.expectEqual(Status.wrong_type, Default.setRandomMember(&sess, "ir:str", 1, &picked));
+    try std.testing.expectEqual(Status.wrong_type, Default.setRandomDistinct(&sess, "ir:str", 2, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "ir:str"));
 }

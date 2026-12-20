@@ -26,11 +26,15 @@ const ListSetStatus = api_types.ListSetStatus;
 const ListRemOutcome = api_types.ListRemOutcome;
 const ListInsertOutcome = api_types.ListInsertOutcome;
 const ListMoveStatus = api_types.ListMoveStatus;
+const ListRangeView = api_types.ListRangeView;
+const ListPosQuery = api_types.ListPosQuery;
+const ListPosOutput = api_types.ListPosOutput;
 const SetOutput = api_types.SetOutput;
 const SetUpsert = api_types.SetUpsert;
 const SetAddOutcome = api_types.SetAddOutcome;
 const SetRemoveOutcome = api_types.SetRemoveOutcome;
 const SetMoveStatus = api_types.SetMoveStatus;
+const SetMembersPage = api_types.SetMembersPage;
 const HashEntry = api_types.HashEntry;
 const HashOutput = api_types.HashOutput;
 const HashUpsert = api_types.HashUpsert;
@@ -564,6 +568,76 @@ pub const StoreBackend = struct {
         }
     }
 
+    /// Borrow a slice of a live list by signed [start, stop] indices without
+    /// cloning. On .found out.items borrows storage and remains valid only
+    /// while the caller holds the key shard lock without mutating the list.
+    /// Out-of-range ranges yield an empty view.
+    pub fn listRange(
+        sess: *const StorageSession,
+        key: []const u8,
+        start: i64,
+        stop: i64,
+        out: *ListRangeView,
+    ) Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .list => |*l| {
+                const r = util.normalizeRange(start, stop, l.items.len);
+                if (!r.empty) out.items = l.items[r.start .. r.stop + 1];
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Scan a live list in place for LPOS semantics, collecting matching
+    /// indices into out.indices (allocated with alloc; caller releases with
+    /// ListPosOutput.deinit). No element snapshot is taken.
+    pub fn listPos(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        target: []const u8,
+        query: ListPosQuery,
+        out: *ListPosOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .wrong_type,
+        };
+        const n = list.items.len;
+        const forward = query.rank > 0;
+        const want: u64 = if (query.rank > 0)
+            @intCast(query.rank)
+        else
+            @intCast(-@as(i128, query.rank));
+        var results: std.ArrayList(usize) = .empty;
+        errdefer results.deinit(alloc);
+        var matched: u64 = 0;
+        var scanned: usize = 0;
+        var step: usize = if (forward) 0 else n;
+        while (if (forward) step < n else step > 0) {
+            if (query.maxlen != 0 and scanned >= query.maxlen) break;
+            const idx = if (forward) step else step - 1;
+            if (std.mem.eql(u8, list.items[idx], target)) {
+                matched += 1;
+                if (matched >= want) {
+                    try results.append(alloc, idx);
+                    if (query.count) |cn| {
+                        if (cn != 0 and results.items.len >= cn) break;
+                    } else break;
+                }
+            }
+            scanned += 1;
+            if (forward) step += 1 else step -= 1;
+        }
+        out.indices = try results.toOwnedSlice(alloc);
+        return .found;
+    }
+
     /// Push items onto a list in place. LPUSH order is preserved (each item
     /// is prepended in argument order); existing entries are shifted once.
     /// An existing list keeps its TTL and is bumped only when items is
@@ -1011,6 +1085,107 @@ pub const StoreBackend = struct {
             },
             else => return .wrong_type,
         }
+    }
+
+    /// Read a page of members from a live set without snapshotting. cursor is
+    /// the hash-map slot offset returned by the previous page (0 to start);
+    /// members borrow storage into the caller-provided buf and remain valid
+    /// only while the caller holds the key shard lock without mutating the
+    /// set. next_cursor is 0 once iteration has reached the end. A cursor past
+    /// the current capacity is clamped and yields an empty final page.
+    pub fn setMembersPage(
+        sess: *const StorageSession,
+        key: []const u8,
+        cursor: u64,
+        buf: [][]const u8,
+        out: *SetMembersPage,
+    ) Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const set = switch (e.value) {
+            .set => |*s| s,
+            else => return .wrong_type,
+        };
+        const capacity: u64 = set.capacity();
+        if (buf.len == 0 or set.count() == 0) return .found;
+        var it = set.iterator();
+        it.index = @intCast(@min(cursor, capacity));
+        var n: usize = 0;
+        while (n < buf.len) {
+            const kv = it.next() orelse break;
+            buf[n] = kv.key_ptr.*;
+            n += 1;
+        }
+        out.members = buf[0..n];
+        out.next_cursor = if (@as(u64, it.index) >= capacity) 0 else @as(u64, it.index);
+        return .found;
+    }
+
+    /// Pick one random member from a live set without snapshotting. out_member
+    /// borrows storage (null only for an empty set) and stays valid while the
+    /// key shard lock is held. The caller supplies fresh seed randomness.
+    pub fn setRandomMember(
+        sess: *const StorageSession,
+        key: []const u8,
+        seed: u64,
+        out_member: *?[]const u8,
+    ) Status {
+        out_member.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const set = switch (e.value) {
+            .set => |*s| s,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(set.count());
+        if (n == 0) return .found;
+        var state = seed;
+        const target_idx: usize = @intCast(nextRandom(&state) % n);
+        var it = set.iterator();
+        var idx: usize = 0;
+        while (it.next()) |kv| : (idx += 1) {
+            if (idx == target_idx) {
+                out_member.* = kv.key_ptr.*;
+                break;
+            }
+        }
+        return .found;
+    }
+
+    /// Select up to count distinct random members from a live set using
+    /// reservoir sampling over the live map, writing borrowed member slices
+    /// into out_members and the actual count into out_len. No full snapshot is
+    /// allocated or copied; only the caller-provided result buffer is used.
+    pub fn setRandomDistinct(
+        sess: *const StorageSession,
+        key: []const u8,
+        count: usize,
+        seed: u64,
+        out_members: [][]const u8,
+        out_len: *usize,
+    ) Status {
+        out_len.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const set = switch (e.value) {
+            .set => |*s| s,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(set.count());
+        if (n == 0 or count == 0 or out_members.len == 0) return .found;
+        const k = @min(count, @min(n, out_members.len));
+        var state = seed;
+        var it = set.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 1) {
+            const member = kv.key_ptr.*;
+            if (i < k) {
+                out_members[i] = member;
+            } else {
+                const j: usize = @intCast(nextRandom(&state) % (i + 1));
+                if (j < k) out_members[j] = member;
+            }
+        }
+        out_len.* = k;
+        return .found;
     }
 
     /// Add members to a set in place. All member copies and map capacity are

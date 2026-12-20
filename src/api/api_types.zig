@@ -179,6 +179,41 @@ pub const SetUpsert = struct {
     overwrite: bool = false,
 };
 
+/// Borrowed view of a list range returned by listRange. Items and their bytes
+/// borrow storage and remain valid only while the caller holds the key shard
+/// lock without mutating the list; no snapshot copy is made.
+pub const ListRangeView = struct {
+    items: []const []const u8 = &.{},
+};
+
+/// Options for list position lookup (LPOS). rank must be non-zero.
+pub const ListPosQuery = struct {
+    rank: i64 = 1,
+    count: ?usize = null,
+    maxlen: usize = 0,
+};
+
+/// Owned list of matching positions returned by listPos. indices is allocated
+/// with the caller's allocator and released with deinit.
+pub const ListPosOutput = struct {
+    indices: []usize = &.{},
+
+    pub fn deinit(self: *ListPosOutput, alloc: std.mem.Allocator) void {
+        if (self.indices.len != 0) alloc.free(self.indices);
+        self.* = .{};
+    }
+};
+
+/// Borrowed page of set members filled by setMembersPage. members points into
+/// the caller-provided buffer; slices borrow storage and stay valid only while
+/// the caller holds the key shard lock without mutating the set. next_cursor
+/// is 0 when iteration is complete, otherwise the hash-map slot cursor to
+/// pass to the next call.
+pub const SetMembersPage = struct {
+    members: []const []const u8 = &.{},
+    next_cursor: u64 = 0,
+};
+
 /// Outcome status of an incremental list push (LPUSH/RPUSH/LPUSHX/RPUSHX).
 pub const ListPushStatus = enum {
     /// A new list key was created.
