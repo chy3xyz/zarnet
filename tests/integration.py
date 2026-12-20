@@ -713,6 +713,23 @@ def test_hashes(port):
     eq(c.cmd("HLEN", "h"), 0)
     eq(c.cmd("HGETALL", "h"), [])
     expect_err(lambda: c.cmd("HGET", "nope_type_err", "f") if False else c.cmd("HSET", "str2", "f"), "wrong number")
+    # Incremental API semantics: TTL survives in-place writes and a no-op HSET
+    # neither rewrites the key nor bumps its WATCH version.
+    eq(c.cmd("HSET", "ht", "f", "1", "g", "2"), 2)
+    eq(c.cmd("PEXPIRE", "ht", "100000"), 1)
+    eq(c.cmd("HSET", "ht", "f", "10"), 0)
+    eq(c.cmd("HINCRBY", "ht", "n", "5"), 5)
+    eq(c.cmd("HINCRBYFLOAT", "ht", "g", "0.5"), b"2.5")
+    eq(c.cmd("HDEL", "ht", "n"), 1)
+    ttl = c.cmd("PTTL", "ht")
+    assert 90000 <= ttl <= 100000, ttl
+    eq(c.cmd("WATCH", "ht"), "OK")
+    eq(c.cmd("HSET", "ht", "f", "10"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "ht:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("HDEL", "ht", "f", "g"), 2)
+    eq(c.cmd("EXISTS", "ht"), 0)
     c.cmd("SET", "strkey", "v")
     expect_err(lambda: c.cmd("HGET", "strkey", "f"), "WRONGTYPE")
     c.close()
@@ -969,6 +986,20 @@ def test_zsets(port):
     eq(c.cmd("ZADD", "zalias2", "10", "b"), 1)
     eq(c.cmd("ZDIFFSTORE", "zalias", "2", "zalias", "zalias2"), 2)
     eq(c.cmd("ZRANGE", "zalias", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"3"])
+    # Incremental ZSET writes preserve TTL and skip no-op version bumps.
+    eq(c.cmd("ZADD", "zttl", "1", "a", "2", "b"), 2)
+    eq(c.cmd("PEXPIRE", "zttl", "100000"), 1)
+    eq(c.cmd("ZADD", "zttl", "3", "c"), 1)
+    eq(c.cmd("ZINCRBY", "zttl", "1", "a"), b"2")
+    eq(c.cmd("ZREM", "zttl", "b"), 1)
+    ttl = c.cmd("PTTL", "zttl")
+    assert 90000 <= ttl <= 100000, ttl
+    eq(c.cmd("WATCH", "zttl"), "OK")
+    eq(c.cmd("ZADD", "zttl", "2", "a"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "zttl:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("UNWATCH"), "OK")
     # Wrong type
     c.cmd("SET", "s1", "v")
     expect_err(lambda: c.cmd("ZSCORE", "s1", "a"), "WRONGTYPE")
@@ -1813,20 +1844,68 @@ def test_observability(port):
     eq(c.cmd("LATENCY", "LATEST"), [])
     eq(c.cmd("LATENCY", "HISTORY", "command"), [])
     eq(c.cmd("LATENCY", "RESET"), 0)
-    eq(len(c.cmd("LATENCY", "HELP")), 4)
+    eq(len(c.cmd("LATENCY", "HELP")), 5)
     expect_err(lambda: c.cmd("LATENCY", "NOPE"), "Unknown LATENCY")
+    # latency-tracking defaults on and rejects malformed values.
+    eq(c.cmd("CONFIG", "GET", "latency-tracking"), [b"latency-tracking", b"yes"])
+    expect_err(lambda: c.cmd("CONFIG", "SET", "latency-tracking", "maybe"), "Invalid argument")
+    # Latency histogram: cumulative buckets per command, filterable, reset by
+    # CONFIG RESETSTAT and paused while latency-tracking is off.
+    eq(c.cmd("CONFIG", "RESETSTAT"), "OK")
+    for _ in range(3):
+        eq(c.cmd("ECHO", "hist-probe"), b"hist-probe")
+    hist = c.cmd("LATENCY", "HISTOGRAM", "echo")
+    eq(len(hist), 2)
+    eq(hist[0], b"echo")
+    hinfo = hist[1]
+    eq(hinfo[0], b"calls")
+    calls = hinfo[1]
+    assert isinstance(calls, int) and calls >= 3, hinfo
+    eq(hinfo[2], b"histogram_usec")
+    buckets = hinfo[3]
+    assert len(buckets) >= 2 and len(buckets) % 2 == 0, buckets
+    last_cum = 0
+    for i in range(0, len(buckets), 2):
+        upper, cum = buckets[i], buckets[i + 1]
+        assert isinstance(upper, int) and isinstance(cum, int)
+        assert cum >= last_cum
+        last_cum = cum
+    eq(last_cum, calls)
+    eq(c.cmd("LATENCY", "HISTOGRAM", "nosuchcmd"), [])
+    eq(len(c.cmd("LATENCY", "HISTOGRAM", "ECHO", "echo")), 2)
+    eq(c.cmd("CONFIG", "RESETSTAT"), "OK")
+    eq(c.cmd("LATENCY", "HISTOGRAM", "echo"), [])
+    eq(c.cmd("CONFIG", "SET", "latency-tracking", "no"), "OK")
+    eq(c.cmd("CONFIG", "GET", "latency-tracking"), [b"latency-tracking", b"no"])
+    c.cmd("ECHO", "untracked")
+    eq(c.cmd("LATENCY", "HISTOGRAM", "echo"), [])
+    eq(c.cmd("CONFIG", "SET", "latency-tracking", "yes"), "OK")
+    c.cmd("ECHO", "tracked-again")
+    assert len(c.cmd("LATENCY", "HISTOGRAM", "echo")) == 2
+    # Latency events: disable slowlog so long commands classify as "command".
+    eq(c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "-1"), "OK")
     eq(c.cmd("CONFIG", "SET", "latency-monitor-threshold", "1"), "OK")
-    c.cmd("SET", "lat:big", "x" * 2000000)
-    latest = c.cmd("LATENCY", "LATEST")
-    if latest:
-        ev = latest[0]
-        eq(len(ev), 4)
-        eq(ev[0], b"command")
-        assert isinstance(ev[1], int) and ev[2] >= 1 and ev[3] >= ev[2]
-        hist = c.cmd("LATENCY", "HISTORY", "command")
-        assert len(hist) >= 1 and len(hist[0]) == 2
-        assert c.cmd("LATENCY", "RESET") >= 1
+    payload = "x" * 32000000
+    latest = []
+    for _ in range(3):
+        c.cmd("SET", "lat:big", payload)
+        latest = c.cmd("LATENCY", "LATEST")
+        if latest:
+            break
+    assert latest, "expected a latency event above 1ms"
+    ev = latest[0]
+    eq(len(ev), 4)
+    eq(ev[0], b"command")
+    assert isinstance(ev[1], int) and ev[2] >= 1 and ev[3] >= ev[2]
+    hist = c.cmd("LATENCY", "HISTORY", "command")
+    assert len(hist) >= 1 and len(hist[0]) == 2
+    assert c.cmd("LATENCY", "RESET") >= 1
     eq(c.cmd("CONFIG", "SET", "latency-monitor-threshold", "0"), "OK")
+    # RESET itself exceeded the 1ms threshold and was recorded after replying;
+    # clear once more with monitoring off so LATEST is deterministically empty.
+    c.cmd("LATENCY", "RESET")
+    eq(c.cmd("LATENCY", "LATEST"), [])
+    eq(c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "10000"), "OK")
     # COMMAND GETKEYS
     eq(c.cmd("COMMAND", "GETKEYS", "GET", "gk"), [b"gk"])
     eq(c.cmd("COMMAND", "GETKEYS", "MSET", "a", "1", "b", "2"), [b"a", b"b"])
@@ -1836,6 +1915,71 @@ def test_observability(port):
     expect_err(lambda: c.cmd("COMMAND", "GETKEYS", "NO_SUCH", "a"), "Invalid command specified")
     expect_err(lambda: c.cmd("COMMAND", "GETKEYS", "GET"), "Invalid number of arguments")
     c.close()
+
+
+def test_observability_persistence():
+    d = tempfile.mkdtemp(prefix="zarnet-obs-")
+    srv = ServerProc(d, [])
+    try:
+        c = Client(srv.port)
+        eq(c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "0"), "OK")
+        c.cmd("SLOWLOG", "RESET")
+        eq(c.cmd("ECHO", "slow-entry-1"), b"slow-entry-1")
+        eq(c.cmd("ECHO", "slow-entry-2"), b"slow-entry-2")
+        entries = c.cmd("SLOWLOG", "GET", "10")
+        assert any(e[3] == [b"ECHO", b"slow-entry-1"] for e in entries), entries
+        assert any(e[3] == [b"ECHO", b"slow-entry-2"] for e in entries), entries
+        # Drive a latency event above 1ms.
+        eq(c.cmd("CONFIG", "SET", "latency-monitor-threshold", "1"), "OK")
+        payload = "x" * 32000000
+        latest = []
+        for _ in range(3):
+            c.cmd("SET", "lat:big", payload)
+            latest = c.cmd("LATENCY", "LATEST")
+            if latest:
+                break
+        assert latest, "expected a latency event above 1ms"
+        ev_name = latest[0][0]
+        hist_before = c.cmd("LATENCY", "HISTORY", ev_name)
+        assert len(hist_before) >= 1, hist_before
+        c.close()
+        srv.proc.kill()
+        srv.proc.wait()
+    finally:
+        srv.stop()
+    assert os.path.exists(os.path.join(d, "slowlog.state"))
+    assert os.path.exists(os.path.join(d, "latency.state"))
+    # Restart with the same dir: thresholds return to defaults while persisted
+    # SLOWLOG entries and LATENCY events remain visible.
+    srv2 = ServerProc(d, [])
+    try:
+        c = Client(srv2.port)
+        eq(c.cmd("CONFIG", "GET", "slowlog-log-slower-than"), [b"slowlog-log-slower-than", b"10000"])
+        eq(c.cmd("CONFIG", "GET", "latency-monitor-threshold"), [b"latency-monitor-threshold", b"0"])
+        entries = c.cmd("SLOWLOG", "GET", "10")
+        assert any(e[3] == [b"ECHO", b"slow-entry-1"] for e in entries), entries
+        assert any(e[3] == [b"ECHO", b"slow-entry-2"] for e in entries), entries
+        latest2 = c.cmd("LATENCY", "LATEST")
+        assert any(e[0] == ev_name for e in latest2), latest2
+        hist_after = c.cmd("LATENCY", "HISTORY", ev_name)
+        eq(len(hist_after), len(hist_before))
+        # Resets rewrite the sidecars so cleared data does not resurrect.
+        eq(c.cmd("SLOWLOG", "RESET"), "OK")
+        eq(c.cmd("LATENCY", "RESET"), len(latest2))
+        eq(c.cmd("SLOWLOG", "LEN"), 0)
+        eq(c.cmd("LATENCY", "LATEST"), [])
+        c.close()
+    finally:
+        srv2.stop()
+    srv3 = ServerProc(d, [])
+    try:
+        c = Client(srv3.port)
+        eq(c.cmd("SLOWLOG", "LEN"), 0)
+        eq(c.cmd("LATENCY", "LATEST"), [])
+        c.close()
+    finally:
+        srv3.stop()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def main():
@@ -1868,6 +2012,7 @@ def main():
     run_test("authentication", test_auth)
     run_test("AOF persistence across restart", test_aof_persistence)
     run_test("AOF truncated trailing record recovery", test_aof_partial_record)
+    run_test("observability persistence across restart", test_observability_persistence)
     run_test("async sender / slow client policy", test_sender)
     run_test("SHUTDOWN", lambda: test_shutdown(0))
     print()
