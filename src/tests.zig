@@ -17,5 +17,6 @@ test {
     _ = @import("cmd_string.zig");
     _ = @import("cmd_hll.zig");
     _ = @import("cmd_geo.zig");
+    _ = @import("cmd_zset.zig");
     _ = @import("commands.zig");
 }

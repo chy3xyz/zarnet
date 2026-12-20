@@ -33,7 +33,8 @@ const GarnetApi = api_mod.Default;
 /// already pre-locked the union of watched and queued keys.
 pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) void {
     const start_len = out.buf.items.len;
-    const started_us = std.Io.Clock.awake.now(srv.io).toMicroseconds();
+    const observe = args.len > 0 and srv.observabilityEnabled();
+    const started_us = if (observe) std.Io.Clock.awake.now(srv.io).toMicroseconds() else 0;
     dispatchInner(srv, cl, args, out, false, null) catch |err| {
         out.buf.shrinkRetainingCapacity(start_len);
         out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
@@ -41,8 +42,8 @@ pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) 
     // Observability is measured per top-level dispatch only. EXEC recurses
     // through dispatchInner for queued commands, so a transaction is logged
     // once under EXEC rather than once per nested command. Shard locks are
-    // already released here, and recording only takes slowlog_mu/latency_mu.
-    if (args.len > 0) {
+    // already released here; the fast path only loads atomics.
+    if (observe) {
         const duration_us = std.Io.Clock.awake.now(srv.io).toMicroseconds() - started_us;
         srv.observeCommand(cl, args, duration_us);
     }

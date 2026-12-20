@@ -644,6 +644,14 @@ def test_lists(port):
     eq(c.cmd("EXISTS", "tmp"), 0)
     eq(c.cmd("LPOP", "tmp", "2"), None)
     expect_err(lambda: c.cmd("LMOVE", "dst", "str", "LEFT", "LEFT"), "WRONGTYPE")
+    # GarnetApi snapshot writes preserve TTL across in-place list updates.
+    eq(c.cmd("RPUSH", "lttl", "a"), 1)
+    eq(c.cmd("EXPIRE", "lttl", "100"), 1)
+    eq(c.cmd("RPUSH", "lttl", "b"), 2)
+    assert 90 <= c.cmd("TTL", "lttl") <= 100
+    eq(c.cmd("LSET", "lttl", "0", "A"), "OK")
+    eq(c.cmd("LTRIM", "lttl", "0", "0"), "OK")
+    assert 90 <= c.cmd("TTL", "lttl") <= 100
     c.close()
 
 
@@ -777,6 +785,20 @@ def test_sets(port):
     eq(found, {"1", "2", "3"})
     c.cmd("SET", "skey", "v")
     expect_err(lambda: c.cmd("SMEMBERS", "skey"), "WRONGTYPE")
+    # STORE overwrites any type and clears TTL; empty results remove destination.
+    c.cmd("SET", "sinter:dest", "x", "EX", "100")
+    eq(c.cmd("SINTERSTORE", "sinter:dest", "s", "s2"), 2)
+    eq(c.cmd("TYPE", "sinter:dest"), "set")
+    eq(c.cmd("TTL", "sinter:dest"), -1)
+    eq(c.cmd("SINTERSTORE", "sinter:dest", "s", "missing"), 0)
+    eq(c.cmd("EXISTS", "sinter:dest"), 0)
+    # In-place set updates preserve TTL through GarnetApi snapshots.
+    eq(c.cmd("SADD", "sttl", "a"), 1)
+    eq(c.cmd("EXPIRE", "sttl", "100"), 1)
+    eq(c.cmd("SADD", "sttl", "b"), 1)
+    assert 90 <= c.cmd("TTL", "sttl") <= 100
+    eq(c.cmd("SREM", "sttl", "a"), 1)
+    assert 90 <= c.cmd("TTL", "sttl") <= 100
     c.close()
 
 
@@ -881,9 +903,79 @@ def test_zsets(port):
     # duplicate members with same score in ordering by member
     eq(c.cmd("ZADD", "dup", "1", "b", "1", "a", "1", "c"), 3)
     eq(c.cmd("ZRANGE", "dup", "0", "-1"), [b"a", b"b", b"c"])
+    # ZDIFF / ZDIFFSTORE
+    eq(c.cmd("ZADD", "zd1", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "zd2", "10", "b", "20", "d"), 2)
+    eq(c.cmd("ZDIFF", "2", "zd1", "zd2"), [b"a", b"c"])
+    eq(c.cmd("ZDIFF", "2", "zd1", "zd2", "WITHSCORES"), [b"a", b"1", b"c", b"3"])
+    eq(c.cmd("ZDIFF", "2", "zmissing", "zd1"), [])
+    eq(c.cmd("ZDIFFSTORE", "zdiff:out", "2", "zd1", "zd2"), 2)
+    eq(c.cmd("ZRANGE", "zdiff:out", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"3"])
+    c.cmd("SET", "zdiff:over", "x", "EX", "100")
+    eq(c.cmd("ZDIFFSTORE", "zdiff:over", "2", "zd1", "zd2"), 2)
+    eq(c.cmd("TYPE", "zdiff:over"), "zset")
+    eq(c.cmd("TTL", "zdiff:over"), -1)
+    c.cmd("SET", "zdiff:empty", "x")
+    eq(c.cmd("ZDIFFSTORE", "zdiff:empty", "2", "zd1", "zd1"), 0)
+    eq(c.cmd("EXISTS", "zdiff:empty"), 0)
+    # ZUNION / ZINTER / ZINTERCARD
+    eq(c.cmd("ZUNION", "2", "zd1", "zd2", "WITHSCORES"), [b"a", b"1", b"c", b"3", b"b", b"12", b"d", b"20"])
+    eq(c.cmd("ZUNION", "2", "zd1", "zd2", "WEIGHTS", "2", "3", "AGGREGATE", "SUM", "WITHSCORES"), [b"a", b"2", b"c", b"6", b"b", b"34", b"d", b"60"])
+    eq(c.cmd("ZUNION", "2", "zd1", "zmissing", "WITHSCORES"), [b"a", b"1", b"b", b"2", b"c", b"3"])
+    eq(c.cmd("ZINTER", "2", "zd1", "zd2", "WITHSCORES"), [b"b", b"12"])
+    eq(c.cmd("ZINTER", "2", "zd1", "zd2", "AGGREGATE", "MIN", "WITHSCORES"), [b"b", b"2"])
+    eq(c.cmd("ZINTER", "2", "zd1", "zd2", "AGGREGATE", "MAX", "WITHSCORES"), [b"b", b"10"])
+    eq(c.cmd("ZINTER", "2", "zd1", "zmissing", "WITHSCORES"), [])
+    eq(c.cmd("ZINTERCARD", "2", "zd1", "zd2"), 1)
+    eq(c.cmd("ZINTERCARD", "2", "zd1", "zd1"), 3)
+    eq(c.cmd("ZINTERCARD", "2", "zd1", "zd2", "LIMIT", "1"), 1)
+    eq(c.cmd("ZINTERCARD", "2", "zd1", "zmissing"), 0)
+    expect_err(lambda: c.cmd("ZINTERCARD", "2", "zd1", "zd2", "LIMIT", "-1"), "negative")
+    # ZRANGESTORE
+    eq(c.cmd("ZADD", "zrs:src", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZRANGESTORE", "zrs:dst", "zrs:src", "1", "2"), 2)
+    eq(c.cmd("ZRANGE", "zrs:dst", "0", "-1", "WITHSCORES"), [b"b", b"2", b"c", b"3"])
+    eq(c.cmd("ZRANGESTORE", "zrs:score", "zrs:src", "2", "3", "BYSCORE"), 2)
+    eq(c.cmd("ZRANGE", "zrs:score", "0", "-1", "WITHSCORES"), [b"b", b"2", b"c", b"3"])
+    eq(c.cmd("ZADD", "zlex2", "0", "a", "0", "b", "0", "c", "0", "d"), 4)
+    eq(c.cmd("ZRANGESTORE", "zrs:lex", "zlex2", "[b", "(d", "BYLEX"), 2)
+    eq(c.cmd("ZRANGE", "zrs:lex", "0", "-1"), [b"b", b"c"])
+    c.cmd("SET", "zrs:over", "x", "EX", "100")
+    eq(c.cmd("ZRANGESTORE", "zrs:over", "zrs:src", "0", "-1"), 3)
+    eq(c.cmd("TYPE", "zrs:over"), "zset")
+    eq(c.cmd("TTL", "zrs:over"), -1)
+    c.cmd("SET", "zrs:del", "v")
+    eq(c.cmd("ZRANGESTORE", "zrs:del", "zrs:src", "5", "6", "BYSCORE"), 0)
+    eq(c.cmd("EXISTS", "zrs:del"), 0)
+    eq(c.cmd("ZRANGESTORE", "zrs:src", "zrs:src", "0", "-1"), 3)
+    eq(c.cmd("ZRANGE", "zrs:src", "0", "-1"), [b"a", b"b", b"c"])
+    # ZMPOP
+    eq(c.cmd("ZADD", "zmp1", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZMPOP", "2", "zmp:missing", "zmp1", "MIN", "COUNT", "2"), [b"zmp1", [[b"a", b"1"], [b"b", b"2"]]])
+    eq(c.cmd("ZCARD", "zmp1"), 1)
+    eq(c.cmd("ZMPOP", "1", "zmp1", "MAX"), [b"zmp1", [[b"c", b"3"]]])
+    eq(c.cmd("EXISTS", "zmp1"), 0)
+    eq(c.cmd("ZMPOP", "1", "zmp1", "MIN"), None)
+    eq(c.cmd("ZADD", "zmp:ttl", "1", "a", "2", "b"), 2)
+    eq(c.cmd("EXPIRE", "zmp:ttl", "100"), 1)
+    eq(c.cmd("ZMPOP", "1", "zmp:ttl", "MAX", "COUNT", "1"), [b"zmp:ttl", [[b"b", b"2"]]])
+    assert 90 <= c.cmd("TTL", "zmp:ttl") <= 100
+    eq(c.cmd("ZCARD", "zmp:ttl"), 1)
+    c.cmd("SET", "zmp:str", "v")
+    expect_err(lambda: c.cmd("ZMPOP", "2", "zmp:str", "zmp:ttl", "MIN"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZMPOP", "1", "zmp:ttl", "MIN", "COUNT", "0"), "count should be greater than 0")
+    # ZDIFFSTORE destination == source is safe through snapshots.
+    eq(c.cmd("ZADD", "zalias", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "zalias2", "10", "b"), 1)
+    eq(c.cmd("ZDIFFSTORE", "zalias", "2", "zalias", "zalias2"), 2)
+    eq(c.cmd("ZRANGE", "zalias", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"3"])
     # Wrong type
     c.cmd("SET", "s1", "v")
     expect_err(lambda: c.cmd("ZSCORE", "s1", "a"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZDIFF", "2", "zd1", "s1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZUNION", "2", "zd1", "s1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZRANGESTORE", "zrs:src", "s1", "0", "-1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZMPOP", "1", "s1", "MIN"), "WRONGTYPE")
     c.close()
 
 
@@ -1144,6 +1236,10 @@ def test_aof_persistence():
         eq(c.cmd("HSET", "hash", "f1", "1", "f2", "2"), 2)
         eq(c.cmd("SADD", "set", "x", "y"), 2)
         eq(c.cmd("ZADD", "zset", "1", "m1", "2.5", "m2"), 2)
+        eq(c.cmd("ZADD", "zset2", "1", "a", "2", "b", "3", "c"), 3)
+        eq(c.cmd("ZDIFFSTORE", "zaof", "2", "zset2", "zset"), 3)
+        eq(c.cmd("ZRANGESTORE", "zrsaof", "zset2", "0", "-1"), 3)
+        eq(c.cmd("ZMPOP", "1", "zset2", "MIN", "COUNT", "2"), [b"zset2", [[b"a", b"1"], [b"b", b"2"]]])
         eq(c.cmd("INCR", "counter"), 1)
         eq(c.cmd("INCRBY", "counter", "5"), 6)
         eq(c.cmd("EXPIRE", "k1", "100"), 1)
@@ -1180,6 +1276,9 @@ def test_aof_persistence():
         eq(dict(zip(allh[0::2], allh[1::2])), {b"f1": b"1", b"f2": b"2"})
         eq(c.cmd("SCARD", "set"), 1)
         eq(c.cmd("ZRANGE", "zset", "0", "-1", "WITHSCORES"), [b"m1", b"1", b"m2", b"2.5"])
+        eq(c.cmd("ZRANGE", "zaof", "0", "-1", "WITHSCORES"), [b"a", b"1", b"b", b"2", b"c", b"3"])
+        eq(c.cmd("ZRANGE", "zrsaof", "0", "-1", "WITHSCORES"), [b"a", b"1", b"b", b"2", b"c", b"3"])
+        eq(c.cmd("ZRANGE", "zset2", "0", "-1", "WITHSCORES"), [b"c", b"3"])
         eq(c.cmd("GET", "counter"), b"6")
         eq(c.cmd("EXISTS", "tombstone"), 0)
         eq(c.cmd("TTL", "k1"), -1)
@@ -1679,6 +1778,66 @@ def test_bitmap_hll_geo(port):
     c.close()
 
 
+def test_observability(port):
+    c = Client(port)
+    eq(c.cmd("CONFIG", "GET", "slowlog-log-slower-than"), [b"slowlog-log-slower-than", b"10000"])
+    eq(c.cmd("CONFIG", "GET", "slowlog-max-len"), [b"slowlog-max-len", b"128"])
+    eq(c.cmd("CONFIG", "GET", "latency-monitor-threshold"), [b"latency-monitor-threshold", b"0"])
+    multi = c.cmd("CONFIG", "GET", "slowlog-max-len", "latency-monitor-threshold")
+    assert b"slowlog-max-len" in multi and b"latency-monitor-threshold" in multi
+    # SLOWLOG records slow commands with id/timestamp/duration/args/addr/name.
+    eq(c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "0"), "OK")
+    eq(c.cmd("CONFIG", "SET", "slowlog-max-len", "2"), "OK")
+    eq(c.cmd("SLOWLOG", "RESET"), "OK")
+    eq(c.cmd("ECHO", "slowlog-probe"), b"slowlog-probe")
+    entries = c.cmd("SLOWLOG", "GET", "10")
+    assert isinstance(entries, list) and len(entries) >= 1
+    e0 = entries[0]
+    eq(len(e0), 6)
+    eq(e0[3], [b"ECHO", b"slowlog-probe"])
+    eq(e0[4], b"127.0.0.1:0")
+    eq(e0[5], b"")
+    assert isinstance(e0[0], int) and isinstance(e0[1], int) and isinstance(e0[2], int)
+    eq(len(c.cmd("SLOWLOG", "GET", "0")), 0)
+    assert c.cmd("SLOWLOG", "LEN") >= 1
+    eq(len(c.cmd("SLOWLOG", "HELP")), 4)
+    expect_err(lambda: c.cmd("SLOWLOG", "NOPE"), "Unknown SLOWLOG")
+    c.cmd("PING")
+    c.cmd("PING")
+    assert c.cmd("SLOWLOG", "LEN") <= 2
+    eq(c.cmd("SLOWLOG", "RESET"), "OK")
+    eq(c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "10000"), "OK")
+    eq(c.cmd("CONFIG", "SET", "slowlog-max-len", "128"), "OK")
+    expect_err(lambda: c.cmd("CONFIG", "SET", "slowlog-max-len", "-1"), "Invalid argument")
+    # LATENCY
+    eq(c.cmd("LATENCY", "LATEST"), [])
+    eq(c.cmd("LATENCY", "HISTORY", "command"), [])
+    eq(c.cmd("LATENCY", "RESET"), 0)
+    eq(len(c.cmd("LATENCY", "HELP")), 4)
+    expect_err(lambda: c.cmd("LATENCY", "NOPE"), "Unknown LATENCY")
+    eq(c.cmd("CONFIG", "SET", "latency-monitor-threshold", "1"), "OK")
+    c.cmd("SET", "lat:big", "x" * 2000000)
+    latest = c.cmd("LATENCY", "LATEST")
+    if latest:
+        ev = latest[0]
+        eq(len(ev), 4)
+        eq(ev[0], b"command")
+        assert isinstance(ev[1], int) and ev[2] >= 1 and ev[3] >= ev[2]
+        hist = c.cmd("LATENCY", "HISTORY", "command")
+        assert len(hist) >= 1 and len(hist[0]) == 2
+        assert c.cmd("LATENCY", "RESET") >= 1
+    eq(c.cmd("CONFIG", "SET", "latency-monitor-threshold", "0"), "OK")
+    # COMMAND GETKEYS
+    eq(c.cmd("COMMAND", "GETKEYS", "GET", "gk"), [b"gk"])
+    eq(c.cmd("COMMAND", "GETKEYS", "MSET", "a", "1", "b", "2"), [b"a", b"b"])
+    eq(c.cmd("COMMAND", "GETKEYS", "ZUNIONSTORE", "dst", "2", "k1", "k2", "WEIGHTS", "1", "2"), [b"dst", b"k1", b"k2"])
+    eq(c.cmd("COMMAND", "GETKEYS", "sintercard", "2", "x", "y", "LIMIT", "5"), [b"x", b"y"])
+    expect_err(lambda: c.cmd("COMMAND", "GETKEYS", "PING"), "no key arguments")
+    expect_err(lambda: c.cmd("COMMAND", "GETKEYS", "NO_SUCH", "a"), "Invalid command specified")
+    expect_err(lambda: c.cmd("COMMAND", "GETKEYS", "GET"), "Invalid number of arguments")
+    c.close()
+
+
 def main():
     if not os.path.exists(BIN):
         print("binary not found:", BIN)
@@ -1700,6 +1859,7 @@ def main():
         run_test("pub/sub", lambda: test_pubsub(port))
         run_test("transactions / WATCH", lambda: test_transactions(port))
         run_test("server commands", lambda: test_server_commands(port))
+        run_test("observability / slowlog / latency / getkeys", lambda: test_observability(port))
         run_test("concurrency", lambda: test_concurrency(port))
         run_test("sharded locking", lambda: test_sharded_locking(port))
     finally:

@@ -154,20 +154,21 @@ pub const Server = struct {
     lastsave_ms: std.atomic.Value(i64) = .init(0),
     replaying: bool = false,
 
-    /// Guards slowlog entries, the id counter and slowlog config values.
+    /// Guards slowlog entries and the id counter; thresholds are atomics so
+    /// the per-command fast path never takes this lock unless recording.
     /// Lock order: only acquired after cl.meta_mu or with no other lock held;
     /// never held while taking shard locks or meta_mu.
     slowlog_mu: std.Io.Mutex = .init,
     slowlog: std.ArrayList(SlowlogEntry) = .empty,
     slowlog_next_id: u64 = 0,
-    slowlog_log_slower_than: i64 = 10000,
-    slowlog_max_len: usize = 128,
-    /// Guards latency events and latency_monitor_threshold. Independent of
-    /// slowlog_mu; recording happens after command execution with shard locks
-    /// already released.
+    slowlog_log_slower_than: std.atomic.Value(i64) = .init(10000),
+    slowlog_max_len: std.atomic.Value(usize) = .init(128),
+    /// Guards latency events; the threshold is atomic for the lock-free fast
+    /// path. Independent of slowlog_mu; recording happens after command
+    /// execution with shard locks already released.
     latency_mu: std.Io.Mutex = .init,
     latency_events: std.StringHashMap(*LatencyEvent),
-    latency_monitor_threshold: i64 = 0,
+    latency_monitor_threshold: std.atomic.Value(i64) = .init(0),
 
     pubsub_channels: std.StringHashMap(std.ArrayList(*Client)),
     pubsub_patterns: std.StringHashMap(std.ArrayList(*Client)),
@@ -201,9 +202,9 @@ pub const Server = struct {
             .store = st,
             .start_ms = now,
             .lastsave_ms = .init(now),
-            .slowlog_log_slower_than = cfg.slowlog_log_slower_than,
-            .slowlog_max_len = cfg.slowlog_max_len,
-            .latency_monitor_threshold = cfg.latency_monitor_threshold,
+            .slowlog_log_slower_than = .init(cfg.slowlog_log_slower_than),
+            .slowlog_max_len = .init(cfg.slowlog_max_len),
+            .latency_monitor_threshold = .init(cfg.latency_monitor_threshold),
             .latency_events = std.StringHashMap(*LatencyEvent).init(gpa),
             .pubsub_channels = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
             .pubsub_patterns = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
@@ -453,33 +454,25 @@ pub const Server = struct {
     }
 
     pub fn getSlowlogLogSlowerThan(self: *Server) i64 {
-        self.slowlog_mu.lockUncancelable(self.io);
-        defer self.slowlog_mu.unlock(self.io);
-        return self.slowlog_log_slower_than;
+        return self.slowlog_log_slower_than.load(.monotonic);
     }
 
     pub fn getSlowlogMaxLen(self: *Server) usize {
-        self.slowlog_mu.lockUncancelable(self.io);
-        defer self.slowlog_mu.unlock(self.io);
-        return self.slowlog_max_len;
+        return self.slowlog_max_len.load(.monotonic);
     }
 
     pub fn getLatencyMonitorThreshold(self: *Server) i64 {
-        self.latency_mu.lockUncancelable(self.io);
-        defer self.latency_mu.unlock(self.io);
-        return self.latency_monitor_threshold;
+        return self.latency_monitor_threshold.load(.monotonic);
     }
 
     pub fn setSlowlogLogSlowerThan(self: *Server, value: i64) void {
-        self.slowlog_mu.lockUncancelable(self.io);
-        defer self.slowlog_mu.unlock(self.io);
-        self.slowlog_log_slower_than = value;
+        self.slowlog_log_slower_than.store(value, .monotonic);
     }
 
     pub fn setSlowlogMaxLen(self: *Server, value: usize) void {
+        self.slowlog_max_len.store(value, .monotonic);
         self.slowlog_mu.lockUncancelable(self.io);
         defer self.slowlog_mu.unlock(self.io);
-        self.slowlog_max_len = value;
         while (self.slowlog.items.len > value) {
             const old = self.slowlog.orderedRemove(0);
             self.freeSlowlogEntry(old);
@@ -487,9 +480,16 @@ pub const Server = struct {
     }
 
     pub fn setLatencyMonitorThreshold(self: *Server, value: i64) void {
-        self.latency_mu.lockUncancelable(self.io);
-        defer self.latency_mu.unlock(self.io);
-        self.latency_monitor_threshold = value;
+        self.latency_monitor_threshold.store(value, .monotonic);
+    }
+
+    /// True when at least one observability sink is enabled, so the dispatch
+    /// hot path can skip clock reads when both SLOWLOG and LATENCY are off.
+    pub fn observabilityEnabled(self: *Server) bool {
+        if (self.replaying) return false;
+        const slow = self.slowlog_log_slower_than.load(.monotonic);
+        const max_len = self.slowlog_max_len.load(.monotonic);
+        return (slow >= 0 and max_len > 0) or self.latency_monitor_threshold.load(.monotonic) > 0;
     }
 
     /// Drop every slowlog entry. The id counter keeps advancing so ids stay
@@ -503,12 +503,9 @@ pub const Server = struct {
 
     fn slowlogRecord(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
         if (self.replaying) return;
-        {
-            self.slowlog_mu.lockUncancelable(self.io);
-            defer self.slowlog_mu.unlock(self.io);
-            const threshold = self.slowlog_log_slower_than;
-            if (threshold < 0 or self.slowlog_max_len == 0 or duration_us < threshold) return;
-        }
+        const fast_threshold = self.slowlog_log_slower_than.load(.monotonic);
+        const fast_max_len = self.slowlog_max_len.load(.monotonic);
+        if (fast_threshold < 0 or fast_max_len == 0 or duration_us < fast_threshold) return;
 
         // Copy the client name under meta_mu, then release it before taking
         // slowlog_mu or doing any further allocation-heavy work.
@@ -548,8 +545,8 @@ pub const Server = struct {
         self.slowlog_mu.lockUncancelable(self.io);
         defer self.slowlog_mu.unlock(self.io);
         // Config may have changed while copies were being made.
-        const threshold = self.slowlog_log_slower_than;
-        const max_len = self.slowlog_max_len;
+        const threshold = self.slowlog_log_slower_than.load(.monotonic);
+        const max_len = self.slowlog_max_len.load(.monotonic);
         if (threshold < 0 or max_len == 0 or duration_us < threshold) {
             self.freeSlowlogEntry(entry);
             return;
@@ -594,25 +591,27 @@ pub const Server = struct {
 
     fn latencyRecord(self: *Server, event_name: []const u8, latency_ms: i64) void {
         if (self.replaying) return;
+        if (self.latency_monitor_threshold.load(.monotonic) <= 0) return;
         self.latency_mu.lockUncancelable(self.io);
         defer self.latency_mu.unlock(self.io);
-        if (self.latency_monitor_threshold <= 0) return;
+        if (self.latency_monitor_threshold.load(.monotonic) <= 0) return;
         self.latencyRecordLocked(event_name, latency_ms, @divFloor(nowMs(self.io), 1000));
     }
 
     /// Record observability data for a completed top-level command. Called
-    /// after the handler returns and shard locks are released; takes
-    /// slowlog_mu and latency_mu independently to keep a fixed lock order
-    /// (meta_mu -> slowlog_mu, latency_mu standalone).
+    /// after the handler returns and shard locks are released. Thresholds are
+    /// loaded atomically so the common fast path takes no mutex at all; only a
+    /// command that actually exceeds a threshold acquires slowlog_mu or
+    /// latency_mu (meta_mu -> slowlog_mu; latency_mu standalone).
     pub fn observeCommand(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
         if (self.replaying) return;
         if (duration_us < 0) return;
-        self.slowlogRecord(cl, args, duration_us);
-        const threshold_ms = blk: {
-            self.latency_mu.lockUncancelable(self.io);
-            defer self.latency_mu.unlock(self.io);
-            break :blk self.latency_monitor_threshold;
-        };
+        const slow_threshold = self.slowlog_log_slower_than.load(.monotonic);
+        const max_len = self.slowlog_max_len.load(.monotonic);
+        if (slow_threshold >= 0 and max_len > 0 and duration_us >= slow_threshold) {
+            self.slowlogRecord(cl, args, duration_us);
+        }
+        const threshold_ms = self.latency_monitor_threshold.load(.monotonic);
         if (threshold_ms <= 0) return;
         const threshold_us = std.math.mul(i64, threshold_ms, 1000) catch return;
         if (duration_us < threshold_us) return;
