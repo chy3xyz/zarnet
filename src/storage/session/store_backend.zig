@@ -23,6 +23,10 @@ const ListOutput = api_types.ListOutput;
 const ListUpsert = api_types.ListUpsert;
 const SetOutput = api_types.SetOutput;
 const SetUpsert = api_types.SetUpsert;
+const HashEntry = api_types.HashEntry;
+const HashOutput = api_types.HashOutput;
+const HashUpsert = api_types.HashUpsert;
+const DbStats = api_types.DbStats;
 
 pub const StoreBackend = struct {
     /// Reads a string value. `out.value` borrows from the store and stays
@@ -51,7 +55,20 @@ pub const StoreBackend = struct {
     /// key is absent or already expired at the session timestamp.
     pub fn keyInfo(sess: *const StorageSession, key: []const u8, out: *KeyInfo) Status {
         const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
-        out.* = .{ .value_type = valueTypeOf(e.value), .expire_at_ms = e.expire_at };
+        var size: usize = 64;
+        switch (e.value) {
+            .string => |s| size += s.len,
+            .list => |*l| for (l.items) |item| {
+                size += item.len + 16;
+            },
+            .set => |*m| size += m.count() * 32,
+            .hash => |*m| {
+                var it = m.iterator();
+                while (it.next()) |kv| size += kv.key_ptr.len + kv.value_ptr.len + 32;
+            },
+            .zset => |*z| size += z.count() * 48,
+        }
+        out.* = .{ .value_type = valueTypeOf(e.value), .expire_at_ms = e.expire_at, .memory_bytes = size };
         return .found;
     }
 
@@ -174,6 +191,32 @@ pub const StoreBackend = struct {
     /// Count live (non-expired) keys in the session database.
     pub fn liveCount(sess: *const StorageSession) usize {
         return sess.db().liveCount(sess.now());
+    }
+
+    /// Number of logical databases configured on the backing store.
+    pub fn dbCount(sess: *const StorageSession) usize {
+        return sess.dbCount();
+    }
+
+    /// Remove every key in the session database. The caller must hold the
+    /// all-shards lock for FLUSHDB.
+    pub fn flushDb(sess: *const StorageSession) void {
+        _ = sess.db().clear();
+    }
+
+    /// Remove every key in every logical database. The caller must hold the
+    /// all-shards lock for FLUSHALL.
+    pub fn flushAll(sess: *const StorageSession) void {
+        _ = sess.store.flushAll();
+    }
+
+    /// Live key and expiring-key counts for one database, used by INFO
+    /// keyspace. Returns .not_found when db_index is out of range.
+    pub fn dbStats(sess: *const StorageSession, db_index: u16, out: *DbStats) Status {
+        if (db_index >= sess.dbCount()) return .not_found;
+        const st = sess.dbAt(db_index).liveStats(sess.now());
+        out.* = .{ .keys = st.keys, .expires = st.expires };
+        return .found;
     }
 
     /// Rename src to dst. Returns .not_found when src is absent,
@@ -479,6 +522,93 @@ pub const StoreBackend = struct {
         db.bumpVersion(key);
         return if (existed) .updated else .created;
     }
+
+    /// Clone a hash into caller-owned memory, sorted by field for deterministic
+    /// iteration. Slices are allocated with alloc and freed by
+    /// HashOutput.deinit. Returns .not_found or .wrong_type with out empty.
+    /// out must be a fresh or already deinit'ed value: out.* = .{} does not
+    /// release prior contents.
+    pub fn readHash(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        out: *HashOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .hash => |*h| {
+                const count = h.count();
+                if (count == 0) {
+                    out.* = .{ .entries = &.{}, .expire_at_ms = e.expire_at };
+                    return .found;
+                }
+                const entries = try alloc.alloc(HashEntry, count);
+                var filled: usize = 0;
+                errdefer {
+                    for (entries[0..filled]) |entry| {
+                        alloc.free(entry.field);
+                        alloc.free(entry.value);
+                    }
+                    alloc.free(entries);
+                }
+                var it = h.iterator();
+                while (it.next()) |kv| {
+                    const field = try alloc.dupe(u8, kv.key_ptr.*);
+                    errdefer alloc.free(field);
+                    const value = try alloc.dupe(u8, kv.value_ptr.*);
+                    entries[filled] = .{ .field = field, .value = value };
+                    filled += 1;
+                }
+                std.mem.sort(HashEntry, entries, {}, hashEntryLess);
+                out.* = .{ .entries = entries, .expire_at_ms = e.expire_at };
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Replace a hash value. Empty entries delete any existing key regardless
+    /// of its type (bumping its version) and return .deleted, or .not_found if
+    /// absent; overwrite is ignored in that case. Otherwise an existing
+    /// non-hash key yields .wrong_type unless overwrite is true; field/value
+    /// bytes are copied and the key version is bumped.
+    pub fn upsertHash(sess: *const StorageSession, key: []const u8, input: HashUpsert) ApiError!Status {
+        const db = sess.db();
+        if (input.entries.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const existing = db.getEntry(key, sess.now());
+        if (existing) |e| {
+            switch (e.value) {
+                .hash => {},
+                else => {
+                    if (!input.overwrite) return .wrong_type;
+                },
+            }
+        }
+        const existed = existing != null;
+        const alloc = sess.store.alloc;
+        var hash = std.StringHashMap([]u8).init(alloc);
+        errdefer {
+            var it = hash.iterator();
+            while (it.next()) |e| {
+                alloc.free(e.key_ptr.*);
+                alloc.free(e.value_ptr.*);
+            }
+            hash.deinit();
+        }
+        for (input.entries) |entry| {
+            _ = try store_mod.hashSet(alloc, &hash, entry.field, entry.value);
+        }
+        try db.putEntry(key, .{ .value = .{ .hash = hash }, .expire_at = input.expire_at_ms });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
 };
 
 fn lessKey(_: void, a: []const u8, b: []const u8) bool {
@@ -487,6 +617,10 @@ fn lessKey(_: void, a: []const u8, b: []const u8) bool {
 
 fn zsetEntryLess(_: void, a: ZSetEntry, b: ZSetEntry) bool {
     return std.mem.order(u8, a.member, b.member) == .lt;
+}
+
+fn hashEntryLess(_: void, a: HashEntry, b: HashEntry) bool {
+    return std.mem.order(u8, a.field, b.field) == .lt;
 }
 
 fn valueTypeOf(value: store_mod.Value) ValueType {

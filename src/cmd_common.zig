@@ -26,6 +26,10 @@ pub const ListOutput = garnet_api.ListOutput;
 pub const ListUpsert = garnet_api.ListUpsert;
 pub const SetOutput = garnet_api.SetOutput;
 pub const SetUpsert = garnet_api.SetUpsert;
+pub const HashEntry = garnet_api.HashEntry;
+pub const HashOutput = garnet_api.HashOutput;
+pub const HashUpsert = garnet_api.HashUpsert;
+pub const DbStats = garnet_api.DbStats;
 pub const Status = garnet_api.Status;
 
 pub const msg_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";

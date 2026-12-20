@@ -65,6 +65,16 @@ pub const StringUpsert = struct {
 pub const KeyInfo = struct {
     value_type: ValueType = .none,
     expire_at_ms: ?i64 = null,
+    /// Approximate memory footprint in bytes for MEMORY USAGE. Backends that
+    /// do not track heap accounting report a deterministic estimate.
+    memory_bytes: usize = 0,
+};
+
+/// Live key and live-expiring key counts for a logical database (INFO
+/// keyspace). Mirrors store.Database.LiveStats without leaking store types.
+pub const DbStats = struct {
+    keys: usize = 0,
+    expires: usize = 0,
 };
 
 /// Borrowed list of keys returned by key enumeration. The key slices point
@@ -165,6 +175,46 @@ pub const SetOutput = struct {
 /// yields .wrong_type; when overwrite is true any existing value is replaced.
 pub const SetUpsert = struct {
     members: []const []const u8,
+    expire_at_ms: ?i64 = null,
+    overwrite: bool = false,
+};
+
+/// One field/value pair of a hash, used both in owned snapshots returned by
+/// readHash and as input to upsertHash.
+pub const HashEntry = struct {
+    field: []const u8,
+    value: []const u8,
+};
+
+/// Owned snapshot of a hash. Field/value slices and the outer entries slice
+/// are allocated with the allocator passed to readHash and stay valid until
+/// the caller calls deinit. Entries are sorted lexicographically by field for
+/// deterministic iteration. Callers must pass a fresh or deinitialized value
+/// and call deinit after a .found result.
+pub const HashOutput = struct {
+    entries: []HashEntry = &.{},
+    expire_at_ms: ?i64 = null,
+
+    pub fn deinit(self: *HashOutput, alloc: std.mem.Allocator) void {
+        if (self.entries.len != 0) {
+            for (self.entries) |entry| {
+                alloc.free(entry.field);
+                alloc.free(entry.value);
+            }
+            alloc.free(self.entries);
+        }
+        self.* = .{};
+    }
+};
+
+/// Input for replacing a hash value. The backend copies field and value bytes.
+/// Empty entries delete the destination key (returning .deleted when it
+/// existed, .not_found otherwise) regardless of its type and ignore overwrite.
+/// When entries are non-empty and overwrite is false, an existing non-hash
+/// value yields .wrong_type; when overwrite is true any existing value is
+/// replaced.
+pub const HashUpsert = struct {
+    entries: []const HashEntry,
     expire_at_ms: ?i64 = null,
     overwrite: bool = false,
 };

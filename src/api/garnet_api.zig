@@ -29,6 +29,10 @@ pub const ListOutput = api_types.ListOutput;
 pub const ListUpsert = api_types.ListUpsert;
 pub const SetOutput = api_types.SetOutput;
 pub const SetUpsert = api_types.SetUpsert;
+pub const HashEntry = api_types.HashEntry;
+pub const HashOutput = api_types.HashOutput;
+pub const HashUpsert = api_types.HashUpsert;
+pub const DbStats = api_types.DbStats;
 
 pub fn GarnetApi(comptime Backend: type) type {
     return struct {
@@ -80,6 +84,28 @@ pub fn GarnetApi(comptime Backend: type) type {
 
         pub fn liveCount(sess: *const StorageSession) usize {
             return Backend.liveCount(sess);
+        }
+
+        /// Number of logical databases on the backing store (SELECT/COPY/MOVE
+        /// bounds validation).
+        pub fn dbCount(sess: *const StorageSession) usize {
+            return Backend.dbCount(sess);
+        }
+
+        /// Clear every key in the session database (FLUSHDB).
+        pub fn flushDb(sess: *const StorageSession) void {
+            Backend.flushDb(sess);
+        }
+
+        /// Clear every key in every logical database (FLUSHALL).
+        pub fn flushAll(sess: *const StorageSession) void {
+            Backend.flushAll(sess);
+        }
+
+        /// Live key/expiry counts for one database (INFO keyspace). Returns
+        /// .not_found when db_index is out of range.
+        pub fn dbStats(sess: *const StorageSession, db_index: u16, out: *DbStats) Status {
+            return Backend.dbStats(sess, db_index, out);
         }
 
         pub fn renameKey(
@@ -177,6 +203,30 @@ pub fn GarnetApi(comptime Backend: type) type {
             input: SetUpsert,
         ) ApiError!Status {
             return Backend.upsertSet(sess, key, input);
+        }
+
+        /// Snapshot a live hash, fields sorted lexicographically for
+        /// deterministic iteration. Slices are cloned with alloc and owned by
+        /// the caller through HashOutput.deinit. Returns .not_found or
+        /// .wrong_type without allocating.
+        pub fn readHash(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            out: *HashOutput,
+        ) ApiError!Status {
+            return Backend.readHash(sess, alloc, key, out);
+        }
+
+        /// Replace a hash value (or delete it when entries is empty). Bumps
+        /// the key version on success; preserves/sets expire_at_ms as provided
+        /// by the caller.
+        pub fn upsertHash(
+            sess: *const StorageSession,
+            key: []const u8,
+            input: HashUpsert,
+        ) ApiError!Status {
+            return Backend.upsertHash(sess, key, input);
         }
     };
 }
@@ -728,4 +778,142 @@ test "garnet api set lifecycle, overwrite, deletion and expiry" {
     sess.setNow(1600);
     try std.testing.expectEqual(Status.not_found, try Default.readSet(&sess, alloc, "set:exp", &mout));
     try std.testing.expectEqual(@as(usize, 0), mout.members.len);
+}
+
+test "garnet api hash lifecycle, overwrite, deletion and expiry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("hash:a");
+    g.addKey("hash:str");
+    g.addKey("hash:exp");
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var hout = HashOutput{};
+    var sout = StringOutput{};
+
+    // Missing key returns .not_found with an empty, non-owning output.
+    try std.testing.expectEqual(Status.not_found, try Default.readHash(&sess, alloc, "hash:a", &hout));
+    try std.testing.expectEqual(@as(usize, 0), hout.entries.len);
+    try std.testing.expectEqual(@as(?i64, null), hout.expire_at_ms);
+    hout.deinit(alloc);
+
+    // Creating a hash copies fields/values, sorts by field and keeps TTL.
+    const seed = [_]HashEntry{
+        .{ .field = "beta", .value = "2" },
+        .{ .field = "alpha", .value = "1" },
+    };
+    const v0 = Default.watchVersion(&sess, "hash:a");
+    try std.testing.expectEqual(Status.created, try Default.upsertHash(&sess, "hash:a", .{ .entries = &seed, .expire_at_ms = 9000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "hash:a") != v0);
+    try std.testing.expectEqual(ValueType.hash, Default.valueType(&sess, "hash:a"));
+    try std.testing.expectEqual(Status.found, try Default.readHash(&sess, alloc, "hash:a", &hout));
+    try std.testing.expectEqual(@as(usize, 2), hout.entries.len);
+    try std.testing.expectEqualStrings("alpha", hout.entries[0].field);
+    try std.testing.expectEqualStrings("1", hout.entries[0].value);
+    try std.testing.expectEqualStrings("beta", hout.entries[1].field);
+    try std.testing.expectEqual(@as(?i64, 9000), hout.expire_at_ms);
+    hout.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), hout.entries.len);
+    try std.testing.expectEqual(@as(?i64, null), hout.expire_at_ms);
+
+    // Updating replaces the whole hash and uses the requested TTL.
+    const updated = [_]HashEntry{.{ .field = "x", .value = "y" }};
+    const v1 = Default.watchVersion(&sess, "hash:a");
+    try std.testing.expectEqual(Status.updated, try Default.upsertHash(&sess, "hash:a", .{ .entries = &updated, .expire_at_ms = 4000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "hash:a") != v1);
+    try std.testing.expectEqual(Status.found, try Default.readHash(&sess, alloc, "hash:a", &hout));
+    try std.testing.expectEqual(@as(usize, 1), hout.entries.len);
+    try std.testing.expectEqualStrings("x", hout.entries[0].field);
+    try std.testing.expectEqualStrings("y", hout.entries[0].value);
+    try std.testing.expectEqual(@as(?i64, 4000), hout.expire_at_ms);
+    hout.deinit(alloc);
+
+    // A non-hash key yields .wrong_type unless overwrite is requested.
+    _ = try Default.upsertString(&sess, "hash:str", .{ .value = "text", .expire_at_ms = 8000 });
+    try std.testing.expectEqual(Status.wrong_type, try Default.readHash(&sess, alloc, "hash:str", &hout));
+    try std.testing.expectEqual(@as(usize, 0), hout.entries.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.upsertHash(&sess, "hash:str", .{ .entries = &updated }));
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "hash:str"));
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, "hash:str", &sout));
+    try std.testing.expectEqualStrings("text", sout.value);
+    try std.testing.expectEqual(Status.updated, try Default.upsertHash(&sess, "hash:str", .{ .entries = &updated, .overwrite = true }));
+    try std.testing.expectEqual(ValueType.hash, Default.valueType(&sess, "hash:str"));
+    try std.testing.expectEqual(Status.found, try Default.readHash(&sess, alloc, "hash:str", &hout));
+    try std.testing.expectEqual(@as(?i64, null), hout.expire_at_ms);
+    try std.testing.expectEqual(@as(usize, 1), hout.entries.len);
+    hout.deinit(alloc);
+
+    // Empty entries delete the destination of any type and bump its version;
+    // deleting a missing key reports .not_found.
+    _ = try Default.upsertString(&sess, "hash:str", .{ .value = "again", .overwrite = true });
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "hash:str"));
+    const v2 = Default.watchVersion(&sess, "hash:str");
+    try std.testing.expectEqual(Status.deleted, try Default.upsertHash(&sess, "hash:str", .{ .entries = &.{} }));
+    try std.testing.expect(Default.watchVersion(&sess, "hash:str") != v2);
+    try std.testing.expect(!Default.exists(&sess, "hash:str"));
+    try std.testing.expectEqual(Status.not_found, try Default.upsertHash(&sess, "hash:missing", .{ .entries = &.{} }));
+
+    // Expiry is honored through the session timestamp.
+    try std.testing.expectEqual(Status.created, try Default.upsertHash(&sess, "hash:exp", .{ .entries = &updated, .expire_at_ms = 1500 }));
+    try std.testing.expectEqual(Status.found, try Default.readHash(&sess, alloc, "hash:exp", &hout));
+    hout.deinit(alloc);
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.not_found, try Default.readHash(&sess, alloc, "hash:exp", &hout));
+    try std.testing.expectEqual(@as(usize, 0), hout.entries.len);
+}
+
+test "garnet api keyspace control and stats" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 4);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("ks:a");
+    g.addKey("ks:b");
+    g.lock();
+    defer g.unlock();
+
+    var sess0 = StorageSession.init(&st, 0, 1000);
+    var sess3 = StorageSession.init(&st, 3, 1000);
+    try std.testing.expectEqual(@as(usize, 4), Default.dbCount(&sess0));
+
+    try std.testing.expectEqual(Status.created, try Default.upsertString(&sess0, "ks:a", .{ .value = "alpha" }));
+    try std.testing.expectEqual(Status.created, try Default.upsertString(&sess0, "ks:b", .{ .value = "beta", .expire_at_ms = 5000 }));
+    try std.testing.expectEqual(Status.created, try Default.upsertString(&sess3, "ks:a", .{ .value = "other" }));
+
+    var stats = DbStats{};
+    try std.testing.expectEqual(Status.found, Default.dbStats(&sess0, 0, &stats));
+    try std.testing.expectEqual(@as(usize, 2), stats.keys);
+    try std.testing.expectEqual(@as(usize, 1), stats.expires);
+    try std.testing.expectEqual(Status.found, Default.dbStats(&sess0, 3, &stats));
+    try std.testing.expectEqual(@as(usize, 1), stats.keys);
+    try std.testing.expectEqual(@as(usize, 0), stats.expires);
+    try std.testing.expectEqual(Status.not_found, Default.dbStats(&sess0, 4, &stats));
+
+    // keyInfo reports type, expiry and an approximate memory footprint.
+    var info: KeyInfo = .{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess0, "ks:a", &info));
+    try std.testing.expectEqual(ValueType.string, info.value_type);
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    try std.testing.expect(info.memory_bytes >= 64 + "alpha".len);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess0, "ks:b", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+
+    // flushDb clears only the session database.
+    Default.flushDb(&sess0);
+    try std.testing.expectEqual(@as(usize, 0), Default.liveCount(&sess0));
+    try std.testing.expectEqual(@as(usize, 1), Default.liveCount(&sess3));
+    try std.testing.expect(Default.exists(&sess3, "ks:a"));
+
+    // flushAll clears every logical database.
+    Default.flushAll(&sess0);
+    try std.testing.expectEqual(@as(usize, 0), Default.liveCount(&sess0));
+    try std.testing.expectEqual(@as(usize, 0), Default.liveCount(&sess3));
 }
