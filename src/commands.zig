@@ -131,7 +131,7 @@ fn moduleOf(id: specs.CommandId) HandlerModule {
         // set
         .SINTER, .SUNION, .SDIFF, .SINTERSTORE, .SUNIONSTORE, .SDIFFSTORE, .SADD, .SREM, .SMEMBERS, .SISMEMBER, .SMISMEMBER, .SCARD, .SPOP, .SRANDMEMBER, .SMOVE, .SINTERCARD, .SSCAN => .set,
         // zset
-        .ZADD, .ZREM, .ZSCORE, .ZMSCORE, .ZCARD, .ZCOUNT, .ZRANK, .ZREVRANK, .ZRANGE, .ZREVRANGE, .ZRANGEBYSCORE, .ZREVRANGEBYSCORE, .ZRANGEBYLEX, .ZREVRANGEBYLEX, .ZLEXCOUNT, .ZINCRBY, .ZPOPMIN, .ZPOPMAX, .ZREMRANGEBYRANK, .ZREMRANGEBYSCORE, .ZREMRANGEBYLEX, .ZUNIONSTORE, .ZINTERSTORE, .ZRANDMEMBER, .ZSCAN => .zset,
+        .ZADD, .ZREM, .ZSCORE, .ZMSCORE, .ZCARD, .ZCOUNT, .ZRANK, .ZREVRANK, .ZRANGE, .ZREVRANGE, .ZRANGEBYSCORE, .ZREVRANGEBYSCORE, .ZRANGEBYLEX, .ZREVRANGEBYLEX, .ZLEXCOUNT, .ZINCRBY, .ZPOPMIN, .ZPOPMAX, .ZREMRANGEBYRANK, .ZREMRANGEBYSCORE, .ZREMRANGEBYLEX, .ZUNIONSTORE, .ZINTERSTORE, .ZRANDMEMBER, .ZSCAN, .ZDIFF, .ZDIFFSTORE, .ZINTER, .ZINTERCARD, .ZUNION, .ZRANGESTORE, .ZMPOP => .zset,
         // pubsub
         .SUBSCRIBE, .PSUBSCRIBE, .UNSUBSCRIBE, .PUNSUBSCRIBE, .PUBLISH, .PUBSUB => .pubsub,
         // server
@@ -442,7 +442,7 @@ test "static module routing covers every command id exactly once" {
     try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.list)]);
     try std.testing.expectEqual(@as(usize, 16), counts[@backingInt(HandlerModule.hash)]);
     try std.testing.expectEqual(@as(usize, 17), counts[@backingInt(HandlerModule.set)]);
-    try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.zset)]);
+    try std.testing.expectEqual(@as(usize, 32), counts[@backingInt(HandlerModule.zset)]);
     try std.testing.expectEqual(@as(usize, 6), counts[@backingInt(HandlerModule.pubsub)]);
     try std.testing.expectEqual(@as(usize, 23), counts[@backingInt(HandlerModule.server)]);
     try std.testing.expectEqual(@as(usize, 3), counts[@backingInt(HandlerModule.hll)]);

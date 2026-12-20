@@ -194,8 +194,15 @@ pub const CommandId = enum(u8) {
     GEORADIUS_RO = 169,
     GEORADIUSBYMEMBER = 170,
     GEORADIUSBYMEMBER_RO = 171,
-    SLOWLOG = 172,
-    LATENCY = 173,
+    ZDIFF = 172,
+    ZDIFFSTORE = 173,
+    ZINTER = 174,
+    ZINTERCARD = 175,
+    ZUNION = 176,
+    ZRANGESTORE = 177,
+    ZMPOP = 178,
+    SLOWLOG = 179,
+    LATENCY = 180,
 };
 
 /// How a command locates the keys it reads or writes.
@@ -230,6 +237,7 @@ const k_arg2_all = KeySpec{ .mode = .range, .first = 2, .last = std.math.maxInt(
 const k_all_shards = KeySpec{ .mode = .all_shards };
 const k_zstore = KeySpec{ .mode = .numkeys, .numkeys_at = 2, .keys_start = 3, .dest = 1 };
 const k_sintercard = KeySpec{ .mode = .numkeys, .numkeys_at = 1, .keys_start = 2 };
+const k_znumkeys = KeySpec{ .mode = .numkeys, .numkeys_at = 1, .keys_start = 2 };
 
 pub const Spec = struct {
     name: []const u8,
@@ -530,6 +538,15 @@ pub const specs = [_]Spec{
     .{ .name = "GEORADIUS_RO", .arity = -6, .flags = "readonly", .key = k1 },
     .{ .name = "GEORADIUSBYMEMBER", .arity = -5, .flags = w(-5, "denyoom"), .key = k_all_args },
     .{ .name = "GEORADIUSBYMEMBER_RO", .arity = -5, .flags = "readonly", .key = k1 },
+
+    // ---- sorted set combinatorial extensions ----
+    .{ .name = "ZDIFF", .arity = -3, .flags = "readonly", .key = k_znumkeys },
+    .{ .name = "ZDIFFSTORE", .arity = -4, .flags = w(-4, "denyoom"), .key = k_zstore },
+    .{ .name = "ZINTER", .arity = -3, .flags = "readonly", .key = k_znumkeys },
+    .{ .name = "ZINTERCARD", .arity = -3, .flags = "readonly", .key = k_znumkeys },
+    .{ .name = "ZUNION", .arity = -3, .flags = "readonly", .key = k_znumkeys },
+    .{ .name = "ZRANGESTORE", .arity = -5, .flags = w(-5, "denyoom"), .key = k2 },
+    .{ .name = "ZMPOP", .arity = -4, .flags = w(-4, "denyoom fast"), .key = k_znumkeys },
 
     // ---- observability ----
     .{ .name = "SLOWLOG", .arity = -2, .flags = "admin noscript", .key = k_none },
