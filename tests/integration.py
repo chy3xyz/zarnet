@@ -644,7 +644,7 @@ def test_lists(port):
     eq(c.cmd("EXISTS", "tmp"), 0)
     eq(c.cmd("LPOP", "tmp", "2"), None)
     expect_err(lambda: c.cmd("LMOVE", "dst", "str", "LEFT", "LEFT"), "WRONGTYPE")
-    # GarnetApi snapshot writes preserve TTL across in-place list updates.
+    # Incremental GarnetApi list writes preserve TTL in place.
     eq(c.cmd("RPUSH", "lttl", "a"), 1)
     eq(c.cmd("EXPIRE", "lttl", "100"), 1)
     eq(c.cmd("RPUSH", "lttl", "b"), 2)
@@ -652,6 +652,27 @@ def test_lists(port):
     eq(c.cmd("LSET", "lttl", "0", "A"), "OK")
     eq(c.cmd("LTRIM", "lttl", "0", "0"), "OK")
     assert 90 <= c.cmd("TTL", "lttl") <= 100
+    # LMOVE preserves the remaining TTLs on both lists.
+    eq(c.cmd("RPUSH", "lmttl1", "a", "b"), 2)
+    eq(c.cmd("EXPIRE", "lmttl1", "100"), 1)
+    eq(c.cmd("RPUSH", "lmttl2", "x"), 1)
+    eq(c.cmd("EXPIRE", "lmttl2", "50"), 1)
+    eq(c.cmd("LMOVE", "lmttl1", "lmttl2", "LEFT", "RIGHT"), b"a")
+    assert 90 <= c.cmd("TTL", "lmttl1") <= 100
+    assert 40 <= c.cmd("TTL", "lmttl2") <= 50
+    # A no-match LREM leaves WATCH untouched; LSET bumps even for the same value.
+    eq(c.cmd("RPUSH", "wlist", "a", "b"), 2)
+    eq(c.cmd("WATCH", "wlist"), "OK")
+    eq(c.cmd("LREM", "wlist", "0", "missing"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "wlist:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("GET", "wlist:tx"), b"1")
+    eq(c.cmd("WATCH", "wlist"), "OK")
+    eq(c.cmd("LSET", "wlist", "0", "a"), "OK")
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "wlist:tx2", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), None)
     c.close()
 
 
@@ -810,13 +831,34 @@ def test_sets(port):
     eq(c.cmd("TTL", "sinter:dest"), -1)
     eq(c.cmd("SINTERSTORE", "sinter:dest", "s", "missing"), 0)
     eq(c.cmd("EXISTS", "sinter:dest"), 0)
-    # In-place set updates preserve TTL through GarnetApi snapshots.
+    # Incremental GarnetApi set writes preserve TTL in place.
     eq(c.cmd("SADD", "sttl", "a"), 1)
     eq(c.cmd("EXPIRE", "sttl", "100"), 1)
     eq(c.cmd("SADD", "sttl", "b"), 1)
     assert 90 <= c.cmd("TTL", "sttl") <= 100
     eq(c.cmd("SREM", "sttl", "a"), 1)
     assert 90 <= c.cmd("TTL", "sttl") <= 100
+    eq(c.cmd("SADD", "smttl1", "a", "b"), 2)
+    eq(c.cmd("EXPIRE", "smttl1", "100"), 1)
+    eq(c.cmd("SADD", "smttl2", "x"), 1)
+    eq(c.cmd("EXPIRE", "smttl2", "100"), 1)
+    eq(c.cmd("SMOVE", "smttl1", "smttl2", "a"), 1)
+    assert 90 <= c.cmd("TTL", "smttl1") <= 100
+    assert 90 <= c.cmd("TTL", "smttl2") <= 100
+    # No-op SADD/SREM leave WATCH untouched; a real SADD bumps it.
+    eq(c.cmd("SADD", "sw", "a", "b"), 2)
+    eq(c.cmd("WATCH", "sw"), "OK")
+    eq(c.cmd("SADD", "sw", "a"), 0)
+    eq(c.cmd("SREM", "sw", "zzz"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "sw:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("GET", "sw:tx"), b"1")
+    eq(c.cmd("WATCH", "sw"), "OK")
+    eq(c.cmd("SADD", "sw", "c"), 1)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "sw:tx2", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), None)
     c.close()
 
 
