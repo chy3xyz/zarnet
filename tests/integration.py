@@ -771,6 +771,67 @@ def test_hashes(port):
     eq(c.cmd("EXISTS", "ht"), 0)
     c.cmd("SET", "strkey", "v")
     expect_err(lambda: c.cmd("HGET", "strkey", "f"), "WRONGTYPE")
+    # Incremental read paths: reads leave a WATCH untouched; cursors beyond
+    # capacity finish cleanly; HRANDFIELD clamps count and handles zero.
+    eq(c.cmd("HSET", "hr", "a", "1", "b", "2", "c", "3"), 3)
+    eq(c.cmd("WATCH", "hr"), "OK")
+    eq(sorted(c.cmd("HKEYS", "hr")), [b"a", b"b", b"c"])
+    eq(sorted(c.cmd("HVALS", "hr")), [b"1", b"2", b"3"])
+    eq(dict(zip(c.cmd("HGETALL", "hr")[0::2], c.cmd("HGETALL", "hr")[1::2])), {b"a": b"1", b"b": b"2", b"c": b"3"})
+    eq(len(set(c.cmd("HRANDFIELD", "hr", "2"))), 2)
+    eq(len(c.cmd("HRANDFIELD", "hr", "5")), 3)
+    eq(len(set(c.cmd("HRANDFIELD", "hr", "5"))), 3)
+    eq(len(c.cmd("HRANDFIELD", "hr", "2", "WITHVALUES")), 4)
+    eq(len(c.cmd("HRANDFIELD", "hr", "5", "WITHVALUES")), 6)
+    eq(len(c.cmd("HRANDFIELD", "hr", "-4")), 4)
+    eq(c.cmd("HRANDFIELD", "hr", "0"), [])
+    res = c.cmd("HSCAN", "hr", "999999")
+    eq(res[0], b"0")
+    eq(res[1], [])
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "hr:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    # Multi-page HGETALL/HKEYS/HVALS/HSCAN over a hash larger than one page
+    # (128 entries) after deleting most fields.
+    pairs = []
+    for i in range(150):
+        pairs += ["f%03d" % i, "v%03d" % i]
+    eq(c.cmd("HSET", "bighash", *pairs), 150)
+    eq(c.cmd("HDEL", "bighash", *["f%03d" % i for i in range(130)]), 130)
+    remain = {"f%03d" % i: b"v%03d" % i for i in range(130, 150)}
+    flat = c.cmd("HGETALL", "bighash")
+    eq(len(flat), 40)
+    eq(dict(zip([s(x) for x in flat[0::2]], flat[1::2])), remain)
+    eq(sorted(s(x) for x in c.cmd("HKEYS", "bighash")), sorted(remain))
+    eq(sorted(c.cmd("HVALS", "bighash")), sorted(remain.values()))
+    cur = b"0"
+    found = {}
+    while True:
+        res = c.cmd("HSCAN", "bighash", cur, "MATCH", "f01*", "COUNT", "7")
+        cur = res[0]
+        flat = res[1]
+        for i in range(0, len(flat), 2):
+            found[s(flat[i])] = flat[i + 1]
+        if s(cur) == "0":
+            break
+    eq(found, {k: v for k, v in remain.items() if k.startswith("f01")})
+    # Expired hashes read as missing for every whole-value path.
+    eq(c.cmd("HSET", "hexp", "a", "1"), 1)
+    eq(c.cmd("PEXPIRE", "hexp", "1"), 1)
+    time.sleep(0.02)
+    eq(c.cmd("HGETALL", "hexp"), [])
+    eq(c.cmd("HKEYS", "hexp"), [])
+    eq(c.cmd("HVALS", "hexp"), [])
+    eq(c.cmd("HRANDFIELD", "hexp"), None)
+    eq(c.cmd("HRANDFIELD", "hexp", "2"), [])
+    res = c.cmd("HSCAN", "hexp", "0")
+    eq(res[0], b"0")
+    eq(res[1], [])
+    expect_err(lambda: c.cmd("HKEYS", "strkey"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("HVALS", "strkey"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("HRANDFIELD", "strkey"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("HRANDFIELD", "strkey", "2"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("HSCAN", "strkey", "0"), "WRONGTYPE")
     c.close()
 
 
