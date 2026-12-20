@@ -41,33 +41,6 @@ fn containsSorted(members: []const []const u8, target: []const u8) bool {
     return false;
 }
 
-/// Build a borrowed-key work map from a snapshot (or synthetic member list).
-fn seedWork(members: []const []const u8, work: *std.StringHashMap(void)) !void {
-    for (members) |member| try work.put(member, {});
-}
-
-/// Write a full set snapshot back through GarnetApi. Empty members delete the
-/// key. New keys get no TTL; existing keys keep their original expiry.
-fn writeSet(
-    srv: *Server,
-    sess: *const c.StorageSession,
-    key: []const u8,
-    existed: bool,
-    expire_at_ms: ?i64,
-    set: *const std.StringHashMap(void),
-) !void {
-    var members: std.ArrayList([]const u8) = .empty;
-    defer members.deinit(srv.gpa);
-    try members.ensureTotalCapacity(srv.gpa, set.count());
-    var it = set.iterator();
-    while (it.next()) |e| members.appendAssumeCapacity(e.key_ptr.*);
-    _ = try c.GarnetApi.upsertSet(sess, key, .{
-        .members = members.items,
-        .expire_at_ms = if (existed) expire_at_ms else null,
-        .overwrite = false,
-    });
-}
-
 const SetOp = enum { inter, union_, diff };
 
 const SetSnapshot = struct {
@@ -240,63 +213,21 @@ fn handleSetOp(
 }
 
 fn handleAdd(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const key = args[1];
-    var sout = c.SetOutput{};
-    var existed = false;
-    switch (try readSet(srv, sess, key, &sout)) {
-        .missing => {},
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => existed = true,
+    _ = srv;
+    const outcome = try c.GarnetApi.setAdd(sess, args[1], args[2..]);
+    switch (outcome.status) {
+        .created, .updated, .unchanged => try out.int(@intCast(outcome.added)),
+        .wrong_type => try c.wrongType(out),
     }
-    defer sout.deinit(srv.gpa);
-
-    var work = std.StringHashMap(void).init(srv.gpa);
-    defer work.deinit();
-    try seedWork(sout.members, &work);
-    var added: i64 = 0;
-    for (args[2..]) |member| {
-        const gop = try work.getOrPut(member);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = member;
-            added += 1;
-        }
-    }
-    if (added > 0) {
-        try writeSet(srv, sess, key, existed, sout.expire_at_ms, &work);
-    }
-    try out.int(added);
 }
 
 fn handleRem(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const key = args[1];
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, key, &sout)) {
-        .missing => {
-            try out.int(0);
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    _ = srv;
+    const outcome = c.GarnetApi.setRemove(sess, args[1], args[2..]);
+    switch (outcome.status) {
+        .deleted, .updated, .unchanged, .not_found => try out.int(@intCast(outcome.removed)),
+        .wrong_type => try c.wrongType(out),
     }
-    defer sout.deinit(srv.gpa);
-
-    var work = std.StringHashMap(void).init(srv.gpa);
-    defer work.deinit();
-    try seedWork(sout.members, &work);
-    var removed: i64 = 0;
-    for (args[2..]) |member| {
-        if (work.fetchRemove(member) != null) removed += 1;
-    }
-    if (removed > 0) {
-        try writeSet(srv, sess, key, true, sout.expire_at_ms, &work);
-    }
-    try out.int(removed);
 }
 
 fn handleMembers(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
@@ -313,45 +244,46 @@ fn handleMembers(srv: *Server, sess: *const c.StorageSession, args: []const []co
 }
 
 fn handleIsMember(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => try out.int(0),
+    _ = srv;
+    var present = false;
+    switch (c.GarnetApi.setIsMember(sess, args[1], args[2], &present)) {
+        .found => try out.int(if (present) 1 else 0),
+        .not_found => try out.int(0),
         .wrong_type => try c.wrongType(out),
-        .found => {
-            defer sout.deinit(srv.gpa);
-            try out.int(if (containsSorted(sout.members, args[2])) 1 else 0);
-        },
+        else => unreachable,
     }
 }
 
 fn handleMIsMember(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => {
+    _ = srv;
+    var len: usize = 0;
+    switch (c.GarnetApi.setLen(sess, args[1], &len)) {
+        .not_found => {
             try out.arrayLen(args.len - 2);
             var i: usize = 2;
             while (i < args.len) : (i += 1) try out.int(0);
         },
         .wrong_type => try c.wrongType(out),
         .found => {
-            defer sout.deinit(srv.gpa);
             try out.arrayLen(args.len - 2);
             for (args[2..]) |member| {
-                try out.int(if (containsSorted(sout.members, member)) 1 else 0);
+                var present = false;
+                _ = c.GarnetApi.setIsMember(sess, args[1], member, &present);
+                try out.int(if (present) 1 else 0);
             }
         },
+        else => unreachable,
     }
 }
 
 fn handleCard(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, args[1], &sout)) {
-        .missing => try out.int(0),
+    _ = srv;
+    var len: usize = 0;
+    switch (c.GarnetApi.setLen(sess, args[1], &len)) {
+        .found => try out.int(@intCast(len)),
+        .not_found => try out.int(0),
         .wrong_type => try c.wrongType(out),
-        .found => {
-            defer sout.deinit(srv.gpa);
-            try out.int(@intCast(sout.members.len));
-        },
+        else => unreachable,
     }
 }
 
@@ -374,8 +306,8 @@ fn handlePop(srv: *Server, sess: *const c.StorageSession, cl: *Client, args: []c
     }
     const key = args[1];
     var sout = c.SetOutput{};
-    switch (try readSet(srv, sess, key, &sout)) {
-        .missing => {
+    switch (try c.GarnetApi.setPopRandom(sess, srv.gpa, key, count, c.randomSeed(srv), &sout)) {
+        .not_found => {
             if (count != null) try out.arrayLen(0) else try out.nil();
             return;
         },
@@ -384,49 +316,33 @@ fn handlePop(srv: *Server, sess: *const c.StorageSession, cl: *Client, args: []c
             return;
         },
         .found => {},
+        else => unreachable,
     }
     defer sout.deinit(srv.gpa);
+    const members = sout.members;
 
-    if (count) |cn| {
-        if (cn == 0 or sout.members.len == 0) {
+    if (count != null) {
+        if (members.len == 0) {
             try out.arrayLen(0);
             return;
         }
-        const take = @min(cn, sout.members.len);
-        var borrowed: std.ArrayList([]const u8) = .empty;
-        defer borrowed.deinit(srv.gpa);
-        try borrowed.ensureTotalCapacity(srv.gpa, sout.members.len);
-        for (sout.members) |member| borrowed.appendAssumeCapacity(member);
-        c.shuffle(srv, []const u8, borrowed.items);
-        const chosen = borrowed.items[0..take];
+        try out.arrayLen(members.len);
+        for (members) |member| try out.bulk(member);
 
-        var work = std.StringHashMap(void).init(srv.gpa);
-        defer work.deinit();
-        try seedWork(sout.members, &work);
-        for (chosen) |member| _ = work.fetchRemove(member);
-        try writeSet(srv, sess, key, true, sout.expire_at_ms, &work);
-        try out.arrayLen(chosen.len);
-        for (chosen) |member| try out.bulk(member);
-
-        // Keep the manual AOF rewrite as SREM of the chosen members.
+        // Keep the manual AOF rewrite as SREM of the popped members.
         var log_args: std.ArrayList([]const u8) = .empty;
         defer log_args.deinit(srv.gpa);
-        try log_args.ensureTotalCapacity(srv.gpa, chosen.len + 2);
+        try log_args.ensureTotalCapacity(srv.gpa, members.len + 2);
         log_args.appendAssumeCapacity("SREM");
         log_args.appendAssumeCapacity(key);
-        for (chosen) |member| log_args.appendAssumeCapacity(member);
+        for (members) |member| log_args.appendAssumeCapacity(member);
         srv.aofLog(cl.db, log_args.items);
     } else {
-        if (sout.members.len == 0) {
+        if (members.len == 0) {
             try out.nil();
             return;
         }
-        const pick = sout.members[c.randomBelow(srv, sout.members.len)];
-        var work = std.StringHashMap(void).init(srv.gpa);
-        defer work.deinit();
-        try seedWork(sout.members, &work);
-        _ = work.fetchRemove(pick);
-        try writeSet(srv, sess, key, true, sout.expire_at_ms, &work);
+        const pick = members[0];
         try out.bulk(pick);
         srv.aofLog(cl.db, &.{ "SREM", key, pick });
     }
@@ -481,58 +397,12 @@ fn handleRandMember(srv: *Server, sess: *const c.StorageSession, args: []const [
 }
 
 fn handleMove(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const src = args[1];
-    const dst = args[2];
-    const member = args[3];
-    var sr = c.SetOutput{};
-    switch (try readSet(srv, sess, src, &sr)) {
-        .missing => {
-            try out.int(0);
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    _ = srv;
+    switch (try c.GarnetApi.setMove(sess, args[1], args[2], args[3])) {
+        .moved, .no_op => try out.int(1),
+        .absent => try out.int(0),
+        .wrong_type => try c.wrongType(out),
     }
-    defer sr.deinit(srv.gpa);
-    if (!containsSorted(sr.members, member)) {
-        try out.int(0);
-        return;
-    }
-    if (std.mem.eql(u8, src, dst)) {
-        try out.int(1);
-        return;
-    }
-
-    var dr = c.SetOutput{};
-    var dst_existed = false;
-    switch (try readSet(srv, sess, dst, &dr)) {
-        .missing => {},
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => dst_existed = true,
-    }
-    defer dr.deinit(srv.gpa);
-
-    var src_work = std.StringHashMap(void).init(srv.gpa);
-    defer src_work.deinit();
-    try seedWork(sr.members, &src_work);
-    _ = src_work.fetchRemove(member);
-    try writeSet(srv, sess, src, true, sr.expire_at_ms, &src_work);
-
-    var dst_work = std.StringHashMap(void).init(srv.gpa);
-    defer dst_work.deinit();
-    try seedWork(dr.members, &dst_work);
-    const gop = try dst_work.getOrPut(member);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = member;
-        try writeSet(srv, sess, dst, dst_existed, dr.expire_at_ms, &dst_work);
-    }
-    try out.int(1);
 }
 
 fn handleInterCard(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
