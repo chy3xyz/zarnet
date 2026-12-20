@@ -681,6 +681,15 @@ def test_lists(port):
     eq(c.cmd("SET", "wlist:tx3", "1"), "QUEUED")
     eq(c.cmd("EXEC"), ["OK"])
     eq(c.cmd("LRANGE", "mwlist", "0", "-1"), [b"only"])
+    # LPOS MAXLEN bounds scanning; read commands leave WATCH untouched.
+    eq(c.cmd("LPOS", "pos", "b", "COUNT", "0", "MAXLEN", "2"), [1])
+    eq(c.cmd("LPOS", "pos", "b", "RANK", "-1", "MAXLEN", "2"), 5)
+    eq(c.cmd("WATCH", "pos"), "OK")
+    eq(c.cmd("LRANGE", "pos", "0", "-1"), [b"a", b"b", b"c", b"b", b"a", b"b"])
+    eq(c.cmd("LPOS", "pos", "b", "COUNT", "0"), [1, 3, 5])
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "pos:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
     c.close()
 
 
@@ -876,6 +885,32 @@ def test_sets(port):
     eq(c.cmd("SET", "sw:tx3", "1"), "QUEUED")
     eq(c.cmd("EXEC"), ["OK"])
     eq(c.cmd("SCARD", "snoop"), 1)
+    # SSCAN cursors beyond capacity finish cleanly; reads do not bump WATCH.
+    eq(c.cmd("WATCH", "r"), "OK")
+    eq(sorted(c.cmd("SMEMBERS", "r")), [b"1", b"2", b"3"])
+    assert c.cmd("SRANDMEMBER", "r") in [b"1", b"2", b"3"]
+    eq(c.cmd("SRANDMEMBER", "r", "0"), [])
+    res = c.cmd("SSCAN", "r", "999999")
+    eq(res[0], b"0")
+    eq(res[1], [])
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "r:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    # Multi-page SMEMBERS/SSCAN over a set larger than one page.
+    names = ["m%03d" % i for i in range(150)]
+    eq(c.cmd("SADD", "bigset", *names), 150)
+    eq(sorted(s(x) for x in c.cmd("SMEMBERS", "bigset")), names)
+    cur = b"0"
+    found = set()
+    while True:
+        res = c.cmd("SSCAN", "bigset", cur, "MATCH", "m1*", "COUNT", "7")
+        cur = res[0]
+        found.update(s(x) for x in res[1])
+        if s(cur) == "0":
+            break
+    eq(found, {n for n in names if n.startswith("m1")})
+    expect_err(lambda: c.cmd("SRANDMEMBER", "skey"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("SSCAN", "skey", "0"), "WRONGTYPE")
     c.close()
 
 
