@@ -1,6 +1,5 @@
 //! List commands.
 
-const std = @import("std");
 const c = @import("cmd_common.zig");
 const specs = @import("specs.zig");
 const util = @import("util.zig");
@@ -9,24 +8,6 @@ const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
 const CommandId = specs.CommandId;
-
-const ReadOutcome = enum { found, missing, wrong_type };
-
-/// Snapshot a list through GarnetApi. On .found the caller owns out and must
-/// release it with out.deinit(allocator).
-fn readList(
-    srv: *Server,
-    sess: *const c.StorageSession,
-    key: []const u8,
-    out: *c.ListOutput,
-) !ReadOutcome {
-    switch (try c.GarnetApi.readList(sess, srv.gpa, key, out)) {
-        .found => return .found,
-        .not_found => return .missing,
-        .wrong_type => return .wrong_type,
-        else => unreachable,
-    }
-}
 
 fn handlePush(
     sess: *const c.StorageSession,
@@ -103,7 +84,7 @@ fn handleLen(sess: *const c.StorageSession, args: []const []const u8, out: *Out)
     }
 }
 
-fn handleRange(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+fn handleRange(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
     const start = util.parseInt(args[2]) catch {
         try c.integerErr(out);
         return;
@@ -112,20 +93,15 @@ fn handleRange(srv: *Server, sess: *const c.StorageSession, args: []const []cons
         try c.integerErr(out);
         return;
     };
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, args[1], &lout)) {
-        .missing => try out.arrayLen(0),
+    var view = c.ListRangeView{};
+    switch (c.GarnetApi.listRange(sess, args[1], start, stop, &view)) {
+        .not_found => try out.arrayLen(0),
         .wrong_type => try c.wrongType(out),
         .found => {
-            defer lout.deinit(srv.gpa);
-            const r = util.normalizeRange(start, stop, lout.items.len);
-            if (r.empty) {
-                try out.arrayLen(0);
-            } else {
-                try out.arrayLen(r.stop - r.start + 1);
-                for (lout.items[r.start .. r.stop + 1]) |item| try out.bulk(item);
-            }
+            try out.arrayLen(view.items.len);
+            for (view.items) |item| try out.bulk(item);
         },
+        else => unreachable,
     }
 }
 
@@ -236,9 +212,9 @@ fn handlePos(srv: *Server, sess: *const c.StorageSession, args: []const []const 
             return;
         }
     }
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
+    var pout = c.ListPosOutput{};
+    switch (try c.GarnetApi.listPos(sess, srv.gpa, key, target, .{ .rank = rank, .count = count, .maxlen = maxlen }, &pout)) {
+        .not_found => {
             if (count != null) try out.arrayLen(0) else try out.nil();
             return;
         },
@@ -247,37 +223,15 @@ fn handlePos(srv: *Server, sess: *const c.StorageSession, args: []const []const 
             return;
         },
         .found => {},
+        else => unreachable,
     }
-    defer lout.deinit(srv.gpa);
+    defer pout.deinit(srv.gpa);
 
-    var results: std.ArrayList(usize) = .empty;
-    defer results.deinit(srv.gpa);
-    const n = lout.items.len;
-    const want = if (rank > 0) rank else -rank;
-    var matched: i64 = 0;
-    var scanned: usize = 0;
-    var step: usize = if (rank > 0) 0 else n;
-    const forward = rank > 0;
-    while (if (forward) step < n else step > 0) {
-        if (maxlen != 0 and scanned >= maxlen) break;
-        const idx = if (forward) step else step - 1;
-        if (std.mem.eql(u8, lout.items[idx], target)) {
-            matched += 1;
-            if (matched >= want) {
-                try results.append(srv.gpa, idx);
-                if (count) |cn| {
-                    if (cn != 0 and results.items.len >= cn) break;
-                } else break;
-            }
-        }
-        scanned += 1;
-        if (forward) step += 1 else step -= 1;
-    }
     if (count != null) {
-        try out.arrayLen(results.items.len);
-        for (results.items) |idx| try out.int(@intCast(idx));
-    } else if (results.items.len > 0) {
-        try out.int(@intCast(results.items[0]));
+        try out.arrayLen(pout.indices.len);
+        for (pout.indices) |idx| try out.int(@intCast(idx));
+    } else if (pout.indices.len > 0) {
+        try out.int(@intCast(pout.indices[0]));
     } else try out.nil();
 }
 
@@ -349,7 +303,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         .LPUSH, .RPUSH, .LPUSHX, .RPUSHX => try handlePush(&sess, id, args, out),
         .LPOP, .RPOP => try handlePop(srv, &sess, id, args, out),
         .LLEN => try handleLen(&sess, args, out),
-        .LRANGE => try handleRange(srv, &sess, args, out),
+        .LRANGE => try handleRange(&sess, args, out),
         .LINDEX => try handleIndex(&sess, args, out),
         .LSET => try handleSet(&sess, args, out),
         .LREM => try handleRem(&sess, args, out),
