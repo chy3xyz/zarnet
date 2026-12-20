@@ -221,7 +221,7 @@ Server
   - 第七批功能对齐组：`BITOP`（AND/OR/XOR/NOT、缺失源、空结果删 dest、清 TTL、NOT 多源/未知 op/WRONGTYPE）、`BITPOS`（字节/位范围、负索引、缺键、非法 bit、WRONGTYPE）、`BITFIELD(_RO)`（u8/i8/`#` 偏移/跨字节、OVERFLOW WRAP/SAT/FAIL、混合 GET/SET/INCRBY、TTL 保留、缺键不创建、非法类型/只读限制/WRONGTYPE）、HLL（PFADD 幂等/TYPE string/HYLL 头、PFCOUNT 估算区间与缺键 0、PFMERGE 并集、目标 TTL 保留与非法 dest/源校验、非法 HLL 格式、WRONGTYPE）、GEO（GEOADD NX/XX/CH、TYPE zset、GEODIST 米/千米与缺 member、GEOPOS、GEOHASH 11 字符、GEOSEARCH 半径/矩形 + WITHCOORD/WITHDIST/WITHHASH、GEOSEARCHSTORE/STOREDIST、GEORADIUS(_RO)/GEORADIUSBYMEMBER(_RO)、STORE、非法经纬度/单位与 WRONGTYPE），以及 GEO API 迁移回归（GEOADD 保留 TTL、GEOSEARCHSTORE `dest == source`、覆盖任意类型并清 TTL、空结果删除任意类型目标）
   - 第八批对齐回归：`ZDIFF/ZDIFFSTORE/ZINTER/ZINTERCARD/ZUNION/ZRANGESTORE/ZMPOP` 的权重/聚合/LIMIT/COUNT、TTL 保留与清除、空结果删除目标、`dest == source` 与 AOF 回放；LIST/SET API 迁移的 TTL 保留与 STORE 覆盖/空结果语义；`SLOWLOG`（默认配置、阈值触发、条目裁剪、RESET、HELP）、`LATENCY`（空结果、阈值触发、RESET、HELP）、`COMMAND GETKEYS` 与相关 `CONFIG GET/SET` 参数
   - 第九批对齐回归：哈希/ZSET 原地写保留 TTL、重复 HSET 仍 bump WATCH 版本、无操作 ZADD 不 bump WATCH 版本、HDEL 清空删键、`LATENCY HISTOGRAM` 累计分桶与命令过滤/去重、`CONFIG RESETSTAT` 清零直方图、`CONFIG GET/SET latency-tracking` 开关、独立 `slowlog.state`/`latency.state` sidecar 跨重启恢复与 RESET 后不复活
-  - 第十批对齐回归：`LMOVE`/`SMOVE` 跨列表/集合 TTL 保留，`LREM` 无匹配不 bump、`LSET` 同值仍 bump，`SADD` 重复与 `SREM` 无匹配不 bump、真实 `SADD`/`SREM` 变更 bump WATCH 版本
+  - 第十批对齐回归：`LMOVE`/`SMOVE` 跨列表/集合 TTL 保留，`LREM` 无匹配不 bump、`LSET` 同值仍 bump，`SADD` 重复与 `SREM` 无匹配不 bump、真实 `SADD`/`SREM` 变更 bump WATCH 版本，单元素 `LMOVE` 同键旋转与 `SPOP 0`/`SMOVE` 同键不 bump
 - **真实客户端测试**（`tests/redis_py_test.py`，可选依赖 `redis` 包）：使用 redis-py 分别以 RESP2/RESP3 验证管道、事务与 WATCH、Pub/Sub、SCAN、各数据类型及错误返回。
 
 ## 12. 后续路线

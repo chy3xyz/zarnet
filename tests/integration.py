@@ -673,6 +673,14 @@ def test_lists(port):
     eq(c.cmd("MULTI"), "OK")
     eq(c.cmd("SET", "wlist:tx2", "1"), "QUEUED")
     eq(c.cmd("EXEC"), None)
+    # Rotating a one-element list onto itself is a no-op and leaves WATCH intact.
+    eq(c.cmd("RPUSH", "mwlist", "only"), 1)
+    eq(c.cmd("WATCH", "mwlist"), "OK")
+    eq(c.cmd("LMOVE", "mwlist", "mwlist", "LEFT", "LEFT"), b"only")
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "wlist:tx3", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("LRANGE", "mwlist", "0", "-1"), [b"only"])
     c.close()
 
 
@@ -859,6 +867,15 @@ def test_sets(port):
     eq(c.cmd("MULTI"), "OK")
     eq(c.cmd("SET", "sw:tx2", "1"), "QUEUED")
     eq(c.cmd("EXEC"), None)
+    # SPOP count 0 and SMOVE onto the same key are no-ops for WATCH.
+    eq(c.cmd("SADD", "snoop", "a"), 1)
+    eq(c.cmd("WATCH", "snoop"), "OK")
+    eq(c.cmd("SPOP", "snoop", "0"), [])
+    eq(c.cmd("SMOVE", "snoop", "snoop", "a"), 1)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "sw:tx3", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("SCARD", "snoop"), 1)
     c.close()
 
 
