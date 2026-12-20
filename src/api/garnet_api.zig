@@ -25,6 +25,10 @@ pub const KeysOutput = api_types.KeysOutput;
 pub const ZSetEntry = api_types.ZSetEntry;
 pub const ZSetOutput = api_types.ZSetOutput;
 pub const ZSetUpsert = api_types.ZSetUpsert;
+pub const ListOutput = api_types.ListOutput;
+pub const ListUpsert = api_types.ListUpsert;
+pub const SetOutput = api_types.SetOutput;
+pub const SetUpsert = api_types.SetUpsert;
 
 pub fn GarnetApi(comptime Backend: type) type {
     return struct {
@@ -126,6 +130,53 @@ pub fn GarnetApi(comptime Backend: type) type {
             input: ZSetUpsert,
         ) ApiError!Status {
             return Backend.upsertZSet(sess, key, input);
+        }
+
+        /// Snapshot a live list in list order. Items are cloned with alloc and
+        /// owned by the caller through ListOutput.deinit. Returns .not_found
+        /// or .wrong_type without allocating.
+        pub fn readList(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            out: *ListOutput,
+        ) ApiError!Status {
+            return Backend.readList(sess, alloc, key, out);
+        }
+
+        /// Replace a list value (or delete it when items is empty). Bumps the
+        /// key version on success; preserves/sets expire_at_ms as provided by
+        /// the caller.
+        pub fn upsertList(
+            sess: *const StorageSession,
+            key: []const u8,
+            input: ListUpsert,
+        ) ApiError!Status {
+            return Backend.upsertList(sess, key, input);
+        }
+
+        /// Snapshot a live set, members sorted for deterministic iteration.
+        /// Members are cloned with alloc and owned by the caller through
+        /// SetOutput.deinit. Returns .not_found or .wrong_type without
+        /// allocating.
+        pub fn readSet(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            out: *SetOutput,
+        ) ApiError!Status {
+            return Backend.readSet(sess, alloc, key, out);
+        }
+
+        /// Replace a set value (or delete it when members is empty). Bumps
+        /// the key version on success; preserves/sets expire_at_ms as provided
+        /// by the caller.
+        pub fn upsertSet(
+            sess: *const StorageSession,
+            key: []const u8,
+            input: SetUpsert,
+        ) ApiError!Status {
+            return Backend.upsertSet(sess, key, input);
         }
     };
 }
@@ -507,4 +558,174 @@ test "garnet api zset lifecycle, overwrite, deletion and expiry" {
     sess.setNow(1600);
     try std.testing.expectEqual(Status.not_found, try Default.readZSet(&sess, alloc, "geo:exp", &zout));
     try std.testing.expectEqual(@as(usize, 0), zout.entries.len);
+}
+
+test "garnet api list lifecycle, overwrite, deletion and expiry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("list:a");
+    g.addKey("list:str");
+    g.addKey("list:exp");
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var lout = ListOutput{};
+    var sout = StringOutput{};
+
+    // Missing key returns .not_found with an empty, non-owning output.
+    try std.testing.expectEqual(Status.not_found, try Default.readList(&sess, alloc, "list:a", &lout));
+    try std.testing.expectEqual(@as(usize, 0), lout.items.len);
+    try std.testing.expectEqual(@as(?i64, null), lout.expire_at_ms);
+    lout.deinit(alloc);
+
+    // Creating a list copies items in order, bumps the version and keeps TTL.
+    const seed = [_][]const u8{ "a", "b", "c" };
+    const v0 = Default.watchVersion(&sess, "list:a");
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "list:a", .{ .items = &seed, .expire_at_ms = 9000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "list:a") != v0);
+    try std.testing.expectEqual(ValueType.list, Default.valueType(&sess, "list:a"));
+    try std.testing.expectEqual(Status.found, try Default.readList(&sess, alloc, "list:a", &lout));
+    try std.testing.expectEqual(@as(usize, 3), lout.items.len);
+    try std.testing.expectEqualStrings("a", lout.items[0]);
+    try std.testing.expectEqualStrings("b", lout.items[1]);
+    try std.testing.expectEqualStrings("c", lout.items[2]);
+    try std.testing.expectEqual(@as(?i64, 9000), lout.expire_at_ms);
+    lout.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), lout.items.len);
+    try std.testing.expectEqual(@as(?i64, null), lout.expire_at_ms);
+
+    // Updating replaces the whole list and uses the requested TTL.
+    const updated = [_][]const u8{ "x", "y" };
+    const v1 = Default.watchVersion(&sess, "list:a");
+    try std.testing.expectEqual(Status.updated, try Default.upsertList(&sess, "list:a", .{ .items = &updated, .expire_at_ms = 4000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "list:a") != v1);
+    try std.testing.expectEqual(Status.found, try Default.readList(&sess, alloc, "list:a", &lout));
+    try std.testing.expectEqual(@as(usize, 2), lout.items.len);
+    try std.testing.expectEqualStrings("x", lout.items[0]);
+    try std.testing.expectEqualStrings("y", lout.items[1]);
+    try std.testing.expectEqual(@as(?i64, 4000), lout.expire_at_ms);
+    lout.deinit(alloc);
+
+    // A non-list key yields .wrong_type unless overwrite is requested.
+    _ = try Default.upsertString(&sess, "list:str", .{ .value = "text", .expire_at_ms = 8000 });
+    try std.testing.expectEqual(Status.wrong_type, try Default.readList(&sess, alloc, "list:str", &lout));
+    try std.testing.expectEqual(@as(usize, 0), lout.items.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.upsertList(&sess, "list:str", .{ .items = &updated }));
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "list:str"));
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, "list:str", &sout));
+    try std.testing.expectEqualStrings("text", sout.value);
+    try std.testing.expectEqual(Status.updated, try Default.upsertList(&sess, "list:str", .{ .items = &updated, .overwrite = true }));
+    try std.testing.expectEqual(ValueType.list, Default.valueType(&sess, "list:str"));
+    try std.testing.expectEqual(Status.found, try Default.readList(&sess, alloc, "list:str", &lout));
+    try std.testing.expectEqual(@as(?i64, null), lout.expire_at_ms);
+    try std.testing.expectEqual(@as(usize, 2), lout.items.len);
+    lout.deinit(alloc);
+
+    // Empty items delete the destination of any type and bump its version;
+    // deleting a missing key reports .not_found.
+    _ = try Default.upsertString(&sess, "list:str", .{ .value = "again", .overwrite = true });
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "list:str"));
+    const v2 = Default.watchVersion(&sess, "list:str");
+    try std.testing.expectEqual(Status.deleted, try Default.upsertList(&sess, "list:str", .{ .items = &.{} }));
+    try std.testing.expect(Default.watchVersion(&sess, "list:str") != v2);
+    try std.testing.expect(!Default.exists(&sess, "list:str"));
+    try std.testing.expectEqual(Status.not_found, try Default.upsertList(&sess, "list:missing", .{ .items = &.{} }));
+
+    // Expiry is honored through the session timestamp.
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "list:exp", .{ .items = &updated, .expire_at_ms = 1500 }));
+    try std.testing.expectEqual(Status.found, try Default.readList(&sess, alloc, "list:exp", &lout));
+    lout.deinit(alloc);
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.not_found, try Default.readList(&sess, alloc, "list:exp", &lout));
+    try std.testing.expectEqual(@as(usize, 0), lout.items.len);
+}
+
+test "garnet api set lifecycle, overwrite, deletion and expiry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    g.addKey("set:a");
+    g.addKey("set:str");
+    g.addKey("set:exp");
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var mout = SetOutput{};
+    var sout = StringOutput{};
+
+    // Missing key returns .not_found with an empty, non-owning output.
+    try std.testing.expectEqual(Status.not_found, try Default.readSet(&sess, alloc, "set:a", &mout));
+    try std.testing.expectEqual(@as(usize, 0), mout.members.len);
+    try std.testing.expectEqual(@as(?i64, null), mout.expire_at_ms);
+    mout.deinit(alloc);
+
+    // Creating a set copies members, bumps the version and keeps TTL.
+    const seed = [_][]const u8{ "beta", "alpha", "gamma" };
+    const v0 = Default.watchVersion(&sess, "set:a");
+    try std.testing.expectEqual(Status.created, try Default.upsertSet(&sess, "set:a", .{ .members = &seed, .expire_at_ms = 9000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "set:a") != v0);
+    try std.testing.expectEqual(ValueType.set, Default.valueType(&sess, "set:a"));
+    try std.testing.expectEqual(Status.found, try Default.readSet(&sess, alloc, "set:a", &mout));
+    // readSet returns members sorted lexicographically.
+    try std.testing.expectEqual(@as(usize, 3), mout.members.len);
+    try std.testing.expectEqualStrings("alpha", mout.members[0]);
+    try std.testing.expectEqualStrings("beta", mout.members[1]);
+    try std.testing.expectEqualStrings("gamma", mout.members[2]);
+    try std.testing.expectEqual(@as(?i64, 9000), mout.expire_at_ms);
+    mout.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), mout.members.len);
+    try std.testing.expectEqual(@as(?i64, null), mout.expire_at_ms);
+
+    // Updating replaces the whole member set and uses the requested TTL.
+    const updated = [_][]const u8{"z"};
+    const v1 = Default.watchVersion(&sess, "set:a");
+    try std.testing.expectEqual(Status.updated, try Default.upsertSet(&sess, "set:a", .{ .members = &updated, .expire_at_ms = 4000 }));
+    try std.testing.expect(Default.watchVersion(&sess, "set:a") != v1);
+    try std.testing.expectEqual(Status.found, try Default.readSet(&sess, alloc, "set:a", &mout));
+    try std.testing.expectEqual(@as(usize, 1), mout.members.len);
+    try std.testing.expectEqualStrings("z", mout.members[0]);
+    try std.testing.expectEqual(@as(?i64, 4000), mout.expire_at_ms);
+    mout.deinit(alloc);
+
+    // A non-set key yields .wrong_type unless overwrite is requested.
+    _ = try Default.upsertString(&sess, "set:str", .{ .value = "text", .expire_at_ms = 8000 });
+    try std.testing.expectEqual(Status.wrong_type, try Default.readSet(&sess, alloc, "set:str", &mout));
+    try std.testing.expectEqual(@as(usize, 0), mout.members.len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.upsertSet(&sess, "set:str", .{ .members = &updated }));
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "set:str"));
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, "set:str", &sout));
+    try std.testing.expectEqualStrings("text", sout.value);
+    try std.testing.expectEqual(Status.updated, try Default.upsertSet(&sess, "set:str", .{ .members = &updated, .overwrite = true }));
+    try std.testing.expectEqual(ValueType.set, Default.valueType(&sess, "set:str"));
+    try std.testing.expectEqual(Status.found, try Default.readSet(&sess, alloc, "set:str", &mout));
+    try std.testing.expectEqual(@as(?i64, null), mout.expire_at_ms);
+    try std.testing.expectEqual(@as(usize, 1), mout.members.len);
+    mout.deinit(alloc);
+
+    // Empty members delete the destination of any type and bump its version;
+    // deleting a missing key reports .not_found.
+    _ = try Default.upsertString(&sess, "set:str", .{ .value = "again", .overwrite = true });
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "set:str"));
+    const v2 = Default.watchVersion(&sess, "set:str");
+    try std.testing.expectEqual(Status.deleted, try Default.upsertSet(&sess, "set:str", .{ .members = &.{} }));
+    try std.testing.expect(Default.watchVersion(&sess, "set:str") != v2);
+    try std.testing.expect(!Default.exists(&sess, "set:str"));
+    try std.testing.expectEqual(Status.not_found, try Default.upsertSet(&sess, "set:missing", .{ .members = &.{} }));
+
+    // Expiry is honored through the session timestamp.
+    try std.testing.expectEqual(Status.created, try Default.upsertSet(&sess, "set:exp", .{ .members = &updated, .expire_at_ms = 1500 }));
+    try std.testing.expectEqual(Status.found, try Default.readSet(&sess, alloc, "set:exp", &mout));
+    mout.deinit(alloc);
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.not_found, try Default.readSet(&sess, alloc, "set:exp", &mout));
+    try std.testing.expectEqual(@as(usize, 0), mout.members.len);
 }

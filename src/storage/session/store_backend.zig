@@ -19,6 +19,10 @@ const KeysOutput = api_types.KeysOutput;
 const ZSetEntry = api_types.ZSetEntry;
 const ZSetOutput = api_types.ZSetOutput;
 const ZSetUpsert = api_types.ZSetUpsert;
+const ListOutput = api_types.ListOutput;
+const ListUpsert = api_types.ListUpsert;
+const SetOutput = api_types.SetOutput;
+const SetUpsert = api_types.SetUpsert;
 
 pub const StoreBackend = struct {
     /// Reads a string value. `out.value` borrows from the store and stays
@@ -320,6 +324,158 @@ pub const StoreBackend = struct {
             _ = try z.set(alloc, entry.member, entry.score);
         }
         try db.putEntry(key, .{ .value = .{ .zset = z }, .expire_at = input.expire_at_ms });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
+
+    /// Clone a list into caller-owned memory in list order. Slices are
+    /// allocated with alloc and freed by ListOutput.deinit. Returns
+    /// .not_found or .wrong_type with out empty. out must be a fresh or
+    /// already deinit'ed value: out.* = .{} does not release prior contents.
+    pub fn readList(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        out: *ListOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .list => |*l| {
+                const count = l.items.len;
+                if (count == 0) {
+                    out.* = .{ .items = &.{}, .expire_at_ms = e.expire_at };
+                    return .found;
+                }
+                const items = try alloc.alloc([]const u8, count);
+                var filled: usize = 0;
+                errdefer {
+                    for (items[0..filled]) |item| alloc.free(item);
+                    alloc.free(items);
+                }
+                for (l.items) |src| {
+                    items[filled] = try alloc.dupe(u8, src);
+                    filled += 1;
+                }
+                out.* = .{ .items = items, .expire_at_ms = e.expire_at };
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Replace a list value. Empty items delete any existing key regardless
+    /// of its type (bumping its version) and return .deleted, or .not_found
+    /// if absent; overwrite is ignored in that case. Otherwise an existing
+    /// non-list key yields .wrong_type unless overwrite is true; item bytes
+    /// are copied and the key version is bumped.
+    pub fn upsertList(sess: *const StorageSession, key: []const u8, input: ListUpsert) ApiError!Status {
+        const db = sess.db();
+        if (input.items.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const existing = db.getEntry(key, sess.now());
+        if (existing) |e| {
+            switch (e.value) {
+                .list => {},
+                else => {
+                    if (!input.overwrite) return .wrong_type;
+                },
+            }
+        }
+        const existed = existing != null;
+        const alloc = sess.store.alloc;
+        var list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (list.items) |item| alloc.free(item);
+            list.deinit(alloc);
+        }
+        for (input.items) |item| {
+            const copy = try alloc.dupe(u8, item);
+            errdefer alloc.free(copy);
+            try list.append(alloc, copy);
+        }
+        try db.putEntry(key, .{ .value = .{ .list = list }, .expire_at = input.expire_at_ms });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
+
+    /// Clone a set into caller-owned memory, sorted by member for
+    /// deterministic iteration. Slices are allocated with alloc and freed by
+    /// SetOutput.deinit. Returns .not_found or .wrong_type with out empty.
+    /// out must be a fresh or already deinit'ed value: out.* = .{} does not
+    /// release any prior contents.
+    pub fn readSet(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        out: *SetOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .set => |*s| {
+                const count = s.count();
+                if (count == 0) {
+                    out.* = .{ .members = &.{}, .expire_at_ms = e.expire_at };
+                    return .found;
+                }
+                const members = try alloc.alloc([]const u8, count);
+                var filled: usize = 0;
+                errdefer {
+                    for (members[0..filled]) |member| alloc.free(member);
+                    alloc.free(members);
+                }
+                var it = s.iterator();
+                while (it.next()) |kv| {
+                    members[filled] = try alloc.dupe(u8, kv.key_ptr.*);
+                    filled += 1;
+                }
+                std.mem.sort([]const u8, members, {}, lessKey);
+                out.* = .{ .members = members, .expire_at_ms = e.expire_at };
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Replace a set value. Empty members delete any existing key regardless
+    /// of its type (bumping its version) and return .deleted, or .not_found
+    /// if absent; overwrite is ignored in that case. Otherwise an existing
+    /// non-set key yields .wrong_type unless overwrite is true; member bytes
+    /// are copied and the key version is bumped.
+    pub fn upsertSet(sess: *const StorageSession, key: []const u8, input: SetUpsert) ApiError!Status {
+        const db = sess.db();
+        if (input.members.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const existing = db.getEntry(key, sess.now());
+        if (existing) |e| {
+            switch (e.value) {
+                .set => {},
+                else => {
+                    if (!input.overwrite) return .wrong_type;
+                },
+            }
+        }
+        const existed = existing != null;
+        const alloc = sess.store.alloc;
+        var set = std.StringHashMap(void).init(alloc);
+        errdefer {
+            var it = set.iterator();
+            while (it.next()) |e| alloc.free(e.key_ptr.*);
+            set.deinit();
+        }
+        for (input.members) |member| _ = try store_mod.setAdd(alloc, &set, member);
+        try db.putEntry(key, .{ .value = .{ .set = set }, .expire_at = input.expire_at_ms });
         db.bumpVersion(key);
         return if (existed) .updated else .created;
     }

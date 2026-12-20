@@ -111,3 +111,60 @@ pub const ZSetUpsert = struct {
     expire_at_ms: ?i64 = null,
     overwrite: bool = false,
 };
+
+/// Owned snapshot of a list. Item slices and the outer items slice are
+/// allocated with the allocator passed to readList and stay valid until the
+/// caller calls deinit. Items stay in list order. Callers must pass a fresh or
+/// deinitialized value and call deinit after a .found result.
+pub const ListOutput = struct {
+    items: [][]const u8 = &.{},
+    expire_at_ms: ?i64 = null,
+
+    pub fn deinit(self: *ListOutput, alloc: std.mem.Allocator) void {
+        if (self.items.len != 0) {
+            for (self.items) |item| alloc.free(item);
+            alloc.free(self.items);
+        }
+        self.* = .{};
+    }
+};
+
+/// Input for replacing a list value. The backend copies item bytes. Empty
+/// items delete the destination key (returning .deleted when it existed,
+/// .not_found otherwise) regardless of its type and ignore overwrite. When
+/// items are non-empty and overwrite is false, an existing non-list value
+/// yields .wrong_type; when overwrite is true any existing value is replaced.
+pub const ListUpsert = struct {
+    items: []const []const u8,
+    expire_at_ms: ?i64 = null,
+    overwrite: bool = false,
+};
+
+/// Owned snapshot of a set. Member slices and the outer members slice are
+/// allocated with the allocator passed to readSet and stay valid until the
+/// caller calls deinit. Members are sorted lexicographically for deterministic
+/// iteration. Callers must pass a fresh or deinitialized value and call deinit
+/// after a .found result.
+pub const SetOutput = struct {
+    members: [][]const u8 = &.{},
+    expire_at_ms: ?i64 = null,
+
+    pub fn deinit(self: *SetOutput, alloc: std.mem.Allocator) void {
+        if (self.members.len != 0) {
+            for (self.members) |member| alloc.free(member);
+            alloc.free(self.members);
+        }
+        self.* = .{};
+    }
+};
+
+/// Input for replacing a set value. The backend copies member bytes. Empty
+/// members delete the destination key (returning .deleted when it existed,
+/// .not_found otherwise) regardless of its type and ignore overwrite. When
+/// members are non-empty and overwrite is false, an existing non-set value
+/// yields .wrong_type; when overwrite is true any existing value is replaced.
+pub const SetUpsert = struct {
+    members: []const []const u8,
+    expire_at_ms: ?i64 = null,
+    overwrite: bool = false,
+};
