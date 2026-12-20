@@ -190,6 +190,8 @@ python3 bench/bench_concurrent.py 6379 50000 100 1,4,8,16,32
 # clients=32 SET 3405821 ops/sec | GET 2709174 ops/sec
 ```
 
+上表为第四批后的基准记录。最新一轮（M1 第八批：list/set 经 `GarnetApi`、ZSET 组合命令、SLOWLOG/LATENCY/COMMAND GETKEYS）后的复跑数据：单连接 SET 1,370,583 / GET 1,366,175 ops/sec，1/8/32 客户端 SET 1,496,041 / 2,587,415 / 2,590,647、GET 1,304,013 / 2,654,884 / 2,675,003；观测阈值已改为原子快速路径，但默认启用的 SLOWLOG 仍有每命令计时开销，详见 [bench/RESULTS.md](bench/RESULTS.md)。
+
 吞吐取决于机器、客户端管道深度与基准脚本实现，建议在自己的环境实测。
 
 ## 与 Garnet 的关系 / 当前范围
