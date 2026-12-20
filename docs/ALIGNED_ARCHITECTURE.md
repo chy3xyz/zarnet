@@ -679,9 +679,9 @@ pub fn readKey(kv: *TsavoriteKV, sess: *StorageSession, key: ArgSlice, out: *Str
 | 对象 | 0.1.0 现状 | 目标设计 | 里程碑 |
 | --- | --- | --- | --- |
 | String | `[]u8` 独占切片；完整常用命令 + 位操作扩展（BITOP/BITPOS/BITFIELD(_RO) 已落地） | 统一记录内联/溢出 + `MainStoreOps` 原地/复制更新；位操作保持兼容 | M1/M2/M6 |
-| List | `ArrayList([]u8)`（命令已全部经 `GarnetApi` 的 `readList/upsertList` 快照读写） | 支持 L/R 两端 O(1)、索引访问；目标引入分块列表（chunk list）+ 元素压缩编码；`ListOps` 注册到对象回调 | M2 |
+| List | `ArrayList([]u8)`（写路径与 O(1) 查询经 `GarnetApi` 原地增量接口，`LRANGE` 走 `listRange` 借用视图、`LPOS` 走 `listPos` 仅收集命中索引） | 支持 L/R 两端 O(1)、索引访问；目标引入分块列表（chunk list）+ 元素压缩编码；`ListOps` 注册到对象回调 | M2 |
 | Hash | `StringHashMap([]u8)` | 保留哈希表实现，加 `HashOps` 与 HSCAN 游标一致性；必要时渐进 rehash（可选） | M2 |
-| Set | `StringHashMap(void)`（命令已全部经 `GarnetApi` 的 `readSet/upsertSet` 快照读写） | 保留 + 整数集合编码优化（可选）；`SetOps`、集合运算复用 | M2 |
+| Set | `StringHashMap(void)`（写路径与 O(1) 查询经 `GarnetApi` 原地增量接口，`SMEMBERS/SRANDMEMBER/SSCAN` 走 `setMembersPage/setRandomMember/setRandomDistinct` 增量读取，集合运算/`*STORE` 仍经 `readSet/upsertSet` 快照） | 保留 + 整数集合编码优化（可选）；`SetOps`、集合运算复用 | M2 |
 | ZSet | `StringHashMap(f64)` + 查询时收集排序（已补 `ZDIFF/ZDIFFSTORE/ZINTER/ZINTERCARD/ZUNION/ZRANGESTORE/ZMPOP` 7 条组合/弹出命令） | **skiplist（按 (score, member) 排序）+ 哈希表（member→score）**：O(log n) 范围/秩/ZRANK；`ZSetOps` | M2 |
 | Geo | 已落地 `cmd_geo.zig`：基于 ZSet 52-bit geohash 的 10 条 GEO 命令，经 `GarnetApi` 的 `readZSet/upsertZSet` 读写 | 迁入对象层 `objects/geo.zig`，保持 52-bit geohash 分值兼容并按查询形状优化检索 | M1（功能已落地）/M6（分层重构） |
 | HyperLogLog | 已落地 `cmd_hll.zig`：`HYLL` dense 编码（12,304 B），PFADD/PFCOUNT/PFMERGE | 迁入 `objects/hll.zig`；评估 sparse 编码与 Redis 格式互通 | M1（功能已落地）/M6（分层重构） |
