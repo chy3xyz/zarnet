@@ -53,6 +53,7 @@ pub const HashSetStatus = api_types.HashSetStatus;
 pub const HashSetOutcome = api_types.HashSetOutcome;
 pub const HashDeleteStatus = api_types.HashDeleteStatus;
 pub const HashDeleteOutcome = api_types.HashDeleteOutcome;
+pub const HashPage = api_types.HashPage;
 pub const DbStats = api_types.DbStats;
 
 pub fn GarnetApi(comptime Backend: type) type {
@@ -473,6 +474,47 @@ pub fn GarnetApi(comptime Backend: type) type {
         /// wrong types.
         pub fn hashLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
             return Backend.hashLen(sess, key, out);
+        }
+
+        /// Read a page of a live hash without snapshotting. cursor is the
+        /// hash-map slot cursor returned by the previous page (0 to start);
+        /// field/value pairs borrow storage into the caller-provided buf.
+        /// next_cursor is 0 once iteration is complete. Cursors past capacity
+        /// are clamped.
+        pub fn hashEntriesPage(
+            sess: *const StorageSession,
+            key: []const u8,
+            cursor: u64,
+            buf: []HashEntry,
+            out: *HashPage,
+        ) Status {
+            return Backend.hashEntriesPage(sess, key, cursor, buf, out);
+        }
+
+        /// Pick one random field/value pair of a live hash without
+        /// snapshotting. Returned slices borrow storage; null only for an
+        /// empty hash.
+        pub fn hashRandomEntry(
+            sess: *const StorageSession,
+            key: []const u8,
+            seed: u64,
+            out_entry: *?HashEntry,
+        ) Status {
+            return Backend.hashRandomEntry(sess, key, seed, out_entry);
+        }
+
+        /// Reservoir-sample up to count distinct random fields without a full
+        /// snapshot, writing borrowed pairs into out_entries and the actual
+        /// count into out_len.
+        pub fn hashRandomDistinct(
+            sess: *const StorageSession,
+            key: []const u8,
+            count: usize,
+            seed: u64,
+            out_entries: []HashEntry,
+            out_len: *usize,
+        ) Status {
+            return Backend.hashRandomDistinct(sess, key, count, seed, out_entries, out_len);
         }
 
         /// Insert or update hash fields in place without cloning untouched
@@ -1741,4 +1783,205 @@ test "garnet api set paged and random reads avoid snapshots" {
     try std.testing.expectEqual(Status.wrong_type, Default.setRandomDistinct(&sess, "ir:str", 2, 1, sample[0..], &sample_len));
     try std.testing.expectEqual(@as(usize, 0), sample_len);
     try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "ir:str"));
+}
+
+test "garnet api hash paged and random reads avoid snapshots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "hr:h", "hr:str", "hr:exp" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    var len: usize = 0;
+    var buf: [2]HashEntry = undefined;
+    var page = HashPage{};
+    try std.testing.expectEqual(Status.not_found, Default.hashLen(&sess, "hr:h", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.hashEntriesPage(&sess, "hr:h", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    var picked: ?HashEntry = null;
+    try std.testing.expectEqual(Status.not_found, Default.hashRandomEntry(&sess, "hr:h", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    var sample: [5]HashEntry = undefined;
+    var sample_len: usize = 0;
+    try std.testing.expectEqual(Status.not_found, Default.hashRandomDistinct(&sess, "hr:h", 3, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+
+    const seed = [_]HashEntry{
+        .{ .field = "a", .value = "1" },
+        .{ .field = "b", .value = "2" },
+        .{ .field = "c", .value = "3" },
+        .{ .field = "d", .value = "4" },
+        .{ .field = "e", .value = "5" },
+    };
+    try std.testing.expectEqual(HashSetStatus.created, (try Default.hashSetFields(&sess, "hr:h", &seed)).status);
+    const v0 = Default.watchVersion(&sess, "hr:h");
+
+    // Page iteration with a two-entry buffer visits every live pair exactly
+    // once and keeps field/value pairing intact.
+    var seen = std.StringHashMap([]const u8).init(alloc);
+    defer seen.deinit();
+    var cursor: u64 = 0;
+    var pages: usize = 0;
+    while (true) {
+        try std.testing.expectEqual(Status.found, Default.hashEntriesPage(&sess, "hr:h", cursor, buf[0..], &page));
+        for (page.entries) |entry| {
+            const gop = try seen.getOrPut(entry.field);
+            try std.testing.expect(!gop.found_existing);
+            gop.value_ptr.* = entry.value;
+        }
+        pages += 1;
+        cursor = page.next_cursor;
+        if (cursor == 0) break;
+        try std.testing.expect(pages < 10);
+    }
+    try std.testing.expectEqual(@as(usize, 5), seen.count());
+    for (seed) |entry| try std.testing.expectEqualStrings(entry.value, seen.get(entry.field).?);
+
+    // Empty buffer and cursors past capacity are safe and finish iteration.
+    try std.testing.expectEqual(Status.found, Default.hashEntriesPage(&sess, "hr:h", 0, &.{}, &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.found, Default.hashEntriesPage(&sess, "hr:h", std.math.maxInt(u64), buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+
+    // Single random picks always belong to the live hash with matching value.
+    var seed_state: u64 = 7;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        try std.testing.expectEqual(Status.found, Default.hashRandomEntry(&sess, "hr:h", seed_state, &picked));
+        const chosen = picked orelse return error.Unexpected;
+        var value: ?[]const u8 = null;
+        try std.testing.expectEqual(Status.found, Default.hashField(&sess, "hr:h", chosen.field, &value));
+        try std.testing.expectEqualStrings(chosen.value, value.?);
+        seed_state +%= 0x9e3779b97f4a7c15;
+    }
+
+    // Distinct sampling clamps to hash size and buffer length, keeps pairs
+    // intact, and never duplicates fields.
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hr:h", 0, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hr:h", 3, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 3), sample_len);
+    for (sample[0..sample_len], 0..) |entry, idx| {
+        var value: ?[]const u8 = null;
+        try std.testing.expectEqual(Status.found, Default.hashField(&sess, "hr:h", entry.field, &value));
+        try std.testing.expectEqualStrings(entry.value, value.?);
+        for (sample[0..idx]) |prev| try std.testing.expect(!std.mem.eql(u8, prev.field, entry.field));
+    }
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hr:h", 10, 12, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 5), sample_len);
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hr:h", 5, 13, buf[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 2), sample_len);
+    try std.testing.expect(!std.mem.eql(u8, buf[0].field, buf[1].field));
+    // Read-only paths must not bump the key version.
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "hr:h"));
+
+    // Non-hash keys report wrong_type without touching their value.
+    _ = try Default.upsertString(&sess, "hr:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.hashEntriesPage(&sess, "hr:str", 0, buf[0..], &page));
+    try std.testing.expectEqual(Status.wrong_type, Default.hashRandomEntry(&sess, "hr:str", 1, &picked));
+    try std.testing.expectEqual(Status.wrong_type, Default.hashRandomDistinct(&sess, "hr:str", 2, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "hr:str"));
+
+    // Expiry is honored consistently by every incremental read API.
+    try std.testing.expectEqual(HashSetStatus.created, (try Default.hashSetFields(&sess, "hr:exp", seed[0..1])).status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "hr:exp", 1500));
+    sess.setNow(1600);
+    try std.testing.expectEqual(Status.not_found, Default.hashEntriesPage(&sess, "hr:exp", 0, buf[0..], &page));
+    try std.testing.expectEqual(Status.not_found, Default.hashRandomEntry(&sess, "hr:exp", 1, &picked));
+    try std.testing.expectEqual(Status.not_found, Default.hashRandomDistinct(&sess, "hr:exp", 1, 1, sample[0..], &sample_len));
+}
+
+test "garnet api hash paged reads handle deletions and empty hashes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "hd:h", "hd:empty" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    const all = [_]HashEntry{
+        .{ .field = "f0", .value = "v0" },
+        .{ .field = "f1", .value = "v1" },
+        .{ .field = "f2", .value = "v2" },
+        .{ .field = "f3", .value = "v3" },
+        .{ .field = "f4", .value = "v4" },
+        .{ .field = "f5", .value = "v5" },
+        .{ .field = "f6", .value = "v6" },
+        .{ .field = "f7", .value = "v7" },
+        .{ .field = "f8", .value = "v8" },
+        .{ .field = "f9", .value = "v9" },
+        .{ .field = "f10", .value = "v10" },
+        .{ .field = "f11", .value = "v11" },
+    };
+    try std.testing.expectEqual(HashSetStatus.created, (try Default.hashSetFields(&sess, "hd:h", &all)).status);
+    const drop = [_][]const u8{ "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8" };
+    try std.testing.expectEqual(HashDeleteStatus.updated, Default.hashDeleteFields(&sess, "hd:h", &drop).status);
+    const v0 = Default.watchVersion(&sess, "hd:h");
+
+    // Single-entry pages still walk the deletion-heavy map exactly once.
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+    var buf: [1]HashEntry = undefined;
+    var page = HashPage{};
+    var cursor: u64 = 0;
+    var pages: usize = 0;
+    while (true) {
+        try std.testing.expectEqual(Status.found, Default.hashEntriesPage(&sess, "hd:h", cursor, buf[0..], &page));
+        for (page.entries) |entry| {
+            try std.testing.expect(!seen.contains(entry.field));
+            try seen.put(entry.field, {});
+        }
+        pages += 1;
+        cursor = page.next_cursor;
+        if (cursor == 0) break;
+        try std.testing.expect(pages < 100);
+    }
+    try std.testing.expectEqual(@as(usize, 3), seen.count());
+    try std.testing.expect(seen.contains("f9"));
+    try std.testing.expect(seen.contains("f10"));
+    try std.testing.expect(seen.contains("f11"));
+
+    var sample: [5]HashEntry = undefined;
+    var sample_len: usize = 0;
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hd:h", 5, 3, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 3), sample_len);
+    for (sample[0..sample_len], 0..) |entry, idx| {
+        try std.testing.expect(seen.contains(entry.field));
+        for (sample[0..idx]) |prev| try std.testing.expect(!std.mem.eql(u8, prev.field, entry.field));
+    }
+    var picked: ?HashEntry = null;
+    try std.testing.expectEqual(Status.found, Default.hashRandomEntry(&sess, "hd:h", 9, &picked));
+    if (picked) |entry| {
+        try std.testing.expect(seen.contains(entry.field));
+    } else return error.Unexpected;
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "hd:h"));
+
+    // An empty hash (present key, zero fields) finishes immediately and
+    // reports no random entry.
+    try st.db(0).putEntry("hd:empty", .{ .value = .{ .hash = std.StringHashMap([]u8).init(alloc) } });
+    var len: usize = 0;
+    try std.testing.expectEqual(Status.found, Default.hashLen(&sess, "hd:empty", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.found, Default.hashEntriesPage(&sess, "hd:empty", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.found, Default.hashRandomEntry(&sess, "hd:empty", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    try std.testing.expectEqual(Status.found, Default.hashRandomDistinct(&sess, "hd:empty", 4, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
 }

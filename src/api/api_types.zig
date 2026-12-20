@@ -349,8 +349,10 @@ pub const SetMoveStatus = enum {
     wrong_type,
 };
 
-/// One field/value pair of a hash, used both in owned snapshots returned by
-/// readHash and as input to upsertHash.
+/// One field/value pair of a hash. Owned pairs appear in snapshots returned
+/// by readHash and as input to upsertHash; hashEntriesPage and the random-read
+/// APIs return borrowed pairs whose slices live only while the shard lock is
+/// held.
 pub const HashEntry = struct {
     field: []const u8,
     value: []const u8,
@@ -427,4 +429,13 @@ pub const HashDeleteStatus = enum {
 pub const HashDeleteOutcome = struct {
     status: HashDeleteStatus = .unchanged,
     removed: usize = 0,
+};
+
+/// Borrowed page of a live hash filled by hashEntriesPage. Field/value slices
+/// point into storage and remain valid only while the caller holds the key
+/// shard lock without mutating the hash; no snapshot copy is made.
+/// next_cursor is 0 once iteration has reached the end.
+pub const HashPage = struct {
+    entries: []const HashEntry = &.{},
+    next_cursor: u64 = 0,
 };

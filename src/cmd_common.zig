@@ -49,6 +49,7 @@ pub const HashSetStatus = garnet_api.HashSetStatus;
 pub const HashSetOutcome = garnet_api.HashSetOutcome;
 pub const HashDeleteStatus = garnet_api.HashDeleteStatus;
 pub const HashDeleteOutcome = garnet_api.HashDeleteOutcome;
+pub const HashPage = garnet_api.HashPage;
 pub const DbStats = garnet_api.DbStats;
 pub const Status = garnet_api.Status;
 

@@ -40,6 +40,7 @@ const HashOutput = api_types.HashOutput;
 const HashUpsert = api_types.HashUpsert;
 const HashSetOutcome = api_types.HashSetOutcome;
 const HashDeleteOutcome = api_types.HashDeleteOutcome;
+const HashPage = api_types.HashPage;
 const DbStats = api_types.DbStats;
 
 pub const StoreBackend = struct {
@@ -1594,6 +1595,109 @@ pub const StoreBackend = struct {
             },
             else => return .wrong_type,
         }
+    }
+
+    /// Read a page of a live hash without snapshotting. cursor is the
+    /// hash-map slot offset returned by the previous page (0 to start);
+    /// field/value pairs borrow storage into the caller-provided buf and
+    /// remain valid only while the caller holds the key shard lock without
+    /// mutating the hash. next_cursor is 0 once iteration has reached the
+    /// end. A cursor past the current capacity is clamped and yields an empty
+    /// final page.
+    pub fn hashEntriesPage(
+        sess: *const StorageSession,
+        key: []const u8,
+        cursor: u64,
+        buf: []HashEntry,
+        out: *HashPage,
+    ) Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const h = switch (e.value) {
+            .hash => |*map| map,
+            else => return .wrong_type,
+        };
+        const capacity: u64 = h.capacity();
+        if (buf.len == 0 or h.count() == 0) return .found;
+        var it = h.iterator();
+        it.index = @intCast(@min(cursor, capacity));
+        var n: usize = 0;
+        while (n < buf.len) {
+            const kv = it.next() orelse break;
+            buf[n] = .{ .field = kv.key_ptr.*, .value = kv.value_ptr.* };
+            n += 1;
+        }
+        out.entries = buf[0..n];
+        out.next_cursor = if (@as(u64, it.index) >= capacity) 0 else @as(u64, it.index);
+        return .found;
+    }
+
+    /// Pick one random field/value pair from a live hash without
+    /// snapshotting. out_entry borrows storage (null only for an empty hash)
+    /// and stays valid while the key shard lock is held. The caller supplies
+    /// fresh seed randomness.
+    pub fn hashRandomEntry(
+        sess: *const StorageSession,
+        key: []const u8,
+        seed: u64,
+        out_entry: *?HashEntry,
+    ) Status {
+        out_entry.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const h = switch (e.value) {
+            .hash => |*map| map,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(h.count());
+        if (n == 0) return .found;
+        var state = seed;
+        const target_idx: usize = @intCast(nextRandom(&state) % n);
+        var it = h.iterator();
+        var idx: usize = 0;
+        while (it.next()) |kv| : (idx += 1) {
+            if (idx == target_idx) {
+                out_entry.* = .{ .field = kv.key_ptr.*, .value = kv.value_ptr.* };
+                break;
+            }
+        }
+        return .found;
+    }
+
+    /// Select up to count distinct random fields from a live hash using
+    /// reservoir sampling over the live map, writing borrowed pairs into
+    /// out_entries and the actual count into out_len. No full snapshot is
+    /// allocated or copied; only the caller-provided result buffer is used.
+    pub fn hashRandomDistinct(
+        sess: *const StorageSession,
+        key: []const u8,
+        count: usize,
+        seed: u64,
+        out_entries: []HashEntry,
+        out_len: *usize,
+    ) Status {
+        out_len.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const h = switch (e.value) {
+            .hash => |*map| map,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(h.count());
+        if (n == 0 or count == 0 or out_entries.len == 0) return .found;
+        const k = @min(count, @min(n, out_entries.len));
+        var state = seed;
+        var it = h.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 1) {
+            const entry = HashEntry{ .field = kv.key_ptr.*, .value = kv.value_ptr.* };
+            if (i < k) {
+                out_entries[i] = entry;
+            } else {
+                const j: usize = @intCast(nextRandom(&state) % (i + 1));
+                if (j < k) out_entries[j] = entry;
+            }
+        }
+        out_len.* = k;
+        return .found;
     }
 
     /// Insert or update hash fields in place. Untouched entries stay where
