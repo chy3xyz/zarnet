@@ -154,6 +154,9 @@ fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
     if (c.eqi(key, "timeout")) return try alloc.dupe(u8, "0");
     if (c.eqi(key, "save")) return try alloc.dupe(u8, "");
     if (c.eqi(key, "appendfsync")) return try alloc.dupe(u8, "everysec");
+    if (c.eqi(key, "slowlog-log-slower-than")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getSlowlogLogSlowerThan()});
+    if (c.eqi(key, "slowlog-max-len")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getSlowlogMaxLen()});
+    if (c.eqi(key, "latency-monitor-threshold")) return try std.fmt.allocPrint(alloc, "{d}", .{srv.getLatencyMonitorThreshold()});
     return null;
 }
 
@@ -411,7 +414,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
 
         .CONFIG => {
             const sub = args[1];
-            if (c.eqi(sub, "GET") and args.len == 3) {
+            if (c.eqi(sub, "GET") and args.len >= 3) {
                 const patterns = args[2..];
                 const ConfigPair = struct { key: []const u8, value: []u8 };
                 var pairs: std.ArrayList(ConfigPair) = .empty;
@@ -419,7 +422,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     for (pairs.items) |p| srv.gpa.free(p.value);
                     pairs.deinit(srv.gpa);
                 }
-                const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync" };
+                const all_keys = [_][]const u8{ "port", "bind", "dir", "databases", "appendonly", "appendfilename", "client-output-buffer-limit-hard", "client-output-buffer-limit-soft", "client-output-buffer-limit-soft-seconds", "requirepass", "maxmemory", "maxmemory-policy", "timeout", "save", "appendfsync", "slowlog-log-slower-than", "slowlog-max-len", "latency-monitor-threshold" };
                 for (all_keys) |k| {
                     var matched = false;
                     for (patterns) |p| {
@@ -445,6 +448,41 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 const value = args[3];
                 if (c.eqi(param, "requirepass")) {
                     try srv.setRequirepass(value);
+                    try out.ok();
+                    return true;
+                }
+                if (c.eqi(param, "slowlog-log-slower-than")) {
+                    const v = util.parseInt(value) catch {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}'", .{ value, param });
+                        return true;
+                    };
+                    srv.setSlowlogLogSlowerThan(v);
+                    try out.ok();
+                    return true;
+                }
+                if (c.eqi(param, "slowlog-max-len")) {
+                    const v = util.parseInt(value) catch {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}'", .{ value, param });
+                        return true;
+                    };
+                    if (v < 0) {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}': must be a non-negative integer", .{ value, param });
+                        return true;
+                    }
+                    srv.setSlowlogMaxLen(@intCast(v));
+                    try out.ok();
+                    return true;
+                }
+                if (c.eqi(param, "latency-monitor-threshold")) {
+                    const v = util.parseInt(value) catch {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}'", .{ value, param });
+                        return true;
+                    };
+                    if (v < 0) {
+                        try out.errFmt("ERR Invalid argument '{s}' for CONFIG SET '{s}': must be a non-negative integer", .{ value, param });
+                        return true;
+                    }
+                    srv.setLatencyMonitorThreshold(v);
                     try out.ok();
                     return true;
                 }
@@ -509,6 +547,32 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 }
                 if (c.eqi(sub, "DOCS")) {
                     try out.mapLen(0);
+                    return true;
+                }
+                if (c.eqi(sub, "GETKEYS") and args.len >= 3) {
+                    var cbuf: [64]u8 = undefined;
+                    const cname = upperCopy(&cbuf, args[2]);
+                    const cr = specs.lookup(cname) orelse {
+                        try out.err("ERR Invalid command specified");
+                        return true;
+                    };
+                    const cargs = args[2..];
+                    const cargc: i32 = @intCast(cargs.len);
+                    const arity_ok = if (cr.spec.arity > 0) cargc == cr.spec.arity else cargc >= -cr.spec.arity;
+                    if (!arity_ok) {
+                        try out.err("ERR Invalid number of arguments specified for command");
+                        return true;
+                    }
+                    const keys = cr.spec.extractKeys(srv.gpa, cargs) catch |err| switch (err) {
+                        error.NoKeyArguments => {
+                            try out.err("ERR The command has no key arguments");
+                            return true;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    defer srv.gpa.free(keys);
+                    try out.arrayLen(keys.len);
+                    for (keys) |k| try out.bulk(k);
                     return true;
                 }
                 try out.errFmt("ERR Unknown COMMAND subcommand '{s}'", .{sub});
@@ -638,6 +702,131 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
 
         .LOLWUT => {
             try out.bulk("Zarnet 0.1.0 (Zig rewrite of Garnet)");
+            return true;
+        },
+
+        .SLOWLOG => {
+            const sub = args[1];
+            if (c.eqi(sub, "GET") and args.len <= 3) {
+                var count: i64 = 10;
+                if (args.len == 3) {
+                    count = util.parseInt(args[2]) catch {
+                        try c.integerErr(out);
+                        return true;
+                    };
+                }
+                srv.slowlog_mu.lockUncancelable(srv.io);
+                defer srv.slowlog_mu.unlock(srv.io);
+                const total = srv.slowlog.items.len;
+                var limit: usize = total;
+                if (count >= 0) {
+                    limit = if (count > @as(i64, @intCast(total))) total else @intCast(count);
+                }
+                try out.arrayLen(limit);
+                var i: usize = 0;
+                while (i < limit) : (i += 1) {
+                    const e = srv.slowlog.items[total - 1 - i];
+                    try out.arrayLen(6);
+                    try out.int(@intCast(e.id));
+                    try out.int(e.unix_sec);
+                    try out.int(e.duration_us);
+                    try out.arrayLen(e.args.len);
+                    for (e.args) |a| try out.bulk(a);
+                    try out.bulk(e.client_addr);
+                    try out.bulk(e.client_name);
+                }
+                return true;
+            }
+            if (c.eqi(sub, "LEN") and args.len == 2) {
+                srv.slowlog_mu.lockUncancelable(srv.io);
+                defer srv.slowlog_mu.unlock(srv.io);
+                try out.int(@intCast(srv.slowlog.items.len));
+                return true;
+            }
+            if (c.eqi(sub, "RESET") and args.len == 2) {
+                srv.slowlogClear();
+                try out.ok();
+                return true;
+            }
+            if (c.eqi(sub, "HELP") and args.len == 2) {
+                const lines = [_][]const u8{
+                    "SLOWLOG GET [count] -- Return top entries from the slowlog",
+                    "SLOWLOG LEN -- Return the length of the slowlog",
+                    "SLOWLOG RESET -- Reset the slowlog",
+                    "SLOWLOG HELP -- Show this help",
+                };
+                try out.arrayLen(lines.len);
+                for (lines) |l| try out.bulk(l);
+                return true;
+            }
+            try out.errFmt("ERR Unknown SLOWLOG subcommand or wrong number of arguments for '{s}'", .{sub});
+            return true;
+        },
+
+        .LATENCY => {
+            const sub = args[1];
+            if (c.eqi(sub, "LATEST") and args.len == 2) {
+                srv.latency_mu.lockUncancelable(srv.io);
+                defer srv.latency_mu.unlock(srv.io);
+                try out.arrayLen(srv.latency_events.count());
+                var it = srv.latency_events.iterator();
+                while (it.next()) |e| {
+                    const ev = e.value_ptr.*;
+                    try out.arrayLen(4);
+                    try out.bulk(ev.name);
+                    try out.int(ev.last_ts);
+                    try out.int(ev.last_latency_ms);
+                    try out.int(ev.max_latency_ms);
+                }
+                return true;
+            }
+            if (c.eqi(sub, "HISTORY") and args.len == 3) {
+                srv.latency_mu.lockUncancelable(srv.io);
+                defer srv.latency_mu.unlock(srv.io);
+                if (srv.latency_events.get(args[2])) |ev| {
+                    try out.arrayLen(ev.samples.items.len);
+                    for (ev.samples.items) |s| {
+                        try out.arrayLen(2);
+                        try out.int(s.timestamp_s);
+                        try out.int(s.latency_ms);
+                    }
+                } else try out.arrayLen(0);
+                return true;
+            }
+            if (c.eqi(sub, "RESET")) {
+                srv.latency_mu.lockUncancelable(srv.io);
+                defer srv.latency_mu.unlock(srv.io);
+                var reset_count: i64 = 0;
+                if (args.len == 2) {
+                    var it = srv.latency_events.iterator();
+                    while (it.next()) |e| {
+                        srv.freeLatencyEvent(e.value_ptr.*);
+                        reset_count += 1;
+                    }
+                    srv.latency_events.clearRetainingCapacity();
+                } else {
+                    for (args[2..]) |name| {
+                        if (srv.latency_events.fetchRemove(name)) |kv| {
+                            srv.freeLatencyEvent(kv.value);
+                            reset_count += 1;
+                        }
+                    }
+                }
+                try out.int(reset_count);
+                return true;
+            }
+            if (c.eqi(sub, "HELP") and args.len == 2) {
+                const lines = [_][]const u8{
+                    "LATENCY LATEST -- Return the latest latency samples for all events",
+                    "LATENCY HISTORY <event> -- Return time-latency samples for an event",
+                    "LATENCY RESET [event ...] -- Reset latency data for one or all events",
+                    "LATENCY HELP -- Show this help",
+                };
+                try out.arrayLen(lines.len);
+                for (lines) |l| try out.bulk(l);
+                return true;
+            }
+            try out.errFmt("ERR Unknown LATENCY subcommand or wrong number of arguments for '{s}'", .{sub});
             return true;
         },
         else => return false,

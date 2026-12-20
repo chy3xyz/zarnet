@@ -194,6 +194,8 @@ pub const CommandId = enum(u8) {
     GEORADIUS_RO = 169,
     GEORADIUSBYMEMBER = 170,
     GEORADIUSBYMEMBER_RO = 171,
+    SLOWLOG = 172,
+    LATENCY = 173,
 };
 
 /// How a command locates the keys it reads or writes.
@@ -284,6 +286,46 @@ pub const Spec = struct {
                 }
             },
         }
+    }
+
+    /// Extract key arguments for COMMAND GETKEYS. `args` is a full command
+    /// invocation including the command name at index 0. Returned slices
+    /// borrow from `args`; the caller owns and frees the outer slice with
+    /// `alloc`. Duplicate keys are preserved in appearance order. Commands
+    /// with KeyMode.none or KeyMode.all_shards have no explicit key arguments
+    /// and return error.NoKeyArguments.
+    pub fn extractKeys(self: *const Spec, alloc: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
+        var keys: std.ArrayList([]const u8) = .empty;
+        errdefer keys.deinit(alloc);
+        switch (self.key.mode) {
+            .none, .all_shards => return error.NoKeyArguments,
+            .range => {
+                std.debug.assert(self.key.step > 0);
+                if (self.key.first >= args.len) return try keys.toOwnedSlice(alloc);
+                const last = @min(self.key.last, args.len - 1);
+                var idx: usize = self.key.first;
+                while (idx <= last) : (idx += self.key.step) {
+                    try keys.append(alloc, args[idx]);
+                }
+            },
+            .numkeys => {
+                if (self.key.dest) |d| {
+                    if (d < args.len) try keys.append(alloc, args[d]);
+                }
+                if (self.key.numkeys_at >= args.len) return try keys.toOwnedSlice(alloc);
+                // Match addKeyLocks / handler parsing of numkeys.
+                const n = util.parseInt(args[self.key.numkeys_at]) catch return try keys.toOwnedSlice(alloc);
+                if (n <= 0) return try keys.toOwnedSlice(alloc);
+                if (self.key.keys_start >= args.len) return try keys.toOwnedSlice(alloc);
+                const avail = args.len - self.key.keys_start;
+                const key_count: usize = if (n >= @as(i64, @intCast(avail))) avail else @intCast(n);
+                var i: usize = 0;
+                while (i < key_count) : (i += 1) {
+                    try keys.append(alloc, args[self.key.keys_start + i]);
+                }
+            },
+        }
+        return try keys.toOwnedSlice(alloc);
     }
 };
 
@@ -488,6 +530,10 @@ pub const specs = [_]Spec{
     .{ .name = "GEORADIUS_RO", .arity = -6, .flags = "readonly", .key = k1 },
     .{ .name = "GEORADIUSBYMEMBER", .arity = -5, .flags = w(-5, "denyoom"), .key = k_all_args },
     .{ .name = "GEORADIUSBYMEMBER_RO", .arity = -5, .flags = "readonly", .key = k1 },
+
+    // ---- observability ----
+    .{ .name = "SLOWLOG", .arity = -2, .flags = "admin noscript", .key = k_none },
+    .{ .name = "LATENCY", .arity = -2, .flags = "admin noscript", .key = k_none },
 };
 
 /// Compile-time parse of Spec.flags strings into packed flags. Unknown flag
@@ -609,6 +655,8 @@ const no_key_commands = [_][]const u8{
     "ROLE",
     "WAIT",
     "LOLWUT",
+    "SLOWLOG",
+    "LATENCY",
 };
 
 test "spec table has unique names and valid arities" {
@@ -789,4 +837,62 @@ test "static lookup agrees with specs order and string flags" {
         }
     }
     try std.testing.expect(set_count > 50);
+}
+
+test "extractKeys mirrors key metadata for COMMAND GETKEYS" {
+    const alloc = std.testing.allocator;
+
+    {
+        // GET key
+        const s = find("GET").?;
+        const keys = try s.extractKeys(alloc, &.{ "GET", "k1" });
+        defer alloc.free(keys);
+        try std.testing.expectEqual(@as(usize, 1), keys.len);
+        try std.testing.expectEqualStrings("k1", keys[0]);
+    }
+    {
+        // MSET key value key value: only keys, duplicates preserved.
+        const s = find("MSET").?;
+        const keys = try s.extractKeys(alloc, &.{ "MSET", "a", "1", "b", "2", "a", "3" });
+        defer alloc.free(keys);
+        try std.testing.expectEqual(@as(usize, 3), keys.len);
+        try std.testing.expectEqualStrings("a", keys[0]);
+        try std.testing.expectEqualStrings("b", keys[1]);
+        try std.testing.expectEqualStrings("a", keys[2]);
+    }
+    {
+        // ZUNIONSTORE dest numkeys k1 k2 ...: dest first then source keys.
+        const s = find("ZUNIONSTORE").?;
+        const keys = try s.extractKeys(alloc, &.{ "ZUNIONSTORE", "dst", "2", "k1", "k2", "WEIGHTS", "1", "2" });
+        defer alloc.free(keys);
+        try std.testing.expectEqual(@as(usize, 3), keys.len);
+        try std.testing.expectEqualStrings("dst", keys[0]);
+        try std.testing.expectEqualStrings("k1", keys[1]);
+        try std.testing.expectEqualStrings("k2", keys[2]);
+    }
+    {
+        // SINTERCARD numkeys k1 k2 LIMIT 5: no destination key.
+        const s = find("SINTERCARD").?;
+        const keys = try s.extractKeys(alloc, &.{ "SINTERCARD", "2", "k1", "k2", "LIMIT", "5" });
+        defer alloc.free(keys);
+        try std.testing.expectEqual(@as(usize, 2), keys.len);
+        try std.testing.expectEqualStrings("k1", keys[0]);
+        try std.testing.expectEqualStrings("k2", keys[1]);
+    }
+    {
+        // RENAME src dst range keys.
+        const s = find("RENAME").?;
+        const keys = try s.extractKeys(alloc, &.{ "RENAME", "old", "new" });
+        defer alloc.free(keys);
+        try std.testing.expectEqual(@as(usize, 2), keys.len);
+        try std.testing.expectEqualStrings("old", keys[0]);
+        try std.testing.expectEqualStrings("new", keys[1]);
+    }
+    {
+        // Keyless commands (none or all_shards) report NoKeyArguments.
+        try std.testing.expectError(error.NoKeyArguments, find("PING").?.extractKeys(alloc, &.{"PING"}));
+        try std.testing.expectError(error.NoKeyArguments, find("KEYS").?.extractKeys(alloc, &.{ "KEYS", "*" }));
+        try std.testing.expectError(error.NoKeyArguments, find("SLOWLOG").?.extractKeys(alloc, &.{ "SLOWLOG", "LEN" }));
+        try std.testing.expectError(error.NoKeyArguments, find("LATENCY").?.extractKeys(alloc, &.{ "LATENCY", "LATEST" }));
+    }
 }

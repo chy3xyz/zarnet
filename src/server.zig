@@ -29,6 +29,13 @@ pub const Config = struct {
     client_output_buffer_hard_limit: usize = 64 * 1024 * 1024,
     client_output_buffer_soft_limit: usize = 8 * 1024 * 1024,
     client_output_buffer_soft_seconds: u32 = 60,
+    /// Commands slower than this many microseconds are recorded in SLOWLOG;
+    /// negative disables slow logging (default 10 ms).
+    slowlog_log_slower_than: i64 = 10000,
+    /// Maximum number of SLOWLOG entries retained; 0 disables logging.
+    slowlog_max_len: usize = 128,
+    /// LATENCY monitor threshold in milliseconds; 0 disables monitoring.
+    latency_monitor_threshold: i64 = 0,
 };
 
 pub const Aof = struct {
@@ -46,6 +53,36 @@ pub const Watch = struct {
 pub const QueuedCommand = struct {
     args: [][]u8,
 };
+
+/// One SLOWLOG entry. All slices are owned copies; `args` holds the full
+/// invocation (command name included) at record time.
+pub const SlowlogEntry = struct {
+    id: u64,
+    unix_sec: i64,
+    duration_us: i64,
+    args: [][]u8,
+    client_addr: []u8,
+    client_name: []u8,
+};
+
+pub const LatencySample = struct {
+    timestamp_s: i64,
+    latency_ms: i64,
+};
+
+pub const LatencyEvent = struct {
+    name: []u8,
+    samples: std.ArrayList(LatencySample) = .empty,
+    last_ts: i64 = 0,
+    last_latency_ms: i64 = 0,
+    max_latency_ms: i64 = 0,
+};
+
+/// Maximum samples retained per latency event (matches Redis LATENCY_TS_LEN).
+pub const latency_samples_max: usize = 160;
+/// Placeholder client address reported in SLOWLOG entries; consistent with
+/// the address printed by CLIENT INFO/LIST.
+pub const slowlog_client_addr_default = "127.0.0.1:0";
 
 pub const Client = struct {
     srv: *Server,
@@ -117,6 +154,21 @@ pub const Server = struct {
     lastsave_ms: std.atomic.Value(i64) = .init(0),
     replaying: bool = false,
 
+    /// Guards slowlog entries, the id counter and slowlog config values.
+    /// Lock order: only acquired after cl.meta_mu or with no other lock held;
+    /// never held while taking shard locks or meta_mu.
+    slowlog_mu: std.Io.Mutex = .init,
+    slowlog: std.ArrayList(SlowlogEntry) = .empty,
+    slowlog_next_id: u64 = 0,
+    slowlog_log_slower_than: i64 = 10000,
+    slowlog_max_len: usize = 128,
+    /// Guards latency events and latency_monitor_threshold. Independent of
+    /// slowlog_mu; recording happens after command execution with shard locks
+    /// already released.
+    latency_mu: std.Io.Mutex = .init,
+    latency_events: std.StringHashMap(*LatencyEvent),
+    latency_monitor_threshold: i64 = 0,
+
     pubsub_channels: std.StringHashMap(std.ArrayList(*Client)),
     pubsub_patterns: std.StringHashMap(std.ArrayList(*Client)),
     aof: ?Aof = null,
@@ -149,6 +201,10 @@ pub const Server = struct {
             .store = st,
             .start_ms = now,
             .lastsave_ms = .init(now),
+            .slowlog_log_slower_than = cfg.slowlog_log_slower_than,
+            .slowlog_max_len = cfg.slowlog_max_len,
+            .latency_monitor_threshold = cfg.latency_monitor_threshold,
+            .latency_events = std.StringHashMap(*LatencyEvent).init(gpa),
             .pubsub_channels = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
             .pubsub_patterns = std.StringHashMap(std.ArrayList(*Client)).init(gpa),
         };
@@ -161,6 +217,11 @@ pub const Server = struct {
         self.pubsub_channels.deinit();
         self.pubsub_patterns.deinit();
         if (self.requirepass) |p| gpa.free(p);
+        for (self.slowlog.items) |e| self.freeSlowlogEntry(e);
+        self.slowlog.deinit(gpa);
+        var lat_it = self.latency_events.iterator();
+        while (lat_it.next()) |e| self.freeLatencyEvent(e.value_ptr.*);
+        self.latency_events.deinit();
         self.clients.deinit(gpa);
         self.store.deinit();
         self.buffer_pool.deinit();
@@ -372,6 +433,191 @@ pub const Server = struct {
         defer self.cfg_mu.unlock(self.io);
         if (self.requirepass) |old| self.gpa.free(old);
         self.requirepass = new_pass;
+    }
+
+    // ------------------------------------------------------------------
+    // Observability: SLOWLOG and LATENCY
+    // ------------------------------------------------------------------
+
+    fn freeSlowlogEntry(self: *Server, e: SlowlogEntry) void {
+        for (e.args) |a| self.gpa.free(a);
+        self.gpa.free(e.args);
+        self.gpa.free(e.client_addr);
+        self.gpa.free(e.client_name);
+    }
+
+    pub fn freeLatencyEvent(self: *Server, ev: *LatencyEvent) void {
+        self.gpa.free(ev.name);
+        ev.samples.deinit(self.gpa);
+        self.gpa.destroy(ev);
+    }
+
+    pub fn getSlowlogLogSlowerThan(self: *Server) i64 {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        return self.slowlog_log_slower_than;
+    }
+
+    pub fn getSlowlogMaxLen(self: *Server) usize {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        return self.slowlog_max_len;
+    }
+
+    pub fn getLatencyMonitorThreshold(self: *Server) i64 {
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        return self.latency_monitor_threshold;
+    }
+
+    pub fn setSlowlogLogSlowerThan(self: *Server, value: i64) void {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        self.slowlog_log_slower_than = value;
+    }
+
+    pub fn setSlowlogMaxLen(self: *Server, value: usize) void {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        self.slowlog_max_len = value;
+        while (self.slowlog.items.len > value) {
+            const old = self.slowlog.orderedRemove(0);
+            self.freeSlowlogEntry(old);
+        }
+    }
+
+    pub fn setLatencyMonitorThreshold(self: *Server, value: i64) void {
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        self.latency_monitor_threshold = value;
+    }
+
+    /// Drop every slowlog entry. The id counter keeps advancing so ids stay
+    /// unique across resets (matching Redis).
+    pub fn slowlogClear(self: *Server) void {
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        for (self.slowlog.items) |e| self.freeSlowlogEntry(e);
+        self.slowlog.clearRetainingCapacity();
+    }
+
+    fn slowlogRecord(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
+        if (self.replaying) return;
+        {
+            self.slowlog_mu.lockUncancelable(self.io);
+            defer self.slowlog_mu.unlock(self.io);
+            const threshold = self.slowlog_log_slower_than;
+            if (threshold < 0 or self.slowlog_max_len == 0 or duration_us < threshold) return;
+        }
+
+        // Copy the client name under meta_mu, then release it before taking
+        // slowlog_mu or doing any further allocation-heavy work.
+        const name_copy: []u8 = blk: {
+            cl.meta_mu.lockUncancelable(self.io);
+            defer cl.meta_mu.unlock(self.io);
+            break :blk self.gpa.dupe(u8, cl.name orelse "") catch return;
+        };
+        const owned_args = self.gpa.alloc([]u8, args.len) catch {
+            self.gpa.free(name_copy);
+            return;
+        };
+        var n: usize = 0;
+        while (n < args.len) : (n += 1) {
+            owned_args[n] = self.gpa.dupe(u8, args[n]) catch {
+                for (owned_args[0..n]) |a| self.gpa.free(a);
+                self.gpa.free(owned_args);
+                self.gpa.free(name_copy);
+                return;
+            };
+        }
+        const addr_copy = self.gpa.dupe(u8, slowlog_client_addr_default) catch {
+            for (owned_args) |a| self.gpa.free(a);
+            self.gpa.free(owned_args);
+            self.gpa.free(name_copy);
+            return;
+        };
+        var entry: SlowlogEntry = .{
+            .id = 0,
+            .unix_sec = @divFloor(nowMs(self.io), 1000),
+            .duration_us = duration_us,
+            .args = owned_args,
+            .client_addr = addr_copy,
+            .client_name = name_copy,
+        };
+
+        self.slowlog_mu.lockUncancelable(self.io);
+        defer self.slowlog_mu.unlock(self.io);
+        // Config may have changed while copies were being made.
+        const threshold = self.slowlog_log_slower_than;
+        const max_len = self.slowlog_max_len;
+        if (threshold < 0 or max_len == 0 or duration_us < threshold) {
+            self.freeSlowlogEntry(entry);
+            return;
+        }
+        entry.id = self.slowlog_next_id;
+        self.slowlog.append(self.gpa, entry) catch {
+            self.freeSlowlogEntry(entry);
+            return;
+        };
+        self.slowlog_next_id += 1;
+        while (self.slowlog.items.len > max_len) {
+            const old = self.slowlog.orderedRemove(0);
+            self.freeSlowlogEntry(old);
+        }
+    }
+
+    fn latencyRecordLocked(self: *Server, event_name: []const u8, latency_ms: i64, timestamp_s: i64) void {
+        const gop = self.latency_events.getOrPut(event_name) catch return;
+        if (!gop.found_existing) {
+            const ev = self.gpa.create(LatencyEvent) catch {
+                _ = self.latency_events.remove(event_name);
+                return;
+            };
+            const name_copy = self.gpa.dupe(u8, event_name) catch {
+                self.gpa.destroy(ev);
+                _ = self.latency_events.remove(event_name);
+                return;
+            };
+            ev.* = .{ .name = name_copy };
+            gop.key_ptr.* = name_copy;
+            gop.value_ptr.* = ev;
+        }
+        const ev = gop.value_ptr.*;
+        ev.last_ts = timestamp_s;
+        ev.last_latency_ms = latency_ms;
+        if (latency_ms > ev.max_latency_ms) ev.max_latency_ms = latency_ms;
+        if (ev.samples.items.len >= latency_samples_max) {
+            _ = ev.samples.orderedRemove(0);
+        }
+        ev.samples.append(self.gpa, .{ .timestamp_s = timestamp_s, .latency_ms = latency_ms }) catch {};
+    }
+
+    fn latencyRecord(self: *Server, event_name: []const u8, latency_ms: i64) void {
+        if (self.replaying) return;
+        self.latency_mu.lockUncancelable(self.io);
+        defer self.latency_mu.unlock(self.io);
+        if (self.latency_monitor_threshold <= 0) return;
+        self.latencyRecordLocked(event_name, latency_ms, @divFloor(nowMs(self.io), 1000));
+    }
+
+    /// Record observability data for a completed top-level command. Called
+    /// after the handler returns and shard locks are released; takes
+    /// slowlog_mu and latency_mu independently to keep a fixed lock order
+    /// (meta_mu -> slowlog_mu, latency_mu standalone).
+    pub fn observeCommand(self: *Server, cl: *Client, args: []const []const u8, duration_us: i64) void {
+        if (self.replaying) return;
+        if (duration_us < 0) return;
+        self.slowlogRecord(cl, args, duration_us);
+        const threshold_ms = blk: {
+            self.latency_mu.lockUncancelable(self.io);
+            defer self.latency_mu.unlock(self.io);
+            break :blk self.latency_monitor_threshold;
+        };
+        if (threshold_ms <= 0) return;
+        const threshold_us = std.math.mul(i64, threshold_ms, 1000) catch return;
+        if (duration_us < threshold_us) return;
+        const latency_ms = @max(@as(i64, 1), @divTrunc(duration_us, 1000));
+        self.latencyRecord("command", latency_ms);
     }
 
     // ------------------------------------------------------------------

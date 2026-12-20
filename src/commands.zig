@@ -33,10 +33,19 @@ const GarnetApi = api_mod.Default;
 /// already pre-locked the union of watched and queued keys.
 pub fn dispatch(srv: *Server, cl: *Client, args: []const []const u8, out: *Out) void {
     const start_len = out.buf.items.len;
+    const started_us = std.Io.Clock.awake.now(srv.io).toMicroseconds();
     dispatchInner(srv, cl, args, out, false, null) catch |err| {
         out.buf.shrinkRetainingCapacity(start_len);
         out.errFmt("ERR internal error: {s}", .{@errorName(err)}) catch {};
     };
+    // Observability is measured per top-level dispatch only. EXEC recurses
+    // through dispatchInner for queued commands, so a transaction is logged
+    // once under EXEC rather than once per nested command. Shard locks are
+    // already released here, and recording only takes slowlog_mu/latency_mu.
+    if (args.len > 0) {
+        const duration_us = std.Io.Clock.awake.now(srv.io).toMicroseconds() - started_us;
+        srv.observeCommand(cl, args, duration_us);
+    }
 }
 
 fn dupArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
@@ -126,7 +135,7 @@ fn moduleOf(id: specs.CommandId) HandlerModule {
         // pubsub
         .SUBSCRIBE, .PSUBSCRIBE, .UNSUBSCRIBE, .PUNSUBSCRIBE, .PUBLISH, .PUBSUB => .pubsub,
         // server
-        .PING, .ECHO, .QUIT, .AUTH, .HELLO, .RESET, .CLIENT, .CONFIG, .INFO, .COMMAND, .TIME, .SAVE, .BGSAVE, .LASTSAVE, .SHUTDOWN, .DEBUG, .MEMORY, .OBJECT, .ROLE, .WAIT, .LOLWUT => .server,
+        .PING, .ECHO, .QUIT, .AUTH, .HELLO, .RESET, .CLIENT, .CONFIG, .INFO, .COMMAND, .TIME, .SAVE, .BGSAVE, .LASTSAVE, .SHUTDOWN, .DEBUG, .MEMORY, .OBJECT, .ROLE, .WAIT, .LOLWUT, .SLOWLOG, .LATENCY => .server,
         // hyperloglog
         .PFADD, .PFCOUNT, .PFMERGE => .hll,
         // geo
@@ -435,7 +444,7 @@ test "static module routing covers every command id exactly once" {
     try std.testing.expectEqual(@as(usize, 17), counts[@backingInt(HandlerModule.set)]);
     try std.testing.expectEqual(@as(usize, 25), counts[@backingInt(HandlerModule.zset)]);
     try std.testing.expectEqual(@as(usize, 6), counts[@backingInt(HandlerModule.pubsub)]);
-    try std.testing.expectEqual(@as(usize, 21), counts[@backingInt(HandlerModule.server)]);
+    try std.testing.expectEqual(@as(usize, 23), counts[@backingInt(HandlerModule.server)]);
     try std.testing.expectEqual(@as(usize, 3), counts[@backingInt(HandlerModule.hll)]);
     try std.testing.expectEqual(@as(usize, 10), counts[@backingInt(HandlerModule.geo)]);
     try std.testing.expectEqual(@as(usize, 5), counts[@backingInt(HandlerModule.transaction)]);
