@@ -3,7 +3,6 @@
 const std = @import("std");
 const c = @import("cmd_common.zig");
 const specs = @import("specs.zig");
-const store = @import("store.zig");
 const util = @import("util.zig");
 
 const Server = c.Server;
@@ -127,15 +126,16 @@ fn infoAppend(buf: *std.ArrayList(u8), alloc: Allocator, srv: *Server, cl: *Clie
     }
     if (want(section_filter, "Keyspace")) {
         try buf.print(alloc, "# Keyspace\r\n", .{});
+        var sess = c.openSession(srv, cl, now);
+        const api = c.GarnetApi;
         var idx: usize = 0;
-        while (idx < srv.store.dbCount()) : (idx += 1) {
-            const db = srv.store.db(@intCast(idx));
-            const st = db.liveStats(now);
+        while (idx < api.dbCount(&sess)) : (idx += 1) {
+            var st: c.DbStats = .{};
+            if (api.dbStats(&sess, @intCast(idx), &st) != .found) continue;
             if (st.keys == 0) continue;
             try buf.print(alloc, "db{d}:keys={d},expires={d},avg_ttl=0\r\n", .{ idx, st.keys, st.expires });
         }
     }
-    _ = cl;
 }
 
 fn configGetPair(srv: *Server, alloc: Allocator, key: []const u8) !?[]u8 {
@@ -628,24 +628,13 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         .MEMORY => {
             const sub = args[1];
             if (c.eqi(sub, "USAGE") and args.len >= 3) {
-                const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                var sess = c.openSession(srv, cl, c.nowMs(srv));
+                var info: c.KeyInfo = .{};
+                if (c.GarnetApi.keyInfo(&sess, args[2], &info) != .found) {
                     try out.nil();
                     return true;
-                };
-                var size: i64 = 64;
-                switch (e.value) {
-                    .string => |s| size += @intCast(s.len),
-                    .list => |*l| for (l.items) |item| {
-                        size += @intCast(item.len + 16);
-                    },
-                    .set => |*m| size += @intCast(m.count() * 32),
-                    .hash => |*m| {
-                        var it = m.iterator();
-                        while (it.next()) |kv| size += @intCast(kv.key_ptr.len + kv.value_ptr.len + 32);
-                    },
-                    .zset => |*z| size += @intCast(z.count() * 48),
                 }
-                try out.int(size);
+                try out.int(@intCast(info.memory_bytes));
                 return true;
             }
             if (c.eqi(sub, "DOCTOR")) {
@@ -667,17 +656,20 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         .OBJECT => {
             const sub = args[1];
             if ((c.eqi(sub, "ENCODING") or c.eqi(sub, "REFCOUNT") or c.eqi(sub, "IDLETIME") or c.eqi(sub, "FREQ")) and args.len == 3) {
-                const e = c.dbOf(srv, cl).getEntry(args[2], c.nowMs(srv)) orelse {
+                var sess = c.openSession(srv, cl, c.nowMs(srv));
+                var info: c.KeyInfo = .{};
+                if (c.GarnetApi.keyInfo(&sess, args[2], &info) != .found) {
                     try out.err("ERR no such key");
                     return true;
-                };
+                }
                 if (c.eqi(sub, "ENCODING")) {
-                    const enc = switch (e.value) {
+                    const enc = switch (info.value_type) {
                         .string => "raw",
                         .list => "quicklist",
                         .set => "hashtable",
                         .hash => "hashtable",
                         .zset => "skiplist",
+                        .none => unreachable,
                     };
                     try out.bulk(enc);
                 } else try out.int(1);

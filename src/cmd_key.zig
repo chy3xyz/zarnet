@@ -116,7 +116,6 @@ fn expireGeneric(
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
-    const db = c.dbOf(srv, cl);
     const now = c.nowMs(srv);
     var sess = c.openSession(srv, cl, now);
     const api = c.GarnetApi;
@@ -254,7 +253,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                         try c.integerErr(out);
                         return true;
                     };
-                    if (n < 0 or n >= @as(i64, @intCast(srv.store.dbCount()))) {
+                    if (n < 0 or n >= @as(i64, @intCast(api.dbCount(&sess)))) {
                         try out.err("ERR DB index is out of range");
                         return true;
                     }
@@ -285,7 +284,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try c.integerErr(out);
                 return true;
             };
-            if (n < 0 or n >= @as(i64, @intCast(srv.store.dbCount()))) {
+            if (n < 0 or n >= @as(i64, @intCast(api.dbCount(&sess)))) {
                 try out.err("ERR DB index is out of range");
                 return true;
             }
@@ -364,9 +363,9 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             }
             if (id == .FLUSHDB) {
-                _ = db.clear();
+                api.flushDb(&sess);
             } else {
-                _ = srv.store.flushAll();
+                api.flushAll(&sess);
             }
             try out.ok();
             return true;
@@ -377,7 +376,7 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR value is not an integer or out of range");
                 return true;
             };
-            if (n < 0 or n >= @as(i64, @intCast(srv.store.dbCount()))) {
+            if (n < 0 or n >= @as(i64, @intCast(api.dbCount(&sess)))) {
                 try out.err("ERR DB index is out of range");
                 return true;
             }
