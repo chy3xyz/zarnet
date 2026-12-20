@@ -647,11 +647,12 @@ pub const StoreBackend = struct {
         }
     }
 
-    /// Insert or update hash fields in place. Only changed fields are copied;
-    /// untouched entries stay where they are. An existing hash keeps its TTL
-    /// and its key version is bumped only when a stored value actually
-    /// changed. A missing key is created with no TTL (bumping the version)
-    /// when entries is non-empty.
+    /// Insert or update hash fields in place. Untouched entries stay where
+    /// they are and an existing hash keeps its TTL. Any write carrying at least
+    /// one field bumps the key version, matching Redis (HSET signals key
+    /// modification even when the stored values are identical); an empty write
+    /// changes nothing. A missing key is created with no TTL (bumping the
+    /// version) when entries is non-empty.
     pub fn hashSetFields(
         sess: *const StorageSession,
         key: []const u8,
@@ -663,9 +664,10 @@ pub const StoreBackend = struct {
             switch (e.value) {
                 .hash => |*h| {
                     const applied = try hashApplyFields(alloc, h, entries);
-                    if (applied.changed) db.bumpVersion(key);
+                    if (entries.len == 0) return .{ .status = .unchanged };
+                    db.bumpVersion(key);
                     return .{
-                        .status = if (applied.changed) .updated else .unchanged,
+                        .status = .updated,
                         .added = applied.added,
                     };
                 },
@@ -726,13 +728,11 @@ pub const StoreBackend = struct {
 
 const HashApplyResult = struct {
     added: usize = 0,
-    changed: bool = false,
 };
 
 /// Apply field updates directly to an owned hash map. Each update allocates
 /// its replacement before freeing the previous value so a failed allocation
-/// never leaves a dangling slot. Returns the number of new fields and whether
-/// any stored value changed.
+/// never leaves a dangling slot. Returns the number of new fields.
 fn hashApplyFields(
     alloc: std.mem.Allocator,
     h: *std.StringHashMap([]u8),
@@ -745,7 +745,6 @@ fn hashApplyFields(
             const copy = try alloc.dupe(u8, entry.value);
             alloc.free(slot.*);
             slot.* = copy;
-            result.changed = true;
             continue;
         }
         const key_copy = try alloc.dupe(u8, entry.field);
@@ -757,7 +756,6 @@ fn hashApplyFields(
         gop.key_ptr.* = key_copy;
         gop.value_ptr.* = value_copy;
         result.added += 1;
-        result.changed = true;
     }
     return result;
 }

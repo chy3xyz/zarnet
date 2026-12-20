@@ -713,8 +713,8 @@ def test_hashes(port):
     eq(c.cmd("HLEN", "h"), 0)
     eq(c.cmd("HGETALL", "h"), [])
     expect_err(lambda: c.cmd("HGET", "nope_type_err", "f") if False else c.cmd("HSET", "str2", "f"), "wrong number")
-    # Incremental API semantics: TTL survives in-place writes and a no-op HSET
-    # neither rewrites the key nor bumps its WATCH version.
+    # Incremental API semantics: TTL survives in-place writes, and a repeated
+    # HSET with the same value still bumps the WATCH version (aborting EXEC).
     eq(c.cmd("HSET", "ht", "f", "1", "g", "2"), 2)
     eq(c.cmd("PEXPIRE", "ht", "100000"), 1)
     eq(c.cmd("HSET", "ht", "f", "10"), 0)
@@ -727,7 +727,8 @@ def test_hashes(port):
     eq(c.cmd("HSET", "ht", "f", "10"), 0)
     eq(c.cmd("MULTI"), "OK")
     eq(c.cmd("SET", "ht:tx", "1"), "QUEUED")
-    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("EXEC"), None)
+    eq(c.cmd("GET", "ht:tx"), None)
     eq(c.cmd("HDEL", "ht", "f", "g"), 2)
     eq(c.cmd("EXISTS", "ht"), 0)
     c.cmd("SET", "strkey", "v")

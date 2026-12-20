@@ -223,9 +223,9 @@ pub const HashUpsert = struct {
 pub const HashSetStatus = enum {
     /// A new hash key was created.
     created,
-    /// An existing hash was modified.
+    /// An existing hash was written.
     updated,
-    /// The hash already held the requested values; nothing was written.
+    /// The call carried no fields; nothing was written.
     unchanged,
     /// The key exists with a non-hash type; nothing was written.
     wrong_type,

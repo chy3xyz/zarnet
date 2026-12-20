@@ -1004,16 +1004,18 @@ test "garnet api incremental hash writes preserve ttl and versions" {
     try std.testing.expectEqual(Status.found, Default.hashField(&sess, "ih:key", "a", &value));
     try std.testing.expectEqualStrings("3", value.?);
 
-    // Setting identical values reports .unchanged without bumping version.
+    // Setting identical values still reports .updated and bumps the key
+    // version, matching Redis HSET's unconditional modification signal.
     const v1 = Default.watchVersion(&sess, "ih:key");
     const same_entries = [_]HashEntry{
         .{ .field = "a", .value = "3" },
         .{ .field = "b", .value = "2" },
     };
     const same = try Default.hashSetFields(&sess, "ih:key", &same_entries);
-    try std.testing.expectEqual(HashSetStatus.unchanged, same.status);
+    try std.testing.expectEqual(HashSetStatus.updated, same.status);
     try std.testing.expectEqual(@as(usize, 0), same.added);
-    try std.testing.expectEqual(v1, Default.watchVersion(&sess, "ih:key"));
+    const v_same = Default.watchVersion(&sess, "ih:key");
+    try std.testing.expect(v_same != v1);
 
     // Mixed update/add flips one value and adds one field, bumping version.
     const mix = [_]HashEntry{
@@ -1023,7 +1025,7 @@ test "garnet api incremental hash writes preserve ttl and versions" {
     const updated = try Default.hashSetFields(&sess, "ih:key", &mix);
     try std.testing.expectEqual(HashSetStatus.updated, updated.status);
     try std.testing.expectEqual(@as(usize, 1), updated.added);
-    try std.testing.expect(Default.watchVersion(&sess, "ih:key") != v1);
+    try std.testing.expect(Default.watchVersion(&sess, "ih:key") != v_same);
     try std.testing.expectEqual(Status.found, Default.hashLen(&sess, "ih:key", &len));
     try std.testing.expectEqual(@as(usize, 3), len);
 
