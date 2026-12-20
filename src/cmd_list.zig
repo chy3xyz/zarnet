@@ -28,46 +28,7 @@ fn readList(
     }
 }
 
-/// Write a full list snapshot back through GarnetApi. Empty items delete the
-/// key. New keys get no TTL; existing keys keep their original expiry.
-fn writeList(
-    sess: *const c.StorageSession,
-    key: []const u8,
-    existed: bool,
-    expire_at_ms: ?i64,
-    items: []const []const u8,
-) !void {
-    _ = try c.GarnetApi.upsertList(sess, key, .{
-        .items = items,
-        .expire_at_ms = if (existed) expire_at_ms else null,
-        .overwrite = false,
-    });
-}
-
-/// Copy a snapshot (or synthetic list) into a borrowed-slice work list that
-/// keeps the exact order. Elements stay owned by the snapshot/arguments.
-fn snapshotWork(
-    srv: *Server,
-    items: []const []const u8,
-    extra: usize,
-) !std.ArrayList([]const u8) {
-    var work: std.ArrayList([]const u8) = .empty;
-    errdefer work.deinit(srv.gpa);
-    try work.ensureTotalCapacity(srv.gpa, items.len + extra);
-    for (items) |item| work.appendAssumeCapacity(item);
-    return work;
-}
-
-fn listsEqual(a: []const []const u8, b: []const []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (!std.mem.eql(u8, x, y)) return false;
-    }
-    return true;
-}
-
 fn handlePush(
-    srv: *Server,
     sess: *const c.StorageSession,
     id: CommandId,
     args: []const []const u8,
@@ -75,35 +36,12 @@ fn handlePush(
 ) !void {
     const left = id == .LPUSH or id == .LPUSHX;
     const only_existing = id == .LPUSHX or id == .RPUSHX;
-    const key = args[1];
-    var lout = c.ListOutput{};
-    var existed = false;
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
-            if (only_existing) {
-                try out.int(0);
-                return;
-            }
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => existed = true,
+    const outcome = try c.GarnetApi.listPush(sess, args[1], args[2..], left, only_existing);
+    switch (outcome.status) {
+        .created, .updated, .unchanged => try out.int(@intCast(outcome.len)),
+        .missing => try out.int(0),
+        .wrong_type => try c.wrongType(out),
     }
-    defer lout.deinit(srv.gpa);
-
-    var work = try snapshotWork(srv, lout.items, args.len - 2);
-    defer work.deinit(srv.gpa);
-    for (args[2..]) |elem| {
-        if (left) {
-            try work.insert(srv.gpa, 0, elem);
-        } else {
-            try work.append(srv.gpa, elem);
-        }
-    }
-    try writeList(sess, key, existed, lout.expire_at_ms, work.items);
-    try out.int(@intCast(work.items.len));
 }
 
 fn handlePop(
@@ -130,10 +68,9 @@ fn handlePop(
         }
         count = @intCast(n);
     }
-    const key = args[1];
     var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
+    switch (try c.GarnetApi.listPop(sess, srv.gpa, args[1], left, count, &lout)) {
+        .not_found => {
             if (count != null) try out.nilArray() else try out.nil();
             return;
         },
@@ -142,44 +79,27 @@ fn handlePop(
             return;
         },
         .found => {},
+        else => unreachable,
     }
     defer lout.deinit(srv.gpa);
 
-    var work = try snapshotWork(srv, lout.items, 0);
-    defer work.deinit(srv.gpa);
-    if (count) |n| {
-        const take = @min(n, work.items.len);
-        if (take == 0) {
-            try out.arrayLen(0);
-            return;
-        }
-        try out.arrayLen(take);
-        var i: usize = 0;
-        while (i < take) : (i += 1) {
-            const item = if (left) work.orderedRemove(0) else work.pop().?;
-            try out.bulk(item);
-        }
-        try writeList(sess, key, true, lout.expire_at_ms, work.items);
+    if (count != null) {
+        try out.arrayLen(lout.items.len);
+        for (lout.items) |item| try out.bulk(item);
+    } else if (lout.items.len == 0) {
+        try out.nil();
     } else {
-        if (work.items.len == 0) {
-            try out.nil();
-            return;
-        }
-        const item = if (left) work.orderedRemove(0) else work.pop().?;
-        try out.bulk(item);
-        try writeList(sess, key, true, lout.expire_at_ms, work.items);
+        try out.bulk(lout.items[0]);
     }
 }
 
-fn handleLen(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, args[1], &lout)) {
-        .missing => try out.int(0),
+fn handleLen(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    var len: usize = 0;
+    switch (c.GarnetApi.listLen(sess, args[1], &len)) {
+        .found => try out.int(@intCast(len)),
+        .not_found => try out.int(0),
         .wrong_type => try c.wrongType(out),
-        .found => {
-            defer lout.deinit(srv.gpa);
-            try out.int(@intCast(lout.items.len));
-        },
+        else => unreachable,
     }
 }
 
@@ -209,113 +129,53 @@ fn handleRange(srv: *Server, sess: *const c.StorageSession, args: []const []cons
     }
 }
 
-fn handleIndex(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const idx_in = util.parseInt(args[2]) catch {
+fn handleIndex(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    const idx = util.parseInt(args[2]) catch {
         try c.integerErr(out);
         return;
     };
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, args[1], &lout)) {
-        .missing => try out.nil(),
+    var value: ?[]const u8 = null;
+    switch (c.GarnetApi.listIndex(sess, args[1], idx, &value)) {
+        .not_found => try out.nil(),
         .wrong_type => try c.wrongType(out),
         .found => {
-            defer lout.deinit(srv.gpa);
-            var idx = idx_in;
-            if (idx < 0) idx += @as(i64, @intCast(lout.items.len));
-            if (idx < 0 or idx >= @as(i64, @intCast(lout.items.len))) {
-                try out.nil();
+            if (value) |v| {
+                try out.bulk(v);
             } else {
-                try out.bulk(lout.items[@intCast(idx)]);
+                try out.nil();
             }
         },
+        else => unreachable,
     }
 }
 
-fn handleSet(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const idx_in = util.parseInt(args[2]) catch {
+fn handleSet(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    const idx = util.parseInt(args[2]) catch {
         try c.integerErr(out);
         return;
     };
-    const key = args[1];
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
-            try out.err("ERR no such key");
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    switch (try c.GarnetApi.listSet(sess, args[1], idx, args[3])) {
+        .updated => try out.ok(),
+        .not_found => try out.err("ERR no such key"),
+        .out_of_range => try out.err("ERR index out of range"),
+        .wrong_type => try c.wrongType(out),
     }
-    defer lout.deinit(srv.gpa);
-
-    var idx = idx_in;
-    if (idx < 0) idx += @as(i64, @intCast(lout.items.len));
-    if (idx < 0 or idx >= @as(i64, @intCast(lout.items.len))) {
-        try out.err("ERR index out of range");
-        return;
-    }
-    var work = try snapshotWork(srv, lout.items, 0);
-    defer work.deinit(srv.gpa);
-    work.items[@intCast(idx)] = args[3];
-    try writeList(sess, key, true, lout.expire_at_ms, work.items);
-    try out.ok();
 }
 
-fn handleRem(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
-    const count_in = util.parseInt(args[2]) catch {
+fn handleRem(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    const count = util.parseInt(args[2]) catch {
         try c.integerErr(out);
         return;
     };
-    const key = args[1];
-    const target = args[3];
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
-            try out.int(0);
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    const outcome = c.GarnetApi.listRem(sess, args[1], args[3], count);
+    switch (outcome.status) {
+        .updated, .unchanged => try out.int(@intCast(outcome.removed)),
+        .not_found => try out.int(0),
+        .wrong_type => try c.wrongType(out),
     }
-    defer lout.deinit(srv.gpa);
-
-    var work = try snapshotWork(srv, lout.items, 0);
-    defer work.deinit(srv.gpa);
-    var removed: i64 = 0;
-    if (count_in >= 0) {
-        var i: usize = 0;
-        while (i < work.items.len) {
-            if (std.mem.eql(u8, work.items[i], target)) {
-                _ = work.orderedRemove(i);
-                removed += 1;
-                if (count_in > 0 and removed >= count_in) break;
-            } else i += 1;
-        }
-    } else {
-        var i: usize = work.items.len;
-        const max_remove = -count_in;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, work.items[i], target)) {
-                _ = work.orderedRemove(i);
-                removed += 1;
-                if (removed >= max_remove) break;
-            }
-        }
-    }
-    if (removed > 0) {
-        try writeList(sess, key, true, lout.expire_at_ms, work.items);
-    }
-    try out.int(removed);
 }
 
-fn handleTrim(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+fn handleTrim(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
     const start = util.parseInt(args[2]) catch {
         try c.integerErr(out);
         return;
@@ -324,32 +184,11 @@ fn handleTrim(srv: *Server, sess: *const c.StorageSession, args: []const []const
         try c.integerErr(out);
         return;
     };
-    const key = args[1];
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
-            try out.ok();
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    switch (c.GarnetApi.listTrim(sess, args[1], start, stop)) {
+        .not_found, .updated, .deleted => try out.ok(),
+        .wrong_type => try c.wrongType(out),
+        else => unreachable,
     }
-    defer lout.deinit(srv.gpa);
-
-    const r = util.normalizeRange(start, stop, lout.items.len);
-    var work: std.ArrayList([]const u8) = .empty;
-    defer work.deinit(srv.gpa);
-    if (!r.empty) {
-        try work.ensureTotalCapacity(srv.gpa, r.stop - r.start + 1);
-        for (lout.items[r.start .. r.stop + 1]) |item| work.appendAssumeCapacity(item);
-    }
-    if (!listsEqual(lout.items, work.items)) {
-        try writeList(sess, key, true, lout.expire_at_ms, work.items);
-    }
-    try out.ok();
 }
 
 fn handlePos(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
@@ -476,125 +315,48 @@ fn handleMove(
             return;
         }
     }
-    var sout = c.ListOutput{};
-    switch (try readList(srv, sess, src, &sout)) {
-        .missing => {
-            try out.nil();
-            return;
+    var item: ?[]u8 = null;
+    switch (try c.GarnetApi.listMove(sess, srv.gpa, src, dst, from_left, to_left, &item)) {
+        .moved, .no_op => {
+            const owned = item.?;
+            defer srv.gpa.free(owned);
+            defer item = null;
+            try out.bulk(owned);
         },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+        .not_found => try out.nil(),
+        .wrong_type => try c.wrongType(out),
     }
-    defer sout.deinit(srv.gpa);
-    if (sout.items.len == 0) {
-        try out.nil();
-        return;
-    }
-
-    const same_key = std.mem.eql(u8, src, dst);
-    var dout = c.ListOutput{};
-    defer dout.deinit(srv.gpa);
-    var dst_existed = false;
-    if (!same_key) {
-        // Validate the destination type before mutating the source.
-        switch (try readList(srv, sess, dst, &dout)) {
-            .missing => {},
-            .wrong_type => {
-                try c.wrongType(out);
-                return;
-            },
-            .found => dst_existed = true,
-        }
-    }
-
-    var src_work = try snapshotWork(srv, sout.items, 0);
-    defer src_work.deinit(srv.gpa);
-    if (same_key) {
-        const item = if (from_left) src_work.orderedRemove(0) else src_work.pop().?;
-        if (to_left) {
-            try src_work.insert(srv.gpa, 0, item);
-        } else {
-            try src_work.append(srv.gpa, item);
-        }
-        try out.bulk(item);
-        // Rotating a one-element list (or moving a side onto itself) leaves
-        // the list unchanged; skip the write to avoid a needless version bump.
-        if (!listsEqual(sout.items, src_work.items)) {
-            try writeList(sess, src, true, sout.expire_at_ms, src_work.items);
-        }
-        return;
-    }
-
-    var dst_work = try snapshotWork(srv, dout.items, 1);
-    defer dst_work.deinit(srv.gpa);
-    const item = if (from_left) src_work.orderedRemove(0) else src_work.pop().?;
-    if (to_left) {
-        try dst_work.insert(srv.gpa, 0, item);
-    } else {
-        try dst_work.append(srv.gpa, item);
-    }
-    try out.bulk(item);
-    try writeList(sess, src, true, sout.expire_at_ms, src_work.items);
-    try writeList(sess, dst, dst_existed, dout.expire_at_ms, dst_work.items);
 }
 
-fn handleInsert(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+fn handleInsert(sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
     const key = args[1];
     const before = if (c.eqi(args[2], "BEFORE")) true else if (c.eqi(args[2], "AFTER")) false else {
         try c.syntaxErr(out);
         return;
     };
-    const pivot = args[3];
-    const value = args[4];
-    var lout = c.ListOutput{};
-    switch (try readList(srv, sess, key, &lout)) {
-        .missing => {
-            try out.int(0);
-            return;
-        },
-        .wrong_type => {
-            try c.wrongType(out);
-            return;
-        },
-        .found => {},
+    const outcome = try c.GarnetApi.listInsert(sess, key, before, args[3], args[4]);
+    switch (outcome.status) {
+        .inserted => try out.int(@intCast(outcome.len)),
+        .pivot_not_found => try out.int(-1),
+        .not_found => try out.int(0),
+        .wrong_type => try c.wrongType(out),
     }
-    defer lout.deinit(srv.gpa);
-
-    var found: ?usize = null;
-    for (lout.items, 0..) |item, i| {
-        if (std.mem.eql(u8, item, pivot)) {
-            found = i;
-            break;
-        }
-    }
-    const at = found orelse {
-        try out.int(-1);
-        return;
-    };
-    var work = try snapshotWork(srv, lout.items, 1);
-    defer work.deinit(srv.gpa);
-    try work.insert(srv.gpa, if (before) at else at + 1, value);
-    try writeList(sess, key, true, lout.expire_at_ms, work.items);
-    try out.int(@intCast(work.items.len));
 }
 
 pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const u8, out: *Out) !bool {
     var sess = c.openSession(srv, cl, c.nowMs(srv));
     switch (id) {
-        .LPUSH, .RPUSH, .LPUSHX, .RPUSHX => try handlePush(srv, &sess, id, args, out),
+        .LPUSH, .RPUSH, .LPUSHX, .RPUSHX => try handlePush(&sess, id, args, out),
         .LPOP, .RPOP => try handlePop(srv, &sess, id, args, out),
-        .LLEN => try handleLen(srv, &sess, args, out),
+        .LLEN => try handleLen(&sess, args, out),
         .LRANGE => try handleRange(srv, &sess, args, out),
-        .LINDEX => try handleIndex(srv, &sess, args, out),
-        .LSET => try handleSet(srv, &sess, args, out),
-        .LREM => try handleRem(srv, &sess, args, out),
-        .LTRIM => try handleTrim(srv, &sess, args, out),
+        .LINDEX => try handleIndex(&sess, args, out),
+        .LSET => try handleSet(&sess, args, out),
+        .LREM => try handleRem(&sess, args, out),
+        .LTRIM => try handleTrim(&sess, args, out),
         .LPOS => try handlePos(srv, &sess, args, out),
         .LMOVE, .RPOPLPUSH => try handleMove(srv, &sess, id, args, out),
-        .LINSERT => try handleInsert(srv, &sess, args, out),
+        .LINSERT => try handleInsert(&sess, args, out),
         else => return false,
     }
     return true;
