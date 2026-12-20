@@ -21,8 +21,16 @@ const ZSetOutput = api_types.ZSetOutput;
 const ZSetUpsert = api_types.ZSetUpsert;
 const ListOutput = api_types.ListOutput;
 const ListUpsert = api_types.ListUpsert;
+const ListPushOutcome = api_types.ListPushOutcome;
+const ListSetStatus = api_types.ListSetStatus;
+const ListRemOutcome = api_types.ListRemOutcome;
+const ListInsertOutcome = api_types.ListInsertOutcome;
+const ListMoveStatus = api_types.ListMoveStatus;
 const SetOutput = api_types.SetOutput;
 const SetUpsert = api_types.SetUpsert;
+const SetAddOutcome = api_types.SetAddOutcome;
+const SetRemoveOutcome = api_types.SetRemoveOutcome;
+const SetMoveStatus = api_types.SetMoveStatus;
 const HashEntry = api_types.HashEntry;
 const HashOutput = api_types.HashOutput;
 const HashUpsert = api_types.HashUpsert;
@@ -525,6 +533,772 @@ pub const StoreBackend = struct {
         return if (existed) .updated else .created;
     }
 
+    /// List length without cloning the list. out is zeroed for missing keys
+    /// and wrong types.
+    pub fn listLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+        out.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .list => |*l| {
+                out.* = l.items.len;
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Borrow one list element by signed index without cloning the list. On
+    /// .found out.* is null when index is out of range, otherwise it borrows
+    /// storage and stays valid only while the caller holds the key shard lock
+    /// without mutating the list.
+    pub fn listIndex(sess: *const StorageSession, key: []const u8, index: i64, out: *?[]const u8) Status {
+        out.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .list => |*l| {
+                const idx = resolveListIndex(index, l.items.len) orelse return .found;
+                out.* = l.items[idx];
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Push items onto a list in place. LPUSH order is preserved (each item
+    /// is prepended in argument order); existing entries are shifted once.
+    /// An existing list keeps its TTL and is bumped only when items is
+    /// non-empty. only_existing mirrors LPUSHX/RPUSHX (missing keys stay
+    /// missing). A new list is created without TTL and bumped once.
+    pub fn listPush(
+        sess: *const StorageSession,
+        key: []const u8,
+        items: []const []const u8,
+        left: bool,
+        only_existing: bool,
+    ) ApiError!ListPushOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        if (db.getEntry(key, sess.now())) |e| {
+            switch (e.value) {
+                .list => |*l| {
+                    if (items.len == 0) return .{ .status = .unchanged, .len = l.items.len };
+                    try pushListItems(alloc, l, items, left);
+                    db.bumpVersion(key);
+                    return .{ .status = .updated, .len = l.items.len };
+                },
+                else => return .{ .status = .wrong_type },
+            }
+        }
+        if (items.len == 0) {
+            return .{ .status = if (only_existing) .missing else .unchanged };
+        }
+        if (only_existing) return .{ .status = .missing };
+        var list: std.ArrayList([]u8) = .empty;
+        errdefer freeListValue(alloc, &list);
+        try pushListItems(alloc, &list, items, left);
+        try db.putEntry(key, .{ .value = .{ .list = list }, .expire_at = null });
+        db.bumpVersion(key);
+        return .{ .status = .created, .len = list.items.len };
+    }
+
+    /// Pop one element (count == null) or up to count elements from a list in
+    /// place, copying the popped elements into caller-owned out (ListOutput).
+    /// Elements are returned in pop order. count == 0 leaves the list
+    /// untouched and reports .found with no items. Keys emptied by the pop are
+    /// deleted and bumped; otherwise TTL is preserved and the version bumped.
+    pub fn listPop(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        left: bool,
+        count: ?usize,
+        out: *ListOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const db = sess.db();
+        const e = db.getEntry(key, sess.now()) orelse return .not_found;
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .wrong_type,
+        };
+        const expire = e.expire_at;
+        if (count) |requested| {
+            if (requested == 0 or list.items.len == 0) {
+                out.* = .{ .items = &.{}, .expire_at_ms = expire };
+                return .found;
+            }
+            const take = @min(requested, list.items.len);
+            const items = try alloc.alloc([]const u8, take);
+            var filled: usize = 0;
+            errdefer {
+                for (items[0..filled]) |item| alloc.free(item);
+                alloc.free(items);
+            }
+            for (0..take) |i| {
+                const src_idx: usize = if (left) i else list.items.len - 1 - i;
+                items[filled] = try alloc.dupe(u8, list.items[src_idx]);
+                filled += 1;
+            }
+            if (left) {
+                for (list.items[0..take]) |item| alloc.free(item);
+                const keep = list.items.len - take;
+                std.mem.copyForwards([]u8, list.items[0..keep], list.items[take..]);
+                list.items.len = keep;
+            } else {
+                for (list.items[list.items.len - take ..]) |item| alloc.free(item);
+                list.items.len -= take;
+            }
+            if (list.items.len == 0) {
+                _ = db.remove(key);
+                db.bumpVersion(key);
+                out.* = .{ .items = items, .expire_at_ms = null };
+            } else {
+                db.bumpVersion(key);
+                out.* = .{ .items = items, .expire_at_ms = expire };
+            }
+            return .found;
+        }
+        if (list.items.len == 0) {
+            out.* = .{ .items = &.{}, .expire_at_ms = expire };
+            return .found;
+        }
+        const src_idx: usize = if (left) 0 else list.items.len - 1;
+        const copy = try alloc.dupe(u8, list.items[src_idx]);
+        errdefer alloc.free(copy);
+        const single = try alloc.alloc([]const u8, 1);
+        errdefer alloc.free(single);
+        single[0] = copy;
+        const removed = list.orderedRemove(src_idx);
+        alloc.free(removed);
+        if (list.items.len == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            out.* = .{ .items = single, .expire_at_ms = null };
+        } else {
+            db.bumpVersion(key);
+            out.* = .{ .items = single, .expire_at_ms = expire };
+        }
+        return .found;
+    }
+
+    /// Replace one list element by signed index in place, preserving TTL.
+    /// Allocation happens before the old value is released. Matching Redis
+    /// LSET, a successful write bumps the key version even when the value is
+    /// unchanged.
+    pub fn listSet(
+        sess: *const StorageSession,
+        key: []const u8,
+        index: i64,
+        value: []const u8,
+    ) ApiError!ListSetStatus {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const e = db.getEntry(key, sess.now()) orelse return .not_found;
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .wrong_type,
+        };
+        const idx = resolveListIndex(index, list.items.len) orelse return .out_of_range;
+        const copy = try alloc.dupe(u8, value);
+        alloc.free(list.items[idx]);
+        list.items[idx] = copy;
+        db.bumpVersion(key);
+        return .updated;
+    }
+
+    /// Remove elements equal to target in place. count > 0 removes from head,
+    /// count < 0 from tail, count == 0 removes all. The key version is bumped
+    /// only when at least one element was removed; an emptied list deletes
+    /// the key. TTL is preserved while elements remain.
+    pub fn listRem(
+        sess: *const StorageSession,
+        key: []const u8,
+        target: []const u8,
+        count: i64,
+    ) ListRemOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const e = db.getEntry(key, sess.now()) orelse return .{ .status = .not_found };
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .{ .status = .wrong_type },
+        };
+        const n = list.items.len;
+        var removed: usize = 0;
+
+        if (count > 0) {
+            const limit: usize = @intCast(count);
+            var write: usize = 0;
+            for (list.items, 0..) |item, read| {
+                if (removed < limit and std.mem.eql(u8, item, target)) {
+                    alloc.free(item);
+                    removed += 1;
+                } else {
+                    if (write != read) list.items[write] = item;
+                    write += 1;
+                }
+            }
+            list.items.len = write;
+        } else if (count == 0) {
+            var write: usize = 0;
+            for (list.items) |item| {
+                if (std.mem.eql(u8, item, target)) {
+                    alloc.free(item);
+                    removed += 1;
+                } else {
+                    list.items[write] = item;
+                    write += 1;
+                }
+            }
+            list.items.len = write;
+        } else {
+            const limit: u64 = @intCast(-@as(i128, count));
+            var cut: usize = n;
+            var seen: u64 = 0;
+            var i: usize = n;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, list.items[i], target)) {
+                    seen += 1;
+                    cut = i;
+                    if (seen >= limit) break;
+                }
+            }
+            var write: usize = 0;
+            for (list.items, 0..) |item, read| {
+                if (read >= cut and std.mem.eql(u8, item, target)) {
+                    alloc.free(item);
+                    removed += 1;
+                } else {
+                    if (write != read) list.items[write] = item;
+                    write += 1;
+                }
+            }
+            list.items.len = write;
+        }
+
+        if (removed == 0) return .{ .status = .unchanged, .removed = 0 };
+        if (list.items.len == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+        } else {
+            db.bumpVersion(key);
+        }
+        return .{ .status = .updated, .removed = removed };
+    }
+
+    /// Trim a list to [start, stop] in place, preserving TTL. Returns .not_found
+    /// for a missing key, .wrong_type for another type, .deleted when the range
+    /// is empty (key removed and version bumped), and .updated otherwise
+    /// (version bumped, matching Redis LTRIM even when the whole list is kept).
+    pub fn listTrim(sess: *const StorageSession, key: []const u8, start: i64, stop: i64) Status {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const e = db.getEntry(key, sess.now()) orelse return .not_found;
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .wrong_type,
+        };
+        const len = list.items.len;
+        const r = util.normalizeRange(start, stop, len);
+        if (r.empty) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            return .deleted;
+        }
+        if (r.start == 0 and r.stop + 1 == len) {
+            db.bumpVersion(key);
+            return .updated;
+        }
+        for (list.items[0..r.start]) |item| alloc.free(item);
+        for (list.items[r.stop + 1 ..]) |item| alloc.free(item);
+        const keep = r.stop - r.start + 1;
+        if (r.start != 0) {
+            std.mem.copyForwards([]u8, list.items[0..keep], list.items[r.start .. r.stop + 1]);
+        }
+        list.items.len = keep;
+        db.bumpVersion(key);
+        return .updated;
+    }
+
+    /// Insert value before/after the first pivot in place, preserving TTL.
+    /// Allocates before mutating so a failed allocation leaves the list intact.
+    pub fn listInsert(
+        sess: *const StorageSession,
+        key: []const u8,
+        before: bool,
+        pivot: []const u8,
+        value: []const u8,
+    ) ApiError!ListInsertOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const e = db.getEntry(key, sess.now()) orelse return .{ .status = .not_found };
+        const list = switch (e.value) {
+            .list => |*l| l,
+            else => return .{ .status = .wrong_type },
+        };
+        var found: ?usize = null;
+        for (list.items, 0..) |item, i| {
+            if (std.mem.eql(u8, item, pivot)) {
+                found = i;
+                break;
+            }
+        }
+        const at = found orelse return .{ .status = .pivot_not_found, .len = list.items.len };
+        const copy = try alloc.dupe(u8, value);
+        errdefer alloc.free(copy);
+        try list.ensureTotalCapacity(alloc, list.items.len + 1);
+        list.insertAssumeCapacity(if (before) at else at + 1, copy);
+        db.bumpVersion(key);
+        return .{ .status = .inserted, .len = list.items.len };
+    }
+
+    /// Atomically move one element between lists in place. Validates both
+    /// types before mutating; allocates response/destination copies before
+    /// changing either key. On .moved or .no_op out_item holds an owned copy
+    /// allocated with alloc that the caller must free. Source TTL is preserved
+    /// while elements remain; an emptied source is deleted. The destination
+    /// keeps its TTL when present and is created without TTL when missing.
+    pub fn listMove(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        src: []const u8,
+        dst: []const u8,
+        from_left: bool,
+        to_left: bool,
+        out_item: *?[]u8,
+    ) ApiError!ListMoveStatus {
+        out_item.* = null;
+        const db = sess.db();
+        const now = sess.now();
+        const same_key = std.mem.eql(u8, src, dst);
+
+        // Purge expired entries and validate source/destination types before
+        // taking any pointer that a later map mutation could invalidate.
+        _ = db.getEntry(dst, now);
+        const src_seen = db.getEntry(src, now) orelse return .not_found;
+        switch (src_seen.value) {
+            .list => |*l| if (l.items.len == 0) return .not_found,
+            else => return .wrong_type,
+        }
+        _ = db.getEntry(dst, now);
+
+        if (same_key) {
+            const se = db.getEntry(src, now) orelse return .not_found;
+            const list = switch (se.value) {
+                .list => |*l| l,
+                else => return .wrong_type,
+            };
+            if (list.items.len == 0) return .not_found;
+            const src_idx: usize = if (from_left) 0 else list.items.len - 1;
+            const copy = try alloc.dupe(u8, list.items[src_idx]);
+            if (from_left == to_left or list.items.len == 1) {
+                out_item.* = copy;
+                return .no_op;
+            }
+            const moved = if (from_left) list.orderedRemove(0) else list.pop().?;
+            if (to_left) {
+                list.insertAssumeCapacity(0, moved);
+            } else {
+                list.appendAssumeCapacity(moved);
+            }
+            db.bumpVersion(src);
+            out_item.* = copy;
+            return .moved;
+        }
+
+        const dst_existed = if (db.getEntry(dst, now)) |de| blk: {
+            switch (de.value) {
+                .list => {},
+                else => return .wrong_type,
+            }
+            break :blk true;
+        } else false;
+
+        const se2 = db.getEntry(src, now) orelse return .not_found;
+        const src_list = switch (se2.value) {
+            .list => |*l| l,
+            else => return .wrong_type,
+        };
+        if (src_list.items.len == 0) return .not_found;
+        const src_idx: usize = if (from_left) 0 else src_list.items.len - 1;
+        const copy = try alloc.dupe(u8, src_list.items[src_idx]);
+        errdefer alloc.free(copy);
+
+        if (dst_existed) {
+            const de = db.getEntry(dst, now) orelse return .not_found;
+            const dst_list = switch (de.value) {
+                .list => |*l| l,
+                else => return .wrong_type,
+            };
+            try dst_list.ensureTotalCapacity(alloc, dst_list.items.len + 1);
+            const moved = if (from_left) src_list.orderedRemove(0) else src_list.pop().?;
+            if (to_left) {
+                dst_list.insertAssumeCapacity(0, moved);
+            } else {
+                dst_list.appendAssumeCapacity(moved);
+            }
+            db.bumpVersion(dst);
+            if (src_list.items.len == 0) {
+                _ = db.remove(src);
+            }
+            db.bumpVersion(src);
+            out_item.* = copy;
+            return .moved;
+        }
+
+        // Destination missing: create it with its own copy before touching the
+        // source so allocation failure leaves both keys intact. putEntry may
+        // rehash the shard, so the source is looked up again afterwards.
+        var new_list: std.ArrayList([]u8) = .empty;
+        var committed = false;
+        errdefer if (!committed) freeListValue(alloc, &new_list);
+        try new_list.ensureTotalCapacity(alloc, 1);
+        const item_copy = try alloc.dupe(u8, src_list.items[src_idx]);
+        new_list.appendAssumeCapacity(item_copy);
+        try db.putEntry(dst, .{ .value = .{ .list = new_list }, .expire_at = null });
+        committed = true;
+
+        const se3 = db.getEntry(src, now) orelse {
+            _ = db.remove(dst);
+            return .not_found;
+        };
+        const src_list3 = switch (se3.value) {
+            .list => |*l| l,
+            else => {
+                _ = db.remove(dst);
+                return .wrong_type;
+            },
+        };
+        if (src_list3.items.len == 0) {
+            _ = db.remove(dst);
+            return .not_found;
+        }
+        const removed = if (from_left) src_list3.orderedRemove(0) else src_list3.pop().?;
+        alloc.free(removed);
+        if (src_list3.items.len == 0) {
+            _ = db.remove(src);
+        }
+        db.bumpVersion(src);
+        db.bumpVersion(dst);
+        out_item.* = copy;
+        return .moved;
+    }
+
+    /// Length of a live set in O(1). out is zeroed for missing keys and wrong
+    /// types.
+    pub fn setLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+        out.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .set => |*s| {
+                out.* = @intCast(s.count());
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// O(1) membership check without snapshotting the set. out is false for
+    /// missing keys and wrong types.
+    pub fn setIsMember(sess: *const StorageSession, key: []const u8, member: []const u8, out: *bool) Status {
+        out.* = false;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .set => |*s| {
+                out.* = s.contains(member);
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Add members to a set in place. All member copies and map capacity are
+    /// reserved before the set is mutated so allocation failure leaves the set
+    /// unchanged. Existing members are ignored; the version is bumped only
+    /// when at least one member was added, and TTL is preserved.
+    pub fn setAdd(
+        sess: *const StorageSession,
+        key: []const u8,
+        members: []const []const u8,
+    ) ApiError!SetAddOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        if (db.getEntry(key, sess.now())) |e| {
+            switch (e.value) {
+                .set => |*s| {
+                    if (members.len == 0) return .{ .status = .unchanged };
+                    var additions = std.StringHashMap(void).init(alloc);
+                    defer additions.deinit();
+                    for (members) |member| {
+                        if (s.contains(member)) continue;
+                        const gop = try additions.getOrPut(member);
+                        if (!gop.found_existing) gop.key_ptr.* = member;
+                    }
+                    const add_count = additions.count();
+                    if (add_count == 0) return .{ .status = .unchanged };
+                    const copies = try alloc.alloc([]u8, add_count);
+                    var filled: usize = 0;
+                    errdefer {
+                        for (copies[0..filled]) |copy| alloc.free(copy);
+                        alloc.free(copies);
+                    }
+                    var it = additions.keyIterator();
+                    while (it.next()) |k| {
+                        copies[filled] = try alloc.dupe(u8, k.*);
+                        filled += 1;
+                    }
+                    const needed: usize = @as(usize, s.count()) + @as(usize, add_count);
+                    try s.ensureTotalCapacity(@intCast(needed));
+                    for (copies) |copy| {
+                        const gop = s.getOrPutAssumeCapacity(copy);
+                        if (gop.found_existing) {
+                            alloc.free(copy);
+                        } else {
+                            gop.key_ptr.* = copy;
+                            gop.value_ptr.* = {};
+                        }
+                    }
+                    alloc.free(copies);
+                    db.bumpVersion(key);
+                    return .{ .status = .updated, .added = @intCast(add_count) };
+                },
+                else => return .{ .status = .wrong_type },
+            }
+        }
+        if (members.len == 0) return .{ .status = .unchanged };
+        var set = std.StringHashMap(void).init(alloc);
+        var committed = false;
+        errdefer if (!committed) {
+            var it = set.iterator();
+            while (it.next()) |kv| alloc.free(kv.key_ptr.*);
+            set.deinit();
+        };
+        var added_count: usize = 0;
+        for (members) |member| {
+            if (try store_mod.setAdd(alloc, &set, member)) added_count += 1;
+        }
+        try db.putEntry(key, .{ .value = .{ .set = set }, .expire_at = null });
+        committed = true;
+        db.bumpVersion(key);
+        return .{ .status = .created, .added = added_count };
+    }
+
+    /// Remove members from a set in place. The key version is bumped only
+    /// when at least one member was removed; removing the last member deletes
+    /// the key. TTL is preserved while members remain.
+    pub fn setRemove(
+        sess: *const StorageSession,
+        key: []const u8,
+        members: []const []const u8,
+    ) SetRemoveOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const e = db.getEntry(key, sess.now()) orelse return .{ .status = .not_found };
+        const set = switch (e.value) {
+            .set => |*s| s,
+            else => return .{ .status = .wrong_type },
+        };
+        var removed: usize = 0;
+        for (members) |member| {
+            if (set.fetchRemove(member)) |kv| {
+                alloc.free(kv.key);
+                removed += 1;
+            }
+        }
+        if (removed == 0) return .{ .status = .unchanged, .removed = 0 };
+        if (set.count() == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            return .{ .status = .deleted, .removed = removed };
+        }
+        db.bumpVersion(key);
+        return .{ .status = .updated, .removed = removed };
+    }
+
+    /// Atomically move a member between sets. Validates types before mutating
+    /// and reserves destination storage first so OOM leaves the source intact.
+    /// Same-key moves report .no_op without bumping. A missing destination is
+    /// created without TTL; an existing destination keeps its TTL.
+    pub fn setMove(
+        sess: *const StorageSession,
+        src: []const u8,
+        dst: []const u8,
+        member: []const u8,
+    ) ApiError!SetMoveStatus {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const now = sess.now();
+        const same_key = std.mem.eql(u8, src, dst);
+
+        {
+            const se = db.getEntry(src, now) orelse return .absent;
+            const set = switch (se.value) {
+                .set => |*s| s,
+                else => return .wrong_type,
+            };
+            if (!set.contains(member)) return .absent;
+        }
+        if (same_key) return .no_op;
+
+        const dst_present = db.getEntry(dst, now) != null;
+        const se = db.getEntry(src, now) orelse return .absent;
+        const src_set = switch (se.value) {
+            .set => |*s| s,
+            else => return .wrong_type,
+        };
+        if (!src_set.contains(member)) return .absent;
+
+        if (dst_present) {
+            const de = db.getEntry(dst, now) orelse return .absent;
+            const dst_set = switch (de.value) {
+                .set => |*s| s,
+                else => return .wrong_type,
+            };
+            var added = false;
+            if (!dst_set.contains(member)) {
+                added = try store_mod.setAdd(alloc, dst_set, member);
+            }
+            if (src_set.fetchRemove(member)) |kv| alloc.free(kv.key);
+            if (added) db.bumpVersion(dst);
+            if (src_set.count() == 0) {
+                _ = db.remove(src);
+            }
+            db.bumpVersion(src);
+            return .moved;
+        }
+
+        var new_set = std.StringHashMap(void).init(alloc);
+        var committed = false;
+        errdefer if (!committed) {
+            var it = new_set.iterator();
+            while (it.next()) |kv| alloc.free(kv.key_ptr.*);
+            new_set.deinit();
+        };
+        _ = try store_mod.setAdd(alloc, &new_set, member);
+        try db.putEntry(dst, .{ .value = .{ .set = new_set }, .expire_at = null });
+        committed = true;
+
+        const se2 = db.getEntry(src, now) orelse {
+            _ = db.remove(dst);
+            return .absent;
+        };
+        const src_set2 = switch (se2.value) {
+            .set => |*s| s,
+            else => {
+                _ = db.remove(dst);
+                return .wrong_type;
+            },
+        };
+        if (src_set2.fetchRemove(member)) |kv| {
+            alloc.free(kv.key);
+        } else {
+            _ = db.remove(dst);
+            return .absent;
+        }
+        if (src_set2.count() == 0) {
+            _ = db.remove(src);
+        }
+        db.bumpVersion(src);
+        db.bumpVersion(dst);
+        return .moved;
+    }
+
+    /// Randomly pop one member (count == null) or up to count members from a
+    /// set in place, copying them into caller-owned out (SetOutput). The seed
+    /// drives a deterministic PRNG; callers pass fresh randomness. count == 0
+    /// leaves the set untouched. Bumps the version and preserves TTL unless the
+    /// pop deletes the key.
+    pub fn setPopRandom(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        count: ?usize,
+        seed: u64,
+        out: *SetOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const db = sess.db();
+        const e = db.getEntry(key, sess.now()) orelse return .not_found;
+        const set = switch (e.value) {
+            .set => |*s| s,
+            else => return .wrong_type,
+        };
+        const expire = e.expire_at;
+        const n: usize = @intCast(set.count());
+        if (count) |requested| {
+            if (requested == 0 or n == 0) {
+                out.* = .{ .members = &.{}, .expire_at_ms = expire };
+                return .found;
+            }
+            const borrowed = try alloc.alloc([]const u8, n);
+            defer alloc.free(borrowed);
+            var it = set.iterator();
+            var i: usize = 0;
+            while (it.next()) |kv| {
+                borrowed[i] = kv.key_ptr.*;
+                i += 1;
+            }
+            shuffleBorrowed(borrowed, seed);
+            const take = @min(requested, n);
+            const chosen = borrowed[0..take];
+            const members = try alloc.alloc([]const u8, take);
+            var filled: usize = 0;
+            errdefer {
+                for (members[0..filled]) |m| alloc.free(m);
+                alloc.free(members);
+            }
+            for (chosen) |m| {
+                members[filled] = try alloc.dupe(u8, m);
+                filled += 1;
+            }
+            if (take == n) {
+                _ = db.remove(key);
+                db.bumpVersion(key);
+                out.* = .{ .members = members, .expire_at_ms = null };
+                return .found;
+            }
+            for (chosen) |m| {
+                if (set.fetchRemove(m)) |kv| alloc.free(kv.key);
+            }
+            db.bumpVersion(key);
+            out.* = .{ .members = members, .expire_at_ms = expire };
+            return .found;
+        }
+        if (n == 0) {
+            out.* = .{ .members = &.{}, .expire_at_ms = expire };
+            return .found;
+        }
+        var state = seed;
+        const target_idx: usize = @intCast(nextRandom(&state) % n);
+        var it = set.iterator();
+        var idx: usize = 0;
+        var picked: ?[]const u8 = null;
+        while (it.next()) |kv| {
+            if (idx == target_idx) {
+                picked = kv.key_ptr.*;
+                break;
+            }
+            idx += 1;
+        }
+        const member = picked orelse return .not_found;
+        const copy = try alloc.dupe(u8, member);
+        errdefer alloc.free(copy);
+        const single = try alloc.alloc([]const u8, 1);
+        errdefer alloc.free(single);
+        single[0] = copy;
+        if (set.fetchRemove(member)) |kv| alloc.free(kv.key);
+        if (set.count() == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            out.* = .{ .members = single, .expire_at_ms = null };
+        } else {
+            db.bumpVersion(key);
+            out.* = .{ .members = single, .expire_at_ms = expire };
+        }
+        return .found;
+    }
+
     /// Clone a hash into caller-owned memory, sorted by field for deterministic
     /// iteration. Slices are allocated with alloc and freed by
     /// HashOutput.deinit. Returns .not_found or .wrong_type with out empty.
@@ -758,6 +1532,85 @@ fn hashApplyFields(
         result.added += 1;
     }
     return result;
+}
+
+/// Resolve a Redis-style signed list index against len using wide arithmetic
+/// so negative extremes never overflow.
+fn resolveListIndex(index: i64, len: usize) ?usize {
+    const n: i128 = @intCast(len);
+    const i: i128 = index;
+    const resolved: i128 = if (i < 0) n + i else i;
+    if (resolved < 0 or resolved >= n) return null;
+    return @intCast(resolved);
+}
+
+fn freeListValue(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void {
+    for (list.items) |item| alloc.free(item);
+    list.deinit(alloc);
+}
+
+/// Copy and insert items without leaving partial state on allocation failure:
+/// every element copy and the final capacity are reserved before the list is
+/// touched, then the commit uses infallible insertion.
+fn pushListItems(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList([]u8),
+    items: []const []const u8,
+    left: bool,
+) ApiError!void {
+    if (items.len == 0) return;
+    const copies = try alloc.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copies[0..filled]) |copy| alloc.free(copy);
+        alloc.free(copies);
+    }
+    for (items) |item| {
+        copies[filled] = try alloc.dupe(u8, item);
+        filled += 1;
+    }
+    const new_len = std.math.add(usize, list.items.len, items.len) catch return error.OutOfMemory;
+    try list.ensureTotalCapacity(alloc, new_len);
+    if (left) {
+        // LPUSH a b c produces c b a: reverse the batch so a single
+        // insert-slice at index 0 yields the same order as sequential pushes.
+        var i: usize = 0;
+        var j: usize = copies.len - 1;
+        while (i < j) {
+            const tmp = copies[i];
+            copies[i] = copies[j];
+            copies[j] = tmp;
+            i += 1;
+            j -= 1;
+        }
+        list.insertSliceAssumeCapacity(0, copies);
+    } else {
+        list.appendSliceAssumeCapacity(copies);
+    }
+    alloc.free(copies);
+}
+
+/// Deterministic SplitMix64 step used for SPOP selection. The caller seeds it
+/// from the server's Io random source; distribution quality only needs to be
+/// uniform for member selection, not cryptographic.
+fn nextRandom(state: *u64) u64 {
+    state.* +%= 0x9e3779b97f4a7c15;
+    var z = state.*;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn shuffleBorrowed(items: [][]const u8, seed: u64) void {
+    if (items.len < 2) return;
+    var state = seed;
+    var i: usize = items.len - 1;
+    while (i > 0) : (i -= 1) {
+        const j: usize = @intCast(nextRandom(&state) % (i + 1));
+        const tmp = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+    }
 }
 
 fn lessKey(_: void, a: []const u8, b: []const u8) bool {

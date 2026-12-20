@@ -179,6 +179,141 @@ pub const SetUpsert = struct {
     overwrite: bool = false,
 };
 
+/// Outcome status of an incremental list push (LPUSH/RPUSH/LPUSHX/RPUSHX).
+pub const ListPushStatus = enum {
+    /// A new list key was created.
+    created,
+    /// An existing list was extended.
+    updated,
+    /// An empty push request changed nothing.
+    unchanged,
+    /// The key did not exist and the push was conditional (LPUSHX/RPUSHX).
+    missing,
+    /// The key exists with a non-list type; nothing was written.
+    wrong_type,
+};
+
+/// Incremental list push outcome. len is the list length after the call.
+pub const ListPushOutcome = struct {
+    status: ListPushStatus = .missing,
+    len: usize = 0,
+};
+
+/// Outcome status of an indexed list write (LSET).
+pub const ListSetStatus = enum {
+    /// The element was replaced; the key version is bumped (matching Redis
+    /// LSET, even when the new value equals the old one).
+    updated,
+    /// The key does not exist.
+    not_found,
+    /// The index is outside the list bounds.
+    out_of_range,
+    /// The key exists with a non-list type.
+    wrong_type,
+};
+
+/// Outcome status of an incremental list removal (LREM).
+pub const ListRemStatus = enum {
+    /// One or more matching elements were removed.
+    updated,
+    /// No element matched and the list was untouched.
+    unchanged,
+    /// The key does not exist.
+    not_found,
+    /// The key exists with a non-list type.
+    wrong_type,
+};
+
+/// Incremental list removal outcome. removed counts elements deleted.
+pub const ListRemOutcome = struct {
+    status: ListRemStatus = .unchanged,
+    removed: usize = 0,
+};
+
+/// Outcome status of an anchored list insertion (LINSERT).
+pub const ListInsertStatus = enum {
+    /// The value was inserted; len is the new list length.
+    inserted,
+    /// The list exists but the pivot was not found.
+    pivot_not_found,
+    /// The key does not exist.
+    not_found,
+    /// The key exists with a non-list type.
+    wrong_type,
+};
+
+/// Incremental list insertion outcome.
+pub const ListInsertOutcome = struct {
+    status: ListInsertStatus = .not_found,
+    len: usize = 0,
+};
+
+/// Outcome status of an atomic list move (LMOVE/RPOPLPUSH). On .moved and
+/// .no_op the caller receives an owned copy of the moved element.
+pub const ListMoveStatus = enum {
+    /// The element was popped from the source and pushed to the destination.
+    moved,
+    /// Source and destination are the same key and the move leaves the list
+    /// unchanged (same side, or a single-element list).
+    no_op,
+    /// The source key does not exist.
+    not_found,
+    /// The source or destination exists with a non-list type.
+    wrong_type,
+};
+
+/// Outcome status of an incremental set add (SADD).
+pub const SetAddStatus = enum {
+    /// A new set key was created.
+    created,
+    /// New members were added to an existing set.
+    updated,
+    /// Every member already existed; nothing was written.
+    unchanged,
+    /// The key exists with a non-set type; nothing was written.
+    wrong_type,
+};
+
+/// Incremental set add outcome. added counts members that did not exist.
+pub const SetAddOutcome = struct {
+    status: SetAddStatus = .unchanged,
+    added: usize = 0,
+};
+
+/// Outcome status of an incremental set removal (SREM).
+pub const SetRemoveStatus = enum {
+    /// Every member was removed and the empty set key was deleted.
+    deleted,
+    /// Some members were removed; the set still holds entries.
+    updated,
+    /// No requested member existed; the set was left untouched.
+    unchanged,
+    /// The key does not exist.
+    not_found,
+    /// The key exists with a non-set type.
+    wrong_type,
+};
+
+/// Incremental set removal outcome. removed counts distinct members deleted.
+pub const SetRemoveOutcome = struct {
+    status: SetRemoveStatus = .unchanged,
+    removed: usize = 0,
+};
+
+/// Outcome status of an atomic set move (SMOVE).
+pub const SetMoveStatus = enum {
+    /// The member was removed from the source (and added to the destination
+    /// when absent there).
+    moved,
+    /// Source and destination are the same key; the member exists and nothing
+    /// was modified.
+    no_op,
+    /// The source key or member does not exist.
+    absent,
+    /// The source or destination exists with a non-set type.
+    wrong_type,
+};
+
 /// One field/value pair of a hash, used both in owned snapshots returned by
 /// readHash and as input to upsertHash.
 pub const HashEntry = struct {

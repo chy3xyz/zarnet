@@ -27,8 +27,21 @@ pub const ZSetOutput = api_types.ZSetOutput;
 pub const ZSetUpsert = api_types.ZSetUpsert;
 pub const ListOutput = api_types.ListOutput;
 pub const ListUpsert = api_types.ListUpsert;
+pub const ListPushStatus = api_types.ListPushStatus;
+pub const ListPushOutcome = api_types.ListPushOutcome;
+pub const ListSetStatus = api_types.ListSetStatus;
+pub const ListRemStatus = api_types.ListRemStatus;
+pub const ListRemOutcome = api_types.ListRemOutcome;
+pub const ListInsertStatus = api_types.ListInsertStatus;
+pub const ListInsertOutcome = api_types.ListInsertOutcome;
+pub const ListMoveStatus = api_types.ListMoveStatus;
 pub const SetOutput = api_types.SetOutput;
 pub const SetUpsert = api_types.SetUpsert;
+pub const SetAddStatus = api_types.SetAddStatus;
+pub const SetAddOutcome = api_types.SetAddOutcome;
+pub const SetRemoveStatus = api_types.SetRemoveStatus;
+pub const SetRemoveOutcome = api_types.SetRemoveOutcome;
+pub const SetMoveStatus = api_types.SetMoveStatus;
 pub const HashEntry = api_types.HashEntry;
 pub const HashOutput = api_types.HashOutput;
 pub const HashUpsert = api_types.HashUpsert;
@@ -185,6 +198,94 @@ pub fn GarnetApi(comptime Backend: type) type {
             return Backend.upsertList(sess, key, input);
         }
 
+        /// List length in O(1). out is zeroed for missing keys and wrong types.
+        pub fn listLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+            return Backend.listLen(sess, key, out);
+        }
+
+        /// Borrow one list element by signed index. On .found out.* is null
+        /// when out of range; otherwise it borrows storage valid only while the
+        /// caller holds the key shard lock without mutating the list.
+        pub fn listIndex(sess: *const StorageSession, key: []const u8, index: i64, out: *?[]const u8) Status {
+            return Backend.listIndex(sess, key, index, out);
+        }
+
+        /// Push items onto a list in place (LPUSH/RPUSH/LPUSHX/RPUSHX).
+        /// Preserves TTL, bumps the version on non-empty writes, and creates a
+        /// new list without TTL unless only_existing is set.
+        pub fn listPush(
+            sess: *const StorageSession,
+            key: []const u8,
+            items: []const []const u8,
+            left: bool,
+            only_existing: bool,
+        ) ApiError!ListPushOutcome {
+            return Backend.listPush(sess, key, items, left, only_existing);
+        }
+
+        /// Pop one or count elements in place into caller-owned ListOutput.
+        pub fn listPop(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            left: bool,
+            count: ?usize,
+            out: *ListOutput,
+        ) ApiError!Status {
+            return Backend.listPop(sess, alloc, key, left, count, out);
+        }
+
+        /// Replace a list element by signed index in place, preserving TTL and
+        /// bumping the version on success.
+        pub fn listSet(
+            sess: *const StorageSession,
+            key: []const u8,
+            index: i64,
+            value: []const u8,
+        ) ApiError!ListSetStatus {
+            return Backend.listSet(sess, key, index, value);
+        }
+
+        /// Remove matching elements in place (LREM semantics).
+        pub fn listRem(
+            sess: *const StorageSession,
+            key: []const u8,
+            target: []const u8,
+            count: i64,
+        ) ListRemOutcome {
+            return Backend.listRem(sess, key, target, count);
+        }
+
+        /// Trim a list in place (LTRIM semantics).
+        pub fn listTrim(sess: *const StorageSession, key: []const u8, start: i64, stop: i64) Status {
+            return Backend.listTrim(sess, key, start, stop);
+        }
+
+        /// Insert value before/after the first pivot in place.
+        pub fn listInsert(
+            sess: *const StorageSession,
+            key: []const u8,
+            before: bool,
+            pivot: []const u8,
+            value: []const u8,
+        ) ApiError!ListInsertOutcome {
+            return Backend.listInsert(sess, key, before, pivot, value);
+        }
+
+        /// Atomically move one element between lists in place. On .moved or
+        /// .no_op out_item holds an owned copy the caller must free with alloc.
+        pub fn listMove(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            src: []const u8,
+            dst: []const u8,
+            from_left: bool,
+            to_left: bool,
+            out_item: *?[]u8,
+        ) ApiError!ListMoveStatus {
+            return Backend.listMove(sess, alloc, src, dst, from_left, to_left, out_item);
+        }
+
         /// Snapshot a live set, members sorted for deterministic iteration.
         /// Members are cloned with alloc and owned by the caller through
         /// SetOutput.deinit. Returns .not_found or .wrong_type without
@@ -207,6 +308,58 @@ pub fn GarnetApi(comptime Backend: type) type {
             input: SetUpsert,
         ) ApiError!Status {
             return Backend.upsertSet(sess, key, input);
+        }
+
+        /// Set cardinality in O(1). out is zeroed for missing keys and wrong
+        /// types.
+        pub fn setLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+            return Backend.setLen(sess, key, out);
+        }
+
+        /// O(1) membership check without snapshotting the set.
+        pub fn setIsMember(sess: *const StorageSession, key: []const u8, member: []const u8, out: *bool) Status {
+            return Backend.setIsMember(sess, key, member, out);
+        }
+
+        /// Add members to a set in place (SADD semantics).
+        pub fn setAdd(
+            sess: *const StorageSession,
+            key: []const u8,
+            members: []const []const u8,
+        ) ApiError!SetAddOutcome {
+            return Backend.setAdd(sess, key, members);
+        }
+
+        /// Remove members from a set in place (SREM semantics).
+        pub fn setRemove(
+            sess: *const StorageSession,
+            key: []const u8,
+            members: []const []const u8,
+        ) SetRemoveOutcome {
+            return Backend.setRemove(sess, key, members);
+        }
+
+        /// Atomically move a member between sets (SMOVE semantics).
+        pub fn setMove(
+            sess: *const StorageSession,
+            src: []const u8,
+            dst: []const u8,
+            member: []const u8,
+        ) ApiError!SetMoveStatus {
+            return Backend.setMove(sess, src, dst, member);
+        }
+
+        /// Randomly pop one or count members from a set in place into
+        /// caller-owned SetOutput. The seed drives deterministic selection.
+        pub fn setPopRandom(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            count: ?usize,
+            seed: u64,
+            out: *SetOutput,
+        ) ApiError!Status {
+            return Backend.setPopRandom(sess, alloc, key, count, seed, out);
         }
 
         /// Snapshot a live hash, fields sorted lexicographically for
@@ -1068,4 +1221,286 @@ test "garnet api incremental hash writes preserve ttl and versions" {
     try std.testing.expectEqual(@as(usize, 3), rest.removed);
     try std.testing.expect(!Default.exists(&sess, "ih:key"));
     try std.testing.expectEqual(HashDeleteStatus.not_found, Default.hashDeleteFields(&sess, "ih:key", &.{"b"}).status);
+}
+
+test "garnet api incremental list writes preserve ttl and versions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "il:l", "il:rem", "il:trim", "il:src", "il:dst", "il:str" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var len: usize = 0;
+    var value: ?[]const u8 = null;
+    var item: ?[]u8 = null;
+
+    // Missing key lookups.
+    try std.testing.expectEqual(Status.not_found, Default.listLen(&sess, "il:l", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.listIndex(&sess, "il:l", 0, &value));
+    try std.testing.expectEqual(@as(?[]const u8, null), value);
+    const missing_x = try Default.listPush(&sess, "il:l", &.{"x"}, true, true);
+    try std.testing.expectEqual(ListPushStatus.missing, missing_x.status);
+    try std.testing.expect(!Default.exists(&sess, "il:l"));
+
+    // LPUSH argument order: LPUSH l a b c => c b a.
+    const v0 = Default.watchVersion(&sess, "il:l");
+    const created = try Default.listPush(&sess, "il:l", &.{ "a", "b", "c" }, true, false);
+    try std.testing.expectEqual(ListPushStatus.created, created.status);
+    try std.testing.expectEqual(@as(usize, 3), created.len);
+    try std.testing.expect(Default.watchVersion(&sess, "il:l") != v0);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", 0, &value));
+    try std.testing.expectEqualStrings("c", value.?);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", -1, &value));
+    try std.testing.expectEqualStrings("a", value.?);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", 10, &value));
+    try std.testing.expectEqual(@as(?[]const u8, null), value);
+
+    // Existing TTL survives pushes and indexed/anchored writes.
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "il:l", 5000));
+    const updated = try Default.listPush(&sess, "il:l", &.{ "d", "e" }, false, false);
+    try std.testing.expectEqual(ListPushStatus.updated, updated.status);
+    try std.testing.expectEqual(@as(usize, 5), updated.len);
+    var info: KeyInfo = .{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "il:l", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+
+    // LSET bumps the version even when writing the same value (Redis LSET).
+    const v_lset = Default.watchVersion(&sess, "il:l");
+    try std.testing.expectEqual(ListSetStatus.updated, try Default.listSet(&sess, "il:l", 1, "b"));
+    try std.testing.expect(Default.watchVersion(&sess, "il:l") != v_lset);
+    try std.testing.expectEqual(ListSetStatus.out_of_range, try Default.listSet(&sess, "il:l", 99, "x"));
+    try std.testing.expectEqual(ListSetStatus.not_found, try Default.listSet(&sess, "il:missing", 0, "x"));
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", 1, &value));
+    try std.testing.expectEqualStrings("b", value.?);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", -1, &value));
+    try std.testing.expectEqualStrings("e", value.?);
+
+    // LINSERT before/after the first pivot; missing pivot leaves version alone.
+    const inserted = try Default.listInsert(&sess, "il:l", true, "b", "X");
+    try std.testing.expectEqual(ListInsertStatus.inserted, inserted.status);
+    try std.testing.expectEqual(@as(usize, 6), inserted.len);
+    try std.testing.expectEqual(ListInsertStatus.pivot_not_found, (try Default.listInsert(&sess, "il:l", false, "zzz", "Q")).status);
+    try std.testing.expectEqual(ListInsertStatus.not_found, (try Default.listInsert(&sess, "il:missing", false, "a", "Q")).status);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:l", 1, &value));
+    try std.testing.expectEqualStrings("X", value.?);
+
+    // LREM: count 0 removes all matches; no match does not bump.
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "il:rem", .{ .items = &.{ "a", "b", "a", "c", "a" } }));
+    const v_rem = Default.watchVersion(&sess, "il:rem");
+    const none = Default.listRem(&sess, "il:rem", "zzz", 0);
+    try std.testing.expectEqual(ListRemStatus.unchanged, none.status);
+    try std.testing.expectEqual(v_rem, Default.watchVersion(&sess, "il:rem"));
+    const all_a = Default.listRem(&sess, "il:rem", "a", 0);
+    try std.testing.expectEqual(ListRemStatus.updated, all_a.status);
+    try std.testing.expectEqual(@as(usize, 3), all_a.removed);
+    try std.testing.expect(Default.watchVersion(&sess, "il:rem") != v_rem);
+    try std.testing.expectEqual(Status.found, Default.listLen(&sess, "il:rem", &len));
+    try std.testing.expectEqual(@as(usize, 2), len);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:rem", 0, &value));
+    try std.testing.expectEqualStrings("b", value.?);
+    try std.testing.expectEqual(ListRemStatus.not_found, Default.listRem(&sess, "il:missing", "a", 0).status);
+
+    // LTRIM trims in place; full range still bumps; empty range deletes key.
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "il:trim", .{ .items = &.{ "a", "b", "c", "d" } }));
+    try std.testing.expectEqual(Status.updated, Default.listTrim(&sess, "il:trim", 1, -2));
+    try std.testing.expectEqual(Status.found, Default.listLen(&sess, "il:trim", &len));
+    try std.testing.expectEqual(@as(usize, 2), len);
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:trim", 0, &value));
+    try std.testing.expectEqualStrings("b", value.?);
+    const v_trim = Default.watchVersion(&sess, "il:trim");
+    try std.testing.expectEqual(Status.updated, Default.listTrim(&sess, "il:trim", 0, -1));
+    try std.testing.expect(Default.watchVersion(&sess, "il:trim") != v_trim);
+    try std.testing.expectEqual(Status.deleted, Default.listTrim(&sess, "il:trim", 5, 10));
+    try std.testing.expect(!Default.exists(&sess, "il:trim"));
+    try std.testing.expectEqual(Status.not_found, Default.listTrim(&sess, "il:trim", 0, 1));
+
+    // LPOP/RPOP copy out in pop order and delete an emptied key.
+    try std.testing.expectEqual(Status.updated, try Default.upsertList(&sess, "il:l", .{ .items = &.{ "x", "y", "z" } }));
+    const v_pop = Default.watchVersion(&sess, "il:l");
+    var lout = ListOutput{};
+    try std.testing.expectEqual(Status.found, try Default.listPop(&sess, alloc, "il:l", true, 0, &lout));
+    try std.testing.expectEqual(@as(usize, 0), lout.items.len);
+    lout.deinit(alloc);
+    try std.testing.expectEqual(v_pop, Default.watchVersion(&sess, "il:l"));
+    try std.testing.expectEqual(Status.found, try Default.listPop(&sess, alloc, "il:l", true, 2, &lout));
+    try std.testing.expectEqual(@as(usize, 2), lout.items.len);
+    try std.testing.expectEqualStrings("x", lout.items[0]);
+    try std.testing.expectEqualStrings("y", lout.items[1]);
+    lout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.listPop(&sess, alloc, "il:l", false, null, &lout));
+    try std.testing.expectEqual(@as(usize, 1), lout.items.len);
+    try std.testing.expectEqualStrings("z", lout.items[0]);
+    lout.deinit(alloc);
+    try std.testing.expect(!Default.exists(&sess, "il:l"));
+    try std.testing.expectEqual(Status.not_found, try Default.listPop(&sess, alloc, "il:l", true, null, &lout));
+
+    // LMOVE cross-key and same-key rotation plus no-op detection.
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "il:src", .{ .items = &.{ "1", "2", "3" } }));
+    try std.testing.expectEqual(Status.created, try Default.upsertList(&sess, "il:dst", .{ .items = &.{ "x", "y" } }));
+    try std.testing.expectEqual(ListMoveStatus.moved, try Default.listMove(&sess, alloc, "il:src", "il:dst", false, true, &item));
+    try std.testing.expectEqualStrings("3", item.?);
+    alloc.free(item.?);
+    item = null;
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:dst", 0, &value));
+    try std.testing.expectEqualStrings("3", value.?);
+    const v_noop = Default.watchVersion(&sess, "il:src");
+    try std.testing.expectEqual(ListMoveStatus.no_op, try Default.listMove(&sess, alloc, "il:src", "il:src", true, true, &item));
+    try std.testing.expectEqualStrings("1", item.?);
+    alloc.free(item.?);
+    item = null;
+    try std.testing.expectEqual(v_noop, Default.watchVersion(&sess, "il:src"));
+    try std.testing.expectEqual(ListMoveStatus.moved, try Default.listMove(&sess, alloc, "il:src", "il:src", true, false, &item));
+    try std.testing.expectEqualStrings("1", item.?);
+    alloc.free(item.?);
+    item = null;
+    // Move into a missing destination creates it with no TTL.
+    try std.testing.expectEqual(Status.deleted, try Default.upsertList(&sess, "il:dst", .{ .items = &.{} }));
+    try std.testing.expectEqual(ListMoveStatus.moved, try Default.listMove(&sess, alloc, "il:src", "il:dst", true, false, &item));
+    try std.testing.expectEqualStrings("2", item.?);
+    alloc.free(item.?);
+    item = null;
+    try std.testing.expectEqual(Status.found, Default.listIndex(&sess, "il:dst", 0, &value));
+    try std.testing.expectEqualStrings("2", value.?);
+    try std.testing.expectEqual(ListMoveStatus.not_found, try Default.listMove(&sess, alloc, "il:missing", "il:dst", true, true, &item));
+
+    // Wrong types refuse every incremental list operation.
+    _ = try Default.upsertString(&sess, "il:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.listLen(&sess, "il:str", &len));
+    try std.testing.expectEqual(Status.wrong_type, Default.listIndex(&sess, "il:str", 0, &value));
+    try std.testing.expectEqual(ListPushStatus.wrong_type, (try Default.listPush(&sess, "il:str", &.{"a"}, false, false)).status);
+    try std.testing.expectEqual(ListSetStatus.wrong_type, try Default.listSet(&sess, "il:str", 0, "a"));
+    try std.testing.expectEqual(ListRemStatus.wrong_type, Default.listRem(&sess, "il:str", "a", 0).status);
+    try std.testing.expectEqual(Status.wrong_type, Default.listTrim(&sess, "il:str", 0, -1));
+    try std.testing.expectEqual(ListInsertStatus.wrong_type, (try Default.listInsert(&sess, "il:str", true, "a", "b")).status);
+    try std.testing.expectEqual(ListMoveStatus.wrong_type, try Default.listMove(&sess, alloc, "il:src", "il:str", true, true, &item));
+    var pops = ListOutput{};
+    try std.testing.expectEqual(Status.wrong_type, try Default.listPop(&sess, alloc, "il:str", true, null, &pops));
+}
+
+test "garnet api incremental set writes preserve ttl and versions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "is:s", "is:m1", "is:m2", "is:p", "is:str" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+
+    var sess = StorageSession.init(&st, 0, 1000);
+    var len: usize = 0;
+    var member: bool = false;
+
+    // Missing key lookups.
+    try std.testing.expectEqual(Status.not_found, Default.setLen(&sess, "is:s", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.setIsMember(&sess, "is:s", "a", &member));
+    try std.testing.expect(!member);
+
+    // SADD dedupes within a call and counts distinct additions.
+    const v0 = Default.watchVersion(&sess, "is:s");
+    const created = try Default.setAdd(&sess, "is:s", &.{ "a", "b", "a", "c" });
+    try std.testing.expectEqual(SetAddStatus.created, created.status);
+    try std.testing.expectEqual(@as(usize, 3), created.added);
+    try std.testing.expect(Default.watchVersion(&sess, "is:s") != v0);
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:s", "a", &member));
+    try std.testing.expect(member);
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:s", "z", &member));
+    try std.testing.expect(!member);
+
+    // Re-adding existing members is a no-op; new members bump and keep TTL.
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "is:s", 5000));
+    const v_ttl = Default.watchVersion(&sess, "is:s");
+    const same = try Default.setAdd(&sess, "is:s", &.{ "a", "b" });
+    try std.testing.expectEqual(SetAddStatus.unchanged, same.status);
+    try std.testing.expectEqual(@as(usize, 0), same.added);
+    try std.testing.expectEqual(v_ttl, Default.watchVersion(&sess, "is:s"));
+    const added = try Default.setAdd(&sess, "is:s", &.{ "a", "d", "d" });
+    try std.testing.expectEqual(SetAddStatus.updated, added.status);
+    try std.testing.expectEqual(@as(usize, 1), added.added);
+    try std.testing.expect(Default.watchVersion(&sess, "is:s") != v_ttl);
+    var info: KeyInfo = .{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "is:s", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+    try std.testing.expectEqual(Status.found, Default.setLen(&sess, "is:s", &len));
+    try std.testing.expectEqual(@as(usize, 4), len);
+
+    // SREM bumps only when a member was removed; deleting the last removes key.
+    const v2 = Default.watchVersion(&sess, "is:s");
+    const none = Default.setRemove(&sess, "is:s", &.{ "zzz", "a" });
+    try std.testing.expectEqual(SetRemoveStatus.updated, none.status);
+    try std.testing.expectEqual(@as(usize, 1), none.removed);
+    try std.testing.expect(Default.watchVersion(&sess, "is:s") != v2);
+    const v2b = Default.watchVersion(&sess, "is:s");
+    const unchanged = Default.setRemove(&sess, "is:s", &.{"a"});
+    try std.testing.expectEqual(SetRemoveStatus.unchanged, unchanged.status);
+    try std.testing.expectEqual(v2b, Default.watchVersion(&sess, "is:s"));
+    try std.testing.expectEqual(SetRemoveStatus.not_found, Default.setRemove(&sess, "is:missing", &.{"a"}).status);
+
+    // SMOVE moves between sets, validates destination type first, and deletes
+    // an emptied source.
+    const m1_created = try Default.setAdd(&sess, "is:m1", &.{ "a", "b" });
+    try std.testing.expectEqual(SetAddStatus.created, m1_created.status);
+    const m2_created = try Default.setAdd(&sess, "is:m2", &.{"c"});
+    try std.testing.expectEqual(SetAddStatus.created, m2_created.status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "is:m2", 7000));
+    try std.testing.expectEqual(SetMoveStatus.no_op, try Default.setMove(&sess, "is:m1", "is:m1", "a"));
+    try std.testing.expectEqual(SetMoveStatus.absent, try Default.setMove(&sess, "is:m1", "is:m2", "zzz"));
+    try std.testing.expectEqual(SetMoveStatus.moved, try Default.setMove(&sess, "is:m1", "is:m2", "a"));
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:m2", "a", &member));
+    try std.testing.expect(member);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "is:m2", &info));
+    try std.testing.expectEqual(@as(?i64, 7000), info.expire_at_ms);
+    try std.testing.expectEqual(SetMoveStatus.moved, try Default.setMove(&sess, "is:m1", "is:m2", "b"));
+    try std.testing.expect(!Default.exists(&sess, "is:m1"));
+    // Moving to a missing destination creates it with no TTL.
+    try std.testing.expectEqual(SetMoveStatus.moved, try Default.setMove(&sess, "is:m2", "is:m1", "c"));
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:m1", "c", &member));
+    try std.testing.expect(member);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "is:m1", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+
+    // SPOP selects randomly without snapshotting, respects count, and deletes
+    // the key when all members are popped.
+    const pop_created = try Default.setAdd(&sess, "is:p", &.{ "x", "y", "z" });
+    try std.testing.expectEqual(SetAddStatus.created, pop_created.status);
+    var sout = SetOutput{};
+    const v_pop = Default.watchVersion(&sess, "is:p");
+    try std.testing.expectEqual(Status.found, try Default.setPopRandom(&sess, alloc, "is:p", 0, 42, &sout));
+    try std.testing.expectEqual(@as(usize, 0), sout.members.len);
+    sout.deinit(alloc);
+    try std.testing.expectEqual(v_pop, Default.watchVersion(&sess, "is:p"));
+    try std.testing.expectEqual(Status.found, try Default.setPopRandom(&sess, alloc, "is:p", null, 42, &sout));
+    try std.testing.expectEqual(@as(usize, 1), sout.members.len);
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:p", sout.members[0], &member));
+    try std.testing.expect(!member);
+    sout.deinit(alloc);
+    try std.testing.expectEqual(Status.found, Default.setLen(&sess, "is:p", &len));
+    try std.testing.expectEqual(@as(usize, 2), len);
+    try std.testing.expectEqual(Status.found, try Default.setPopRandom(&sess, alloc, "is:p", 5, 99, &sout));
+    try std.testing.expectEqual(@as(usize, 2), sout.members.len);
+    sout.deinit(alloc);
+    try std.testing.expect(!Default.exists(&sess, "is:p"));
+    try std.testing.expectEqual(Status.not_found, try Default.setPopRandom(&sess, alloc, "is:p", null, 1, &sout));
+
+    // Wrong types refuse incremental set operations without mutation.
+    _ = try Default.upsertString(&sess, "is:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.setLen(&sess, "is:str", &len));
+    try std.testing.expectEqual(Status.wrong_type, Default.setIsMember(&sess, "is:str", "a", &member));
+    try std.testing.expectEqual(SetAddStatus.wrong_type, (try Default.setAdd(&sess, "is:str", &.{"a"})).status);
+    try std.testing.expectEqual(SetRemoveStatus.wrong_type, Default.setRemove(&sess, "is:str", &.{"a"}).status);
+    try std.testing.expectEqual(SetMoveStatus.wrong_type, try Default.setMove(&sess, "is:m1", "is:str", "c"));
+    try std.testing.expectEqual(SetMoveStatus.wrong_type, try Default.setMove(&sess, "is:str", "is:m1", "a"));
+    try std.testing.expectEqual(Status.wrong_type, try Default.setPopRandom(&sess, alloc, "is:str", null, 1, &sout));
+    try std.testing.expectEqual(Status.found, Default.setIsMember(&sess, "is:m1", "c", &member));
+    try std.testing.expect(member);
 }

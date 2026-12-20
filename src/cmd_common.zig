@@ -23,8 +23,21 @@ pub const ZSetOutput = garnet_api.ZSetOutput;
 pub const ZSetUpsert = garnet_api.ZSetUpsert;
 pub const ListOutput = garnet_api.ListOutput;
 pub const ListUpsert = garnet_api.ListUpsert;
+pub const ListPushStatus = garnet_api.ListPushStatus;
+pub const ListPushOutcome = garnet_api.ListPushOutcome;
+pub const ListSetStatus = garnet_api.ListSetStatus;
+pub const ListRemStatus = garnet_api.ListRemStatus;
+pub const ListRemOutcome = garnet_api.ListRemOutcome;
+pub const ListInsertStatus = garnet_api.ListInsertStatus;
+pub const ListInsertOutcome = garnet_api.ListInsertOutcome;
+pub const ListMoveStatus = garnet_api.ListMoveStatus;
 pub const SetOutput = garnet_api.SetOutput;
 pub const SetUpsert = garnet_api.SetUpsert;
+pub const SetAddStatus = garnet_api.SetAddStatus;
+pub const SetAddOutcome = garnet_api.SetAddOutcome;
+pub const SetRemoveStatus = garnet_api.SetRemoveStatus;
+pub const SetRemoveOutcome = garnet_api.SetRemoveOutcome;
+pub const SetMoveStatus = garnet_api.SetMoveStatus;
 pub const HashEntry = garnet_api.HashEntry;
 pub const HashOutput = garnet_api.HashOutput;
 pub const HashUpsert = garnet_api.HashUpsert;
@@ -135,10 +148,15 @@ pub fn isFinite(f: f64) bool {
 
 pub fn randomBelow(srv: *Server, n: usize) usize {
     if (n <= 1) return 0;
+    return @intCast(randomSeed(srv) % n);
+}
+
+/// Fresh 64-bit random seed from the Io random source for backend-local
+/// selection (for example SPOP member shuffling).
+pub fn randomSeed(srv: *Server) u64 {
     var buf: [8]u8 = undefined;
     std.Io.random(srv.io, &buf);
-    const v = std.mem.readInt(u64, &buf, .big);
-    return @intCast(v % n);
+    return std.mem.readInt(u64, &buf, .big);
 }
 
 /// Shuffle a slice in place using the Io random source.
