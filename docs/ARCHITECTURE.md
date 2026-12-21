@@ -2,7 +2,7 @@
 
 # Zarnet Architecture
 
-This document describes Zarnet 0.1.0: module boundaries, data ownership, concurrency model, protocol handling, persistence, and testing strategy. For the full Garnet-alignment plan, gap matrix, and phased roadmap, see [ALIGNED_ARCHITECTURE.md](ALIGNED_ARCHITECTURE.md).
+This document describes Zarnet 0.1.0: module boundaries, data ownership, concurrency model, protocol handling, persistence, and testing strategy. It mirrors the sections of [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md), with a more compact prose style in English. For the full Garnet-alignment plan, gap matrix, and phased roadmap, see [ALIGNED_ARCHITECTURE.md](ALIGNED_ARCHITECTURE.md).
 
 ## M1 status at a glance
 

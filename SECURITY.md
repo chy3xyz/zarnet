@@ -10,7 +10,7 @@ Zarnet is pre-1.0 software. Security fixes target the latest `main` branch; ther
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Please report privately using GitHub's Security tab → **Report a vulnerability** (private vulnerability reporting) on [chy3xyz/zarnet](https://github.com/chy3xyz/zarnet/security). If private reporting is unavailable, contact the maintainer [@chy3xyz](https://github.com/chy3xyz) through GitHub to establish a private channel before sharing exploit details.
+Please report privately through GitHub: open the repository Security tab on [chy3xyz/zarnet](https://github.com/chy3xyz/zarnet/security) and use **Report a vulnerability** if private vulnerability reporting is available. If that option is not shown, contact the maintainer [@chy3xyz](https://github.com/chy3xyz) through GitHub to establish a private channel before sharing exploit details.
 
 Please include:
 

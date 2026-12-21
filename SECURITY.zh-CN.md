@@ -10,7 +10,7 @@ Zarnet 处于 1.0 之前阶段。安全修复面向最新 `main` 分支，不承
 
 **请不要为安全漏洞公开提交 GitHub issue。**
 
-请通过 GitHub 仓库 [chy3xyz/zarnet](https://github.com/chy3xyz/zarnet/security) 的 Security 标签页 → **Report a vulnerability**（私下漏洞报告）提交。若私下报告入口不可用，请先通过 GitHub 联系维护者 [@chy3xyz](https://github.com/chy3xyz) 建立私下渠道，再提供利用细节。
+请通过 GitHub 私下报告：打开仓库 [chy3xyz/zarnet](https://github.com/chy3xyz/zarnet/security) 的 Security 标签页；若界面提供 **Report a vulnerability**（私下漏洞报告）入口，请直接提交。若未显示该入口，请先通过 GitHub 联系维护者 [@chy3xyz](https://github.com/chy3xyz) 建立私下渠道，再提供利用细节。
 
 请尽量包含：
 
