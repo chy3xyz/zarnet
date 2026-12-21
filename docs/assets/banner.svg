@@ -42,7 +42,7 @@
 
   <text x="202" y="174" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="78" font-weight="800" fill="#f8fafc" letter-spacing="-2">Zarnet</text>
   <text x="206" y="215" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="24" font-weight="600" fill="#a5f3fc">Redis-compatible in-memory data store, written in Zig.</text>
-  <text x="206" y="250" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="18" fill="#94a3b8">RESP2 / RESP3 · 181 commands · AOF persistence · 64-shard key locking · zero dependencies</text>
+  <text x="206" y="250" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="17" fill="#94a3b8">RESP2 / RESP3 · 181 commands · AOF persistence · 64-shard key locking</text>
 
   <g font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="15" font-weight="600" fill="#d1fae5">
     <rect x="206" y="286" width="118" height="36" rx="18" fill="#0f2a3d" stroke="#22d3ee" stroke-opacity="0.45"/>
@@ -53,7 +53,7 @@
     <text x="520" y="309" text-anchor="middle">84 unit tests</text>
   </g>
 
-  <g transform="translate(898 76)" opacity="0.98">
+  <g transform="translate(924 72)" opacity="0.98">
     <rect x="-18" y="-18" width="238" height="272" rx="22" fill="#071522" fill-opacity="0.72" stroke="#22d3ee" stroke-opacity="0.18"/>
     <!-- 8x8 shard grid, generated cells -->
     <rect x="0" y="0" width="19" height="19" rx="5" fill="#12314a" fill-opacity="0.75"/>
