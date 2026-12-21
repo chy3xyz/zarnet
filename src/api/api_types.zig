@@ -85,17 +85,22 @@ pub const KeysOutput = struct {
     keys: [][]const u8 = &.{},
 };
 
-/// One member/score pair of a sorted set, used both in owned snapshots
-/// returned by readZSet and as input to upsertZSet.
+/// One member/score pair of a sorted set. Owned pairs appear in snapshots
+/// returned by readZSet and pop results; borrowed pairs appear in pages,
+/// random reads, operation results and incremental inputs whose slices stay
+/// valid only while the relevant key shard locks are held.
 pub const ZSetEntry = struct {
     member: []const u8,
     score: f64,
 };
 
-/// Owned snapshot of a sorted set. Member slices and the outer entries slice
-/// are allocated with the allocator passed to readZSet and stay valid until
-/// the caller calls deinit. Callers must pass a fresh or deinitialized value
-/// and call deinit after a .found result.
+/// Owned snapshot or pop result of a sorted set. Member slices and the outer
+/// entries slice are allocated with the allocator passed to readZSet or
+/// zsetPopMinMax and stay valid until the caller calls deinit. readZSet sorts
+/// entries by member; zsetPopMinMax returns popped entries in pop order.
+/// Callers must pass a fresh or deinitialized value and call deinit after a
+/// .found result. readZSet is retained for tests and future backends; ZSET and
+/// GEO command paths use the incremental APIs.
 pub const ZSetOutput = struct {
     entries: []ZSetEntry = &.{},
     expire_at_ms: ?i64 = null,
@@ -116,10 +121,87 @@ pub const ZSetOutput = struct {
 /// empty-result semantics). When entries are non-empty and overwrite is
 /// false, an existing non-zset value yields .wrong_type; when overwrite is
 /// true (GEOSEARCHSTORE / STORE semantics) any existing value is replaced.
+/// Retained for tests and future backends; ZSET and GEO command paths use
+/// zsetAddEntries/zsetReplaceEntries for incremental writeback.
 pub const ZSetUpsert = struct {
     entries: []const ZSetEntry,
     expire_at_ms: ?i64 = null,
     overwrite: bool = false,
+};
+
+/// Borrowed page of a live sorted set filled by zsetEntriesPage. Member
+/// slices borrow storage and remain valid only while the caller holds the key
+/// shard lock without mutating the sorted set; no snapshot copy is made.
+/// next_cursor is 0 once iteration has reached the end.
+pub const ZSetPage = struct {
+    entries: []const ZSetEntry = &.{},
+    next_cursor: u64 = 0,
+};
+
+/// Outcome status of an incremental sorted-set add (ZADD/ZINCRBY/GEOADD).
+pub const ZSetAddStatus = enum {
+    /// A new sorted-set key was created.
+    created,
+    /// An existing sorted set was modified.
+    updated,
+    /// Every pair matched the stored state; nothing was written and the
+    /// version was not bumped.
+    unchanged,
+    /// The key exists with a non-zset type; nothing was written.
+    wrong_type,
+};
+
+/// Incremental sorted-set add outcome. added counts newly inserted members;
+/// changed counts inserted members plus existing members whose score changed
+/// while applying the input in order.
+pub const ZSetAddOutcome = struct {
+    status: ZSetAddStatus = .unchanged,
+    added: usize = 0,
+    changed: usize = 0,
+};
+
+/// Outcome status of an incremental sorted-set member removal (ZREM and range
+/// removals).
+pub const ZSetRemoveStatus = enum {
+    /// Every member was removed and the empty sorted-set key was deleted.
+    deleted,
+    /// Some members were removed; the key still holds entries.
+    updated,
+    /// No requested member existed; the key was left untouched.
+    unchanged,
+    /// The key does not exist.
+    not_found,
+    /// The key exists with a non-zset type.
+    wrong_type,
+};
+
+/// Incremental sorted-set removal outcome. removed counts distinct members
+/// deleted.
+pub const ZSetRemoveOutcome = struct {
+    status: ZSetRemoveStatus = .unchanged,
+    removed: usize = 0,
+};
+
+/// Sorted-set operation kind shared by ZDIFF/ZUNION/ZINTER and the *STORE
+/// variants.
+pub const ZSetOpKind = enum { inter, union_, diff };
+
+/// Aggregation applied to weighted scores in ZUNION/ZINTER.
+pub const ZSetAggregate = enum { sum, min, max };
+
+/// Result of a sorted-set operation computed over live sorted sets without
+/// snapshots. The outer entries slice is allocated with the caller's allocator
+/// and released with deinit; member bytes borrow the participating source
+/// sorted sets and stay valid only while the caller holds the key shard locks
+/// without mutating those sources. Entries are sorted by (score, member).
+/// deinit frees only the outer slice, never the borrowed member bytes.
+pub const ZSetOpResult = struct {
+    entries: []ZSetEntry = &.{},
+
+    pub fn deinit(self: *ZSetOpResult, alloc: std.mem.Allocator) void {
+        if (self.entries.len != 0) alloc.free(self.entries);
+        self.* = .{};
+    }
 };
 
 /// Owned snapshot of a list. Item slices and the outer items slice are

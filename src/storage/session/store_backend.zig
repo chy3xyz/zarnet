@@ -19,6 +19,12 @@ const KeysOutput = api_types.KeysOutput;
 const ZSetEntry = api_types.ZSetEntry;
 const ZSetOutput = api_types.ZSetOutput;
 const ZSetUpsert = api_types.ZSetUpsert;
+const ZSetPage = api_types.ZSetPage;
+const ZSetAddOutcome = api_types.ZSetAddOutcome;
+const ZSetRemoveOutcome = api_types.ZSetRemoveOutcome;
+const ZSetOpKind = api_types.ZSetOpKind;
+const ZSetAggregate = api_types.ZSetAggregate;
+const ZSetOpResult = api_types.ZSetOpResult;
 const ListOutput = api_types.ListOutput;
 const ListUpsert = api_types.ListUpsert;
 const ListPushOutcome = api_types.ListPushOutcome;
@@ -388,10 +394,603 @@ pub const StoreBackend = struct {
         return if (existed) .updated else .created;
     }
 
+    /// Member count of a live sorted set in O(1). Sets out to 0 for missing
+    /// keys and wrong types.
+    pub fn zsetLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+        out.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .zset => |*z| {
+                out.* = z.count();
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Look up one member score without snapshotting. On .found out.* holds
+    /// the score or null when the member is absent. On .not_found/.wrong_type
+    /// out.* is null.
+    pub fn zsetScore(
+        sess: *const StorageSession,
+        key: []const u8,
+        member: []const u8,
+        out: *?f64,
+    ) Status {
+        out.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        switch (e.value) {
+            .zset => |*z| {
+                out.* = z.scores.get(member);
+                return .found;
+            },
+            else => return .wrong_type,
+        }
+    }
+
+    /// Read a page of a live sorted set without snapshotting. cursor is the
+    /// hash-map slot offset returned by the previous page (0 to start);
+    /// entries borrow storage into the caller-provided buf and remain valid
+    /// only while the caller holds the key shard lock without mutating the
+    /// sorted set. next_cursor is 0 once iteration has reached the end. A
+    /// cursor past the current capacity is clamped and yields an empty final
+    /// page.
+    pub fn zsetEntriesPage(
+        sess: *const StorageSession,
+        key: []const u8,
+        cursor: u64,
+        buf: []ZSetEntry,
+        out: *ZSetPage,
+    ) Status {
+        out.* = .{};
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const z = switch (e.value) {
+            .zset => |*v| v,
+            else => return .wrong_type,
+        };
+        const capacity: u64 = z.scores.capacity();
+        if (buf.len == 0 or z.scores.count() == 0) return .found;
+        var it = z.scores.iterator();
+        it.index = @intCast(@min(cursor, capacity));
+        var n: usize = 0;
+        while (n < buf.len) {
+            const kv = it.next() orelse break;
+            buf[n] = .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* };
+            n += 1;
+        }
+        out.entries = buf[0..n];
+        out.next_cursor = if (@as(u64, it.index) >= capacity) 0 else @as(u64, it.index);
+        return .found;
+    }
+
+    /// Pick one random member/score pair from a live sorted set without
+    /// snapshotting. out_entry borrows storage (null only for an empty set)
+    /// and stays valid while the key shard lock is held. The caller supplies
+    /// fresh seed randomness.
+    pub fn zsetRandomEntry(
+        sess: *const StorageSession,
+        key: []const u8,
+        seed: u64,
+        out_entry: *?ZSetEntry,
+    ) Status {
+        out_entry.* = null;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const z = switch (e.value) {
+            .zset => |*v| v,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(z.scores.count());
+        if (n == 0) return .found;
+        var state = seed;
+        const target_idx: usize = @intCast(nextRandom(&state) % n);
+        var it = z.scores.iterator();
+        var idx: usize = 0;
+        while (it.next()) |kv| : (idx += 1) {
+            if (idx == target_idx) {
+                out_entry.* = .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* };
+                break;
+            }
+        }
+        return .found;
+    }
+
+    /// Select up to count distinct random entries from a live sorted set using
+    /// reservoir sampling over the live map, writing borrowed pairs into
+    /// out_entries and the actual count into out_len. No full snapshot is
+    /// allocated or copied; only the caller-provided result buffer is used.
+    pub fn zsetRandomDistinct(
+        sess: *const StorageSession,
+        key: []const u8,
+        count: usize,
+        seed: u64,
+        out_entries: []ZSetEntry,
+        out_len: *usize,
+    ) Status {
+        out_len.* = 0;
+        const e = sess.db().getEntry(key, sess.now()) orelse return .not_found;
+        const z = switch (e.value) {
+            .zset => |*v| v,
+            else => return .wrong_type,
+        };
+        const n: usize = @intCast(z.scores.count());
+        if (n == 0 or count == 0 or out_entries.len == 0) return .found;
+        const k = @min(count, @min(n, out_entries.len));
+        var state = seed;
+        var it = z.scores.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 1) {
+            const entry = ZSetEntry{ .member = kv.key_ptr.*, .score = kv.value_ptr.* };
+            if (i < k) {
+                out_entries[i] = entry;
+            } else {
+                const j: usize = @intCast(nextRandom(&state) % (i + 1));
+                if (j < k) out_entries[j] = entry;
+            }
+        }
+        out_len.* = k;
+        return .found;
+    }
+
+    /// Insert or update sorted-set members in place. Existing entries keep
+    /// their storage and TTL; only missing member bytes are copied. Entries
+    /// are applied in order: added counts newly inserted members and changed
+    /// counts insertions plus score changes. When no insertion or score change
+    /// occurs the key is left untouched (no version bump) and .unchanged is
+    /// returned. A missing key is created without TTL. Allocation failures
+    /// happen before mutation so the destination is unchanged on OOM.
+    pub fn zsetAddEntries(
+        sess: *const StorageSession,
+        key: []const u8,
+        entries: []const ZSetEntry,
+    ) ApiError!ZSetAddOutcome {
+        const db = sess.db();
+        const alloc = sess.store.alloc;
+        const existing = db.getEntry(key, sess.now());
+        if (existing) |e| {
+            const z = switch (e.value) {
+                .zset => |*v| v,
+                else => return .{ .status = .wrong_type },
+            };
+            if (entries.len == 0) return .{ .status = .unchanged };
+            // Pre-copy unique missing member names and reserve capacity so the
+            // commit loop cannot fail.
+            var copies = std.StringHashMap([]u8).init(alloc);
+            defer {
+                var cit = copies.iterator();
+                while (cit.next()) |kv| alloc.free(kv.value_ptr.*);
+                copies.deinit();
+            }
+            for (entries) |entry| {
+                if (z.scores.contains(entry.member) or copies.contains(entry.member)) continue;
+                const cp = try alloc.dupe(u8, entry.member);
+                errdefer alloc.free(cp);
+                try copies.put(entry.member, cp);
+            }
+            try z.scores.ensureTotalCapacity(@intCast(z.scores.count() + copies.count()));
+            var added: usize = 0;
+            var changed: usize = 0;
+            for (entries) |entry| {
+                if (z.scores.getPtr(entry.member)) |slot| {
+                    if (slot.* != entry.score) {
+                        slot.* = entry.score;
+                        changed += 1;
+                    }
+                    continue;
+                }
+                const kv = copies.fetchRemove(entry.member).?;
+                const cp = kv.value;
+                const gop = z.scores.getOrPutAssumeCapacity(cp);
+                std.debug.assert(!gop.found_existing);
+                gop.key_ptr.* = cp;
+                gop.value_ptr.* = entry.score;
+                added += 1;
+                changed += 1;
+            }
+            if (added == 0 and changed == 0) return .{ .status = .unchanged };
+            db.bumpVersion(key);
+            return .{ .status = .updated, .added = added, .changed = changed };
+        }
+        if (entries.len == 0) return .{ .status = .unchanged };
+        var z = store_mod.ZSet.init(alloc);
+        errdefer z.deinit(alloc);
+        var added: usize = 0;
+        var changed: usize = 0;
+        for (entries) |entry| {
+            if (z.scores.getPtr(entry.member)) |slot| {
+                if (slot.* != entry.score) {
+                    slot.* = entry.score;
+                    changed += 1;
+                }
+                continue;
+            }
+            const cp = try alloc.dupe(u8, entry.member);
+            errdefer alloc.free(cp);
+            const gop = try z.scores.getOrPut(cp);
+            std.debug.assert(!gop.found_existing);
+            gop.key_ptr.* = cp;
+            gop.value_ptr.* = entry.score;
+            added += 1;
+            changed += 1;
+        }
+        try db.putEntry(key, .{ .value = .{ .zset = z }, .expire_at = null });
+        db.bumpVersion(key);
+        return .{ .status = .created, .added = added, .changed = changed };
+    }
+
+    /// Remove members from a sorted set in place. Returns .unchanged without
+    /// bumping when none existed, .updated when some remain, and .deleted when
+    /// the last member was removed (key removed, version bumped). The TTL is
+    /// preserved while entries remain.
+    pub fn zsetRemoveMembers(
+        sess: *const StorageSession,
+        key: []const u8,
+        members: []const []const u8,
+    ) ZSetRemoveOutcome {
+        const db = sess.db();
+        const e = db.getEntry(key, sess.now()) orelse return .{ .status = .not_found };
+        const z = switch (e.value) {
+            .zset => |*v| v,
+            else => return .{ .status = .wrong_type },
+        };
+        const alloc = sess.store.alloc;
+        var removed: usize = 0;
+        for (members) |member| {
+            if (z.scores.fetchRemove(member)) |kv| {
+                alloc.free(kv.key);
+                removed += 1;
+            }
+        }
+        if (removed == 0) return .{ .status = .unchanged };
+        if (z.scores.count() == 0) {
+            _ = db.remove(key);
+            db.bumpVersion(key);
+            return .{ .status = .deleted, .removed = removed };
+        }
+        db.bumpVersion(key);
+        return .{ .status = .updated, .removed = removed };
+    }
+
+    /// Pop up to count minimum or maximum entries from a live sorted set into
+    /// caller-owned out (released with ZSetOutput.deinit). Entries are ordered
+    /// by (score, member): min pops ascending and max pops descending. Popped
+    /// member bytes are transferred to out; the remaining sorted set keeps its
+    /// TTL and is deleted when empty. Allocation happens before mutation.
+    pub fn zsetPopMinMax(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        is_min: bool,
+        count: usize,
+        out: *ZSetOutput,
+    ) ApiError!Status {
+        out.* = .{};
+        const db = sess.db();
+        const e = db.getEntry(key, sess.now()) orelse return .not_found;
+        const z = switch (e.value) {
+            .zset => |*v| v,
+            else => return .wrong_type,
+        };
+        const n = z.scores.count();
+        if (count == 0 or n == 0) return .found;
+        const take = @min(count, n);
+        const scratch = try alloc.alloc(ZSetEntry, n);
+        defer alloc.free(scratch);
+        {
+            var it = z.scores.iterator();
+            var idx: usize = 0;
+            while (it.next()) |kv| : (idx += 1) {
+                scratch[idx] = .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* };
+            }
+        }
+        std.mem.sort(ZSetEntry, scratch, {}, zsetScoreLess);
+        const popped = try alloc.alloc(ZSetEntry, take);
+        var filled: usize = 0;
+        errdefer {
+            for (popped[0..filled]) |p| alloc.free(p.member);
+            alloc.free(popped);
+        }
+        while (filled < take) : (filled += 1) {
+            const chosen = if (is_min) scratch[filled] else scratch[n - 1 - filled];
+            const kv = z.scores.fetchRemove(chosen.member).?;
+            popped[filled] = .{ .member = kv.key, .score = kv.value };
+        }
+        out.entries = popped;
+        if (z.scores.count() == 0) {
+            _ = db.remove(key);
+        }
+        db.bumpVersion(key);
+        return .found;
+    }
+
     /// Clone a list into caller-owned memory in list order. Slices are
     /// allocated with alloc and freed by ListOutput.deinit. Returns
     /// .not_found or .wrong_type with out empty. out must be a fresh or
     /// already deinit'ed value: out.* = .{} does not release prior contents.
+    /// Replace the contents of key with entries, updating an existing sorted
+    /// set in place: entries whose member already exists keep stored member
+    /// bytes and get their score updated, stale members are removed, and only
+    /// missing member bytes are copied. Empty entries delete any existing key
+    /// regardless of type (bumping its version) and return .deleted, or
+    /// .not_found when absent. Non-empty results always overwrite any existing
+    /// type, clear the TTL, bump the key version, and return .updated when the
+    /// key existed or .created when it did not. Allocation failures happen
+    /// before mutation so the destination is left unchanged on OOM.
+    pub fn zsetReplaceEntries(
+        sess: *const StorageSession,
+        key: []const u8,
+        entries: []const ZSetEntry,
+    ) ApiError!Status {
+        const db = sess.db();
+        if (entries.len == 0) {
+            if (db.remove(key)) {
+                db.bumpVersion(key);
+                return .deleted;
+            }
+            return .not_found;
+        }
+        const alloc = sess.store.alloc;
+        const existing = db.getEntry(key, sess.now());
+        var existing_z: ?*store_mod.ZSet = null;
+        if (existing) |e| {
+            switch (e.value) {
+                .zset => |*z| existing_z = z,
+                else => {},
+            }
+        }
+        if (existing_z) |dst| {
+            var wanted = std.StringHashMap(f64).init(alloc);
+            defer wanted.deinit();
+            try wanted.ensureTotalCapacity(@intCast(entries.len));
+            for (entries) |entry| {
+                const gop = wanted.getOrPutAssumeCapacity(entry.member);
+                if (!gop.found_existing) gop.key_ptr.* = entry.member;
+                gop.value_ptr.* = entry.score;
+            }
+            var stale: std.ArrayList([]const u8) = .empty;
+            defer stale.deinit(alloc);
+            {
+                var it = dst.scores.iterator();
+                while (it.next()) |kv| {
+                    if (!wanted.contains(kv.key_ptr.*)) try stale.append(alloc, kv.key_ptr.*);
+                }
+            }
+            var copies = std.StringHashMap([]u8).init(alloc);
+            defer {
+                var cit = copies.iterator();
+                while (cit.next()) |kv| alloc.free(kv.value_ptr.*);
+                copies.deinit();
+            }
+            {
+                var wit = wanted.keyIterator();
+                while (wit.next()) |member_ptr| {
+                    const member = member_ptr.*;
+                    if (dst.scores.contains(member) or copies.contains(member)) continue;
+                    const cp = try alloc.dupe(u8, member);
+                    errdefer alloc.free(cp);
+                    try copies.put(member, cp);
+                }
+            }
+            try dst.scores.ensureTotalCapacity(@intCast(wanted.count()));
+            // Update scores of retained members without touching their keys.
+            {
+                var wit = wanted.iterator();
+                while (wit.next()) |kv| {
+                    if (dst.scores.getPtr(kv.key_ptr.*)) |slot| slot.* = kv.value_ptr.*;
+                }
+            }
+            for (stale.items) |member| {
+                if (dst.scores.fetchRemove(member)) |kv| alloc.free(kv.key);
+            }
+            var cit = copies.iterator();
+            while (cit.next()) |kv| {
+                const cp = kv.value_ptr.*;
+                const score = wanted.get(kv.key_ptr.*).?;
+                const gop = dst.scores.getOrPutAssumeCapacity(cp);
+                std.debug.assert(!gop.found_existing);
+                gop.key_ptr.* = cp;
+                gop.value_ptr.* = score;
+            }
+            copies.clearRetainingCapacity();
+            if (existing) |e| e.expire_at = null;
+            db.bumpVersion(key);
+            return .updated;
+        }
+        const existed = existing != null;
+        var z = store_mod.ZSet.init(alloc);
+        errdefer z.deinit(alloc);
+        try z.scores.ensureTotalCapacity(@intCast(entries.len));
+        for (entries) |entry| {
+            if (z.scores.getPtr(entry.member)) |slot| {
+                slot.* = entry.score;
+                continue;
+            }
+            const cp = try alloc.dupe(u8, entry.member);
+            errdefer alloc.free(cp);
+            const gop = z.scores.getOrPutAssumeCapacity(cp);
+            std.debug.assert(!gop.found_existing);
+            gop.key_ptr.* = cp;
+            gop.value_ptr.* = entry.score;
+        }
+        try db.putEntry(key, .{ .value = .{ .zset = z }, .expire_at = null });
+        db.bumpVersion(key);
+        return if (existed) .updated else .created;
+    }
+
+    /// Compute a sorted-set operation over live sorted sets without
+    /// snapshotting the sources. Result entries borrow member slices from the
+    /// participating sorted sets, are allocated with alloc (outer slice only),
+    /// sorted by (score, member), and released with ZSetOpResult.deinit.
+    /// Missing keys count as empty sorted sets for union/diff and make inter
+    /// empty; any key holding a non-zset value yields .wrong_type (checked
+    /// across all keys, even when another key is missing). weights must have
+    /// one entry per key for union/inter and is ignored for diff. Read-only:
+    /// key versions are not bumped.
+    pub fn zsetOpEntries(
+        sess: *const StorageSession,
+        alloc: std.mem.Allocator,
+        keys: []const []const u8,
+        kind: ZSetOpKind,
+        weights: []const f64,
+        agg: ZSetAggregate,
+        out: *ZSetOpResult,
+    ) ApiError!Status {
+        out.* = .{};
+        if (keys.len == 0) return .found;
+        const zsets = try alloc.alloc(?*store_mod.ZSet, keys.len);
+        defer alloc.free(zsets);
+        switch (collectZSetPointers(sess, keys, zsets)) {
+            .found => {},
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+        switch (kind) {
+            .diff => {
+                const first = zsets[0] orelse return .found;
+                var list: std.ArrayList(ZSetEntry) = .empty;
+                errdefer list.deinit(alloc);
+                var it = first.scores.iterator();
+                outer: while (it.next()) |kv| {
+                    const member = kv.key_ptr.*;
+                    for (zsets[1..]) |maybe_other| {
+                        const other = maybe_other orelse continue;
+                        if (other.scores.contains(member)) continue :outer;
+                    }
+                    try list.append(alloc, .{ .member = member, .score = kv.value_ptr.* });
+                }
+                const slice = try list.toOwnedSlice(alloc);
+                std.mem.sort(ZSetEntry, slice, {}, zsetScoreLess);
+                out.entries = slice;
+                return .found;
+            },
+            .inter, .union_ => {
+                std.debug.assert(weights.len == keys.len);
+                if (kind == .inter) {
+                    for (zsets) |maybe_z| {
+                        if (maybe_z == null) return .found;
+                    }
+                    var driver_idx: usize = 0;
+                    var driver_count: usize = zsets[0].?.scores.count();
+                    for (zsets[1..], 1..) |maybe_z, idx| {
+                        const cnt = maybe_z.?.scores.count();
+                        if (cnt < driver_count) {
+                            driver_count = cnt;
+                            driver_idx = idx;
+                        }
+                    }
+                    if (driver_count == 0) return .found;
+                    const driver = zsets[driver_idx].?;
+                    var list: std.ArrayList(ZSetEntry) = .empty;
+                    errdefer list.deinit(alloc);
+                    var it = driver.scores.iterator();
+                    outer: while (it.next()) |kv| {
+                        const member = kv.key_ptr.*;
+                        for (zsets, 0..) |maybe_other, j| {
+                            if (j == driver_idx) continue;
+                            if (!maybe_other.?.scores.contains(member)) continue :outer;
+                        }
+                        var combined: f64 = 0;
+                        for (zsets, 0..) |maybe_src, j| {
+                            const raw = maybe_src.?.scores.get(member).?;
+                            const weighted = raw * weights[j];
+                            if (j == 0) {
+                                combined = weighted;
+                            } else {
+                                combined = zsetCombineAggregate(agg, combined, weighted);
+                            }
+                        }
+                        try list.append(alloc, .{ .member = member, .score = combined });
+                    }
+                    const slice = try list.toOwnedSlice(alloc);
+                    std.mem.sort(ZSetEntry, slice, {}, zsetScoreLess);
+                    out.entries = slice;
+                    return .found;
+                }
+                var result = std.StringHashMap(f64).init(alloc);
+                defer result.deinit();
+                for (zsets, 0..) |maybe_z, idx| {
+                    const z = maybe_z orelse continue;
+                    var it = z.scores.iterator();
+                    while (it.next()) |kv| {
+                        const member = kv.key_ptr.*;
+                        const weighted = kv.value_ptr.* * weights[idx];
+                        const gop = try result.getOrPut(member);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = member;
+                            gop.value_ptr.* = weighted;
+                        } else {
+                            gop.value_ptr.* = zsetCombineAggregate(agg, gop.value_ptr.*, weighted);
+                        }
+                    }
+                }
+                var list: std.ArrayList(ZSetEntry) = .empty;
+                errdefer list.deinit(alloc);
+                var rit = result.iterator();
+                while (rit.next()) |kv| {
+                    try list.append(alloc, .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* });
+                }
+                const slice = try list.toOwnedSlice(alloc);
+                std.mem.sort(ZSetEntry, slice, {}, zsetScoreLess);
+                out.entries = slice;
+                return .found;
+            },
+        }
+    }
+
+    /// Count members of the intersection of live sorted sets without
+    /// snapshotting. limit == 0 means unlimited; a positive limit stops
+    /// counting as soon as it is reached. Any key holding a non-zset value
+    /// yields .wrong_type (checked across all keys, even when another key is
+    /// missing); otherwise .found with out holding the count and missing keys
+    /// counting as empty sorted sets. Read-only: key versions are not bumped.
+    pub fn zsetInterCard(
+        sess: *const StorageSession,
+        keys: []const []const u8,
+        limit: usize,
+        out: *usize,
+    ) ApiError!Status {
+        out.* = 0;
+        if (keys.len == 0) return .found;
+        const alloc = sess.store.alloc;
+        const zsets = try alloc.alloc(?*store_mod.ZSet, keys.len);
+        defer alloc.free(zsets);
+        switch (collectZSetPointers(sess, keys, zsets)) {
+            .found => {},
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+        var driver_idx: usize = 0;
+        var driver_count: usize = std.math.maxInt(usize);
+        for (zsets, 0..) |maybe_z, i| {
+            const z = maybe_z orelse return .found;
+            const cnt = z.scores.count();
+            if (cnt < driver_count) {
+                driver_count = cnt;
+                driver_idx = i;
+            }
+        }
+        if (driver_count == 0) return .found;
+        const driver = zsets[driver_idx].?;
+        var count: usize = 0;
+        var it = driver.scores.iterator();
+        while (it.next()) |kv| {
+            const member = kv.key_ptr.*;
+            var in_all = true;
+            for (zsets, 0..) |maybe_other, j| {
+                if (j == driver_idx) continue;
+                if (!maybe_other.?.scores.contains(member)) {
+                    in_all = false;
+                    break;
+                }
+            }
+            if (in_all) {
+                count += 1;
+                if (limit != 0 and count >= limit) break;
+            }
+        }
+        out.* = count;
+        return .found;
+    }
+
     pub fn readList(
         sess: *const StorageSession,
         alloc: std.mem.Allocator,
@@ -2127,6 +2726,51 @@ fn pushListItems(
         list.appendSliceAssumeCapacity(copies);
     }
     alloc.free(copies);
+}
+
+fn zsetScoreLess(_: void, a: ZSetEntry, b: ZSetEntry) bool {
+    if (a.score < b.score) return true;
+    if (a.score > b.score) return false;
+    return std.mem.order(u8, a.member, b.member) == .lt;
+}
+
+fn zsetCombineAggregate(agg: ZSetAggregate, acc: f64, weighted: f64) f64 {
+    return switch (agg) {
+        .sum => acc + weighted,
+        .min => @min(acc, weighted),
+        .max => @max(acc, weighted),
+    };
+}
+
+/// Resolve the sorted sets backing keys in two phases. The first pass calls
+/// getEntry for every key, validating types and performing any lazy expiration
+/// deletion; the second pass records pointers knowing no shard entry can be
+/// purged while later keys are visited. Returns .wrong_type when any key holds
+/// a non-zset value (even if an earlier key was missing); missing keys leave
+/// null slots.
+fn collectZSetPointers(
+    sess: *const StorageSession,
+    keys: []const []const u8,
+    out_zsets: []?*store_mod.ZSet,
+) Status {
+    for (keys) |key| {
+        const e = sess.db().getEntry(key, sess.now()) orelse continue;
+        switch (e.value) {
+            .zset => {},
+            else => return .wrong_type,
+        }
+    }
+    for (keys, 0..) |key, i| {
+        const e = sess.db().getEntry(key, sess.now()) orelse {
+            out_zsets[i] = null;
+            continue;
+        };
+        out_zsets[i] = switch (e.value) {
+            .zset => |*z| z,
+            else => unreachable,
+        };
+    }
+    return .found;
 }
 
 /// Resolve the sets backing keys in two phases. The first pass calls getEntry

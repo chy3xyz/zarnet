@@ -25,6 +25,14 @@ pub const KeysOutput = api_types.KeysOutput;
 pub const ZSetEntry = api_types.ZSetEntry;
 pub const ZSetOutput = api_types.ZSetOutput;
 pub const ZSetUpsert = api_types.ZSetUpsert;
+pub const ZSetPage = api_types.ZSetPage;
+pub const ZSetAddStatus = api_types.ZSetAddStatus;
+pub const ZSetAddOutcome = api_types.ZSetAddOutcome;
+pub const ZSetRemoveStatus = api_types.ZSetRemoveStatus;
+pub const ZSetRemoveOutcome = api_types.ZSetRemoveOutcome;
+pub const ZSetOpKind = api_types.ZSetOpKind;
+pub const ZSetAggregate = api_types.ZSetAggregate;
+pub const ZSetOpResult = api_types.ZSetOpResult;
 pub const ListOutput = api_types.ListOutput;
 pub const ListUpsert = api_types.ListUpsert;
 pub const ListPushStatus = api_types.ListPushStatus;
@@ -160,8 +168,10 @@ pub fn GarnetApi(comptime Backend: type) type {
         }
 
         /// Snapshot a live sorted set. Members are cloned with alloc and
-        /// owned by the caller through ZSetOutput.deinit. Returns .not_found
-        /// or .wrong_type without allocating.
+        /// owned by the caller through ZSetOutput.deinit; entries are sorted by
+        /// member. Returns .not_found or .wrong_type without allocating.
+        /// Retained for tests and future backends; ZSET and GEO command paths
+        /// use the incremental APIs below.
         pub fn readZSet(
             sess: *const StorageSession,
             alloc: std.mem.Allocator,
@@ -173,13 +183,136 @@ pub fn GarnetApi(comptime Backend: type) type {
 
         /// Replace a sorted set value (or delete it when entries is empty).
         /// Bumps the key version on success; preserves/sets expire_at_ms as
-        /// provided by the caller.
+        /// provided by the caller. Retained for tests and future backends;
+        /// ZSET and GEO command paths use zsetAddEntries/zsetReplaceEntries.
         pub fn upsertZSet(
             sess: *const StorageSession,
             key: []const u8,
             input: ZSetUpsert,
         ) ApiError!Status {
             return Backend.upsertZSet(sess, key, input);
+        }
+
+        /// Sorted-set cardinality in O(1). out is zeroed for missing keys and
+        /// wrong types.
+        pub fn zsetLen(sess: *const StorageSession, key: []const u8, out: *usize) Status {
+            return Backend.zsetLen(sess, key, out);
+        }
+
+        /// Score lookup without snapshotting. On .found out.* holds the score
+        /// or null when the member is absent.
+        pub fn zsetScore(sess: *const StorageSession, key: []const u8, member: []const u8, out: *?f64) Status {
+            return Backend.zsetScore(sess, key, member, out);
+        }
+
+        /// Read a page of a live sorted set without snapshotting. cursor is
+        /// the hash-map slot cursor returned by the previous page (0 to
+        /// start); entries borrow storage into the caller-provided buf.
+        /// next_cursor is 0 once iteration is complete.
+        pub fn zsetEntriesPage(
+            sess: *const StorageSession,
+            key: []const u8,
+            cursor: u64,
+            buf: []ZSetEntry,
+            out: *ZSetPage,
+        ) Status {
+            return Backend.zsetEntriesPage(sess, key, cursor, buf, out);
+        }
+
+        /// Pick one random member/score pair from a live sorted set without
+        /// snapshotting. The returned entry borrows storage; null only for an
+        /// empty sorted set.
+        pub fn zsetRandomEntry(
+            sess: *const StorageSession,
+            key: []const u8,
+            seed: u64,
+            out_entry: *?ZSetEntry,
+        ) Status {
+            return Backend.zsetRandomEntry(sess, key, seed, out_entry);
+        }
+
+        /// Reservoir-sample up to count distinct random entries without a
+        /// full snapshot, writing borrowed pairs into out_entries and the
+        /// actual count into out_len.
+        pub fn zsetRandomDistinct(
+            sess: *const StorageSession,
+            key: []const u8,
+            count: usize,
+            seed: u64,
+            out_entries: []ZSetEntry,
+            out_len: *usize,
+        ) Status {
+            return Backend.zsetRandomDistinct(sess, key, count, seed, out_entries, out_len);
+        }
+
+        /// Insert or update sorted-set members in place (ZADD/ZINCRBY/GEOADD
+        /// semantics), preserving TTL and skipping no-op version bumps.
+        pub fn zsetAddEntries(
+            sess: *const StorageSession,
+            key: []const u8,
+            entries: []const ZSetEntry,
+        ) ApiError!ZSetAddOutcome {
+            return Backend.zsetAddEntries(sess, key, entries);
+        }
+
+        /// Remove members from a sorted set in place (ZREM and range-removal
+        /// semantics), deleting the key when the last member is removed.
+        pub fn zsetRemoveMembers(
+            sess: *const StorageSession,
+            key: []const u8,
+            members: []const []const u8,
+        ) ZSetRemoveOutcome {
+            return Backend.zsetRemoveMembers(sess, key, members);
+        }
+
+        /// Pop up to count min/max entries in place into caller-owned
+        /// ZSetOutput in pop order.
+        pub fn zsetPopMinMax(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            key: []const u8,
+            is_min: bool,
+            count: usize,
+            out: *ZSetOutput,
+        ) ApiError!Status {
+            return Backend.zsetPopMinMax(sess, alloc, key, is_min, count, out);
+        }
+
+        /// Replace sorted-set contents in place (STORE semantics): keeps
+        /// existing member storage, clears the TTL, bumps the version, and
+        /// deletes any existing destination for empty input.
+        pub fn zsetReplaceEntries(
+            sess: *const StorageSession,
+            key: []const u8,
+            entries: []const ZSetEntry,
+        ) ApiError!Status {
+            return Backend.zsetReplaceEntries(sess, key, entries);
+        }
+
+        /// Compute a sorted-set operation over live sorted sets without
+        /// snapshots; result entries borrow the source sets and the outer
+        /// slice is allocated with alloc and released via ZSetOpResult.deinit.
+        pub fn zsetOpEntries(
+            sess: *const StorageSession,
+            alloc: std.mem.Allocator,
+            keys: []const []const u8,
+            kind: ZSetOpKind,
+            weights: []const f64,
+            agg: ZSetAggregate,
+            out: *ZSetOpResult,
+        ) ApiError!Status {
+            return Backend.zsetOpEntries(sess, alloc, keys, kind, weights, agg, out);
+        }
+
+        /// Count intersection cardinality in place with optional early stop
+        /// (limit == 0 means unlimited).
+        pub fn zsetInterCard(
+            sess: *const StorageSession,
+            keys: []const []const u8,
+            limit: usize,
+            out: *usize,
+        ) ApiError!Status {
+            return Backend.zsetInterCard(sess, keys, limit, out);
         }
 
         /// Snapshot a live list in list order. Items are cloned with alloc and
@@ -2392,4 +2525,987 @@ test "garnet api set replace members updates sets incrementally" {
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "garnet api zset incremental reads avoid snapshots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+
+    var exp_src_buf: [24]u8 = undefined;
+    var exp_dest_buf: [24]u8 = undefined;
+    var exp_src: []const u8 = undefined;
+    var exp_dest: []const u8 = undefined;
+    var suffix: usize = 0;
+    while (true) : (suffix += 1) {
+        const candidate = std.fmt.bufPrint(&exp_src_buf, "zr:es{d}", .{suffix}) catch unreachable;
+        if (striped.shardForKey(candidate) == striped.shardForKey("zr:z3")) {
+            exp_src = candidate;
+            break;
+        }
+    }
+    suffix = 0;
+    while (true) : (suffix += 1) {
+        const candidate = std.fmt.bufPrint(&exp_dest_buf, "zr:ed{d}", .{suffix}) catch unreachable;
+        if (striped.shardForKey(candidate) == striped.shardForKey("zr:z3")) {
+            exp_dest = candidate;
+            break;
+        }
+    }
+
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "zr:z1", "zr:z2", "zr:z3", "zr:exp", "zr:str", "zr:empty", "zr:big", "zr:bigsub" };
+    for (keys) |key| g.addKey(key);
+    g.addKey(exp_src);
+    g.addKey(exp_dest);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    var len: usize = 0;
+    var score: ?f64 = null;
+    var buf: [2]ZSetEntry = undefined;
+    var page = ZSetPage{};
+    try std.testing.expectEqual(Status.not_found, Default.zsetLen(&sess, "zr:z1", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.zsetScore(&sess, "zr:z1", "a", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+    try std.testing.expectEqual(Status.not_found, Default.zsetEntriesPage(&sess, "zr:z1", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    var picked: ?ZSetEntry = null;
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomEntry(&sess, "zr:z1", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    var sample: [6]ZSetEntry = undefined;
+    var sample_len: usize = 0;
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomDistinct(&sess, "zr:z1", 3, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    var prod = ZSetOpResult{};
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{"zr:z1"}, .union_, &[_]f64{1}, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    var card: usize = 0;
+    try std.testing.expectEqual(Status.found, try Default.zsetInterCard(&sess, &.{"zr:z1"}, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+
+    const z1 = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+    };
+    const z2 = [_]ZSetEntry{
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 5 },
+        .{ .member = "e", .score = 6 },
+    };
+    const z3 = [_]ZSetEntry{
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "e", .score = 6 },
+        .{ .member = "f", .score = 7 },
+    };
+    const add_z1 = try Default.zsetAddEntries(&sess, "zr:z1", &z1);
+    try std.testing.expectEqual(ZSetAddStatus.created, add_z1.status);
+    try std.testing.expectEqual(@as(usize, 4), add_z1.added);
+    const add_z2 = try Default.zsetAddEntries(&sess, "zr:z2", &z2);
+    try std.testing.expectEqual(ZSetAddStatus.created, add_z2.status);
+    try std.testing.expectEqual(@as(usize, 3), add_z2.added);
+    const add_z3 = try Default.zsetAddEntries(&sess, "zr:z3", &z3);
+    try std.testing.expectEqual(ZSetAddStatus.created, add_z3.status);
+    try std.testing.expectEqual(@as(usize, 4), add_z3.added);
+    const v_z1 = Default.watchVersion(&sess, "zr:z1");
+    const v_z2 = Default.watchVersion(&sess, "zr:z2");
+    const v_z3 = Default.watchVersion(&sess, "zr:z3");
+    const b_ptr = findZSetMemberPtr(liveZSetMap(&st, "zr:z1"), "b").?;
+
+    // O(1) cardinality and score lookups.
+    try std.testing.expectEqual(Status.found, Default.zsetLen(&sess, "zr:z1", &len));
+    try std.testing.expectEqual(@as(usize, 4), len);
+    try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:z1", "b", &score));
+    try std.testing.expectEqual(@as(?f64, 2.0), score);
+    try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:z1", "zz", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+
+    // Paged iteration visits every borrowed member/score pair exactly once.
+    var seen = std.StringHashMap(f64).init(alloc);
+    defer seen.deinit();
+    var cursor: u64 = 0;
+    var pages: usize = 0;
+    while (true) {
+        try std.testing.expectEqual(Status.found, Default.zsetEntriesPage(&sess, "zr:z1", cursor, buf[0..], &page));
+        for (page.entries) |entry| {
+            if (std.mem.eql(u8, entry.member, "b")) try std.testing.expect(entry.member.ptr == b_ptr);
+            const gop = try seen.getOrPut(entry.member);
+            try std.testing.expect(!gop.found_existing);
+            gop.value_ptr.* = entry.score;
+        }
+        pages += 1;
+        cursor = page.next_cursor;
+        if (cursor == 0) break;
+        try std.testing.expect(pages < 10);
+    }
+    try std.testing.expectEqual(@as(usize, 4), seen.count());
+    for (z1) |entry| try std.testing.expectEqual(entry.score, seen.get(entry.member).?);
+    try std.testing.expectEqual(Status.found, Default.zsetEntriesPage(&sess, "zr:z1", 0, &.{}, &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.found, Default.zsetEntriesPage(&sess, "zr:z1", std.math.maxInt(u64), buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+
+    // Single random picks and distinct reservoir sampling borrow live pairs.
+    var seed_state: u64 = 7;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        try std.testing.expectEqual(Status.found, Default.zsetRandomEntry(&sess, "zr:z1", seed_state, &picked));
+        const chosen = picked orelse return error.Unexpected;
+        try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:z1", chosen.member, &score));
+        try std.testing.expectEqual(chosen.score, score.?);
+        if (std.mem.eql(u8, chosen.member, "b")) try std.testing.expect(chosen.member.ptr == b_ptr);
+        seed_state +%= 0x9e3779b97f4a7c15;
+    }
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:z1", 0, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:z1", 3, 11, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 3), sample_len);
+    for (sample[0..sample_len], 0..) |entry, idx| {
+        try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:z1", entry.member, &score));
+        try std.testing.expectEqual(entry.score, score.?);
+        for (sample[0..idx]) |prev| try std.testing.expect(!std.mem.eql(u8, prev.member, entry.member));
+    }
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:z1", 10, 12, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 4), sample_len);
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:z1", 5, 13, buf[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 2), sample_len);
+    try std.testing.expect(!std.mem.eql(u8, buf[0].member, buf[1].member));
+
+    // Union with weights and aggregates over live sorted sets; result entries
+    // borrow source members and are ordered by (score, member).
+    var weights = [_]f64{ 1, 1 };
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .union_, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 4 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "e", .score = 6 },
+        .{ .member = "c", .score = 8 },
+    });
+    for (prod.entries) |entry| {
+        if (std.mem.eql(u8, entry.member, "b")) try std.testing.expect(entry.member.ptr == b_ptr);
+    }
+    prod.deinit(alloc);
+    try std.testing.expect(b_ptr == findZSetMemberPtr(liveZSetMap(&st, "zr:z1"), "b").?);
+
+    const w23 = [_]f64{ 2, 3 };
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .union_, &w23, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 2 },
+        .{ .member = "d", .score = 8 },
+        .{ .member = "b", .score = 10 },
+        .{ .member = "e", .score = 18 },
+        .{ .member = "c", .score = 21 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .union_, &w23, .min, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 2 },
+        .{ .member = "b", .score = 4 },
+        .{ .member = "c", .score = 6 },
+        .{ .member = "d", .score = 8 },
+        .{ .member = "e", .score = 18 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .union_, &w23, .max, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 2 },
+        .{ .member = "b", .score = 6 },
+        .{ .member = "d", .score = 8 },
+        .{ .member = "c", .score = 15 },
+        .{ .member = "e", .score = 18 },
+    });
+    prod.deinit(alloc);
+
+    // Intersections use weighted aggregation over shared members.
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .inter, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "b", .score = 4 },
+        .{ .member = "c", .score = 8 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .inter, &w23, .min, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "b", .score = 4 },
+        .{ .member = "c", .score = 6 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .inter, &w23, .max, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "b", .score = 6 },
+        .{ .member = "c", .score = 15 },
+    });
+    prod.deinit(alloc);
+    const w112 = [_]f64{ 1, 1, 2 };
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2", "zr:z3" }, .inter, &w112, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{.{ .member = "c", .score = 14 }});
+    prod.deinit(alloc);
+
+    // Differences keep scores from the first sorted set.
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2" }, .diff, &[_]f64{}, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "d", .score = 4 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z2", "zr:z1" }, .diff, &[_]f64{}, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{.{ .member = "e", .score = 6 }});
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z2", "zr:z3" }, .diff, &[_]f64{}, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{.{ .member = "a", .score = 1 }});
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{"zr:z1"}, .diff, &[_]f64{}, .sum, &prod));
+    try expectZSetEntries(prod.entries, &z1);
+    prod.deinit(alloc);
+
+    // Duplicate keys combine with their own weights and differences cancel.
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z1" }, .union_, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 2 },
+        .{ .member = "b", .score = 4 },
+        .{ .member = "c", .score = 6 },
+        .{ .member = "d", .score = 8 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z1" }, .inter, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &.{
+        .{ .member = "a", .score = 2 },
+        .{ .member = "b", .score = 4 },
+        .{ .member = "c", .score = 6 },
+        .{ .member = "d", .score = 8 },
+    });
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:z1" }, .diff, &[_]f64{}, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+
+    // Missing keys act as empty sorted sets.
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:missing" }, .union_, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &z1);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:missing" }, .inter, &weights, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:missing" }, .diff, &[_]f64{}, .sum, &prod));
+    try expectZSetEntries(prod.entries, &z1);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:missing", "zr:z1" }, .diff, &[_]f64{}, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+
+    // Present-but-empty sorted sets behave as empty sources.
+    try st.db(0).putEntry("zr:empty", .{ .value = .{ .zset = store_mod.ZSet.init(alloc) } });
+    try std.testing.expectEqual(Status.found, Default.zsetLen(&sess, "zr:empty", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:empty", "a", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+    try std.testing.expectEqual(Status.found, Default.zsetEntriesPage(&sess, "zr:empty", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.found, Default.zsetRandomEntry(&sess, "zr:empty", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:empty", 3, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:empty" }, .union_, &weights, .sum, &prod));
+    try expectZSetEntries(prod.entries, &z1);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:empty" }, .inter, &weights, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:empty", "zr:z1" }, .diff, &[_]f64{}, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetInterCard(&sess, &.{ "zr:z1", "zr:empty" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+
+    // Wrong types are rejected by every read API, and set operations report
+    // wrong_type even when an earlier key is missing.
+    _ = try Default.upsertString(&sess, "zr:str", .{ .value = "text" });
+    try std.testing.expectEqual(Status.wrong_type, Default.zsetLen(&sess, "zr:str", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.wrong_type, Default.zsetScore(&sess, "zr:str", "a", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+    try std.testing.expectEqual(Status.wrong_type, Default.zsetEntriesPage(&sess, "zr:str", 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(@as(u64, 0), page.next_cursor);
+    try std.testing.expectEqual(Status.wrong_type, Default.zsetRandomEntry(&sess, "zr:str", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    try std.testing.expectEqual(Status.wrong_type, Default.zsetRandomDistinct(&sess, "zr:str", 2, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:str" }, .union_, &weights, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:missing", "zr:str" }, .union_, &weights, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 0), prod.entries.len);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:z1", "zr:str" }, .inter, &weights, .sum, &prod));
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:str", "zr:z1" }, .diff, &[_]f64{}, .sum, &prod));
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:missing", "zr:str" }, .diff, &[_]f64{}, .sum, &prod));
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetInterCard(&sess, &.{ "zr:z1", "zr:str" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetInterCard(&sess, &.{ "zr:missing", "zr:str" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "zr:str"));
+
+    // Larger sorted sets are scanned without snapshot copies; operations and
+    // intersections work over their live maps.
+    var big_refs: [120][]const u8 = undefined;
+    var big_bufs: [120][8]u8 = undefined;
+    var big_entries: [120]ZSetEntry = undefined;
+    for (0..120) |idx| {
+        big_refs[idx] = try std.fmt.bufPrint(&big_bufs[idx], "m{d}", .{idx});
+        big_entries[idx] = .{ .member = big_refs[idx], .score = @floatFromInt(idx) };
+    }
+    const big_add = try Default.zsetAddEntries(&sess, "zr:big", &big_entries);
+    try std.testing.expectEqual(ZSetAddStatus.created, big_add.status);
+    try std.testing.expectEqual(@as(usize, 120), big_add.added);
+    const sub_add = try Default.zsetAddEntries(&sess, "zr:bigsub", big_entries[20..90]);
+    try std.testing.expectEqual(ZSetAddStatus.created, sub_add.status);
+    try std.testing.expectEqual(@as(usize, 70), sub_add.added);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:big", "zr:bigsub" }, .inter, &weights, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 70), prod.entries.len);
+    try std.testing.expectEqualStrings("m20", prod.entries[0].member);
+    try std.testing.expectEqual(@as(f64, 40), prod.entries[0].score);
+    try std.testing.expectEqualStrings("m89", prod.entries[69].member);
+    try std.testing.expectEqual(@as(f64, 178), prod.entries[69].score);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zr:big", "zr:bigsub" }, .diff, &[_]f64{}, .sum, &prod));
+    try std.testing.expectEqual(@as(usize, 50), prod.entries.len);
+    try std.testing.expectEqualStrings("m0", prod.entries[0].member);
+    try std.testing.expectEqual(@as(f64, 0), prod.entries[0].score);
+    try std.testing.expectEqualStrings("m119", prod.entries[49].member);
+    try std.testing.expectEqual(@as(f64, 119), prod.entries[49].score);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetInterCard(&sess, &.{ "zr:big", "zr:bigsub" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 70), card);
+    try std.testing.expectEqual(Status.found, try Default.zsetInterCard(&sess, &.{ "zr:big", "zr:bigsub" }, 7, &card));
+    try std.testing.expectEqual(@as(usize, 7), card);
+    try std.testing.expectEqual(Status.found, Default.zsetRandomDistinct(&sess, "zr:big", 10, 17, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 6), sample_len);
+    for (sample[0..sample_len], 0..) |entry, idx| {
+        try std.testing.expectEqual(Status.found, Default.zsetScore(&sess, "zr:big", entry.member, &score));
+        try std.testing.expectEqual(entry.score, score.?);
+        for (sample[0..idx]) |prev| try std.testing.expect(!std.mem.eql(u8, prev.member, entry.member));
+    }
+
+    // Read-only APIs never bump key versions.
+    try std.testing.expectEqual(v_z1, Default.watchVersion(&sess, "zr:z1"));
+    try std.testing.expectEqual(v_z2, Default.watchVersion(&sess, "zr:z2"));
+    try std.testing.expectEqual(v_z3, Default.watchVersion(&sess, "zr:z3"));
+
+    // Purging an expired key in the same shard as a live source must not
+    // invalidate pointers collected for the operation.
+    const late_z = [_]ZSetEntry{
+        .{ .member = "c", .score = 3 },
+        .{ .member = "z", .score = 9 },
+    };
+    const es_add = try Default.zsetAddEntries(&sess, exp_src, &late_z);
+    try std.testing.expectEqual(ZSetAddStatus.created, es_add.status);
+    const ed_add = try Default.zsetAddEntries(&sess, exp_dest, &late_z);
+    try std.testing.expectEqual(ZSetAddStatus.created, ed_add.status);
+    const exp_add = try Default.zsetAddEntries(&sess, "zr:exp", &late_z);
+    try std.testing.expectEqual(ZSetAddStatus.created, exp_add.status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, exp_src, 1500));
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, exp_dest, 1500));
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zr:exp", 1500));
+    sess.setNow(1600);
+    const w110 = [_]f64{ 1, 1, 0 };
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ exp_src, "zr:z3", "zr:z3" }, .union_, &w110, .sum, &prod));
+    try expectZSetEntries(prod.entries, &z3);
+    prod.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetInterCard(&sess, &.{ exp_src, "zr:z3" }, 0, &card));
+    try std.testing.expectEqual(@as(usize, 0), card);
+    try std.testing.expectEqual(Status.not_found, Default.zsetLen(&sess, exp_src, &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.zsetScore(&sess, exp_src, "c", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+    try std.testing.expectEqual(Status.not_found, Default.zsetEntriesPage(&sess, exp_src, 0, buf[0..], &page));
+    try std.testing.expectEqual(@as(usize, 0), page.entries.len);
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomEntry(&sess, exp_src, 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomDistinct(&sess, exp_src, 2, 1, sample[0..], &sample_len));
+    try std.testing.expectEqual(@as(usize, 0), sample_len);
+    try std.testing.expectEqual(Status.not_found, Default.zsetLen(&sess, "zr:exp", &len));
+    try std.testing.expectEqual(@as(usize, 0), len);
+    try std.testing.expectEqual(Status.not_found, Default.zsetScore(&sess, "zr:exp", "c", &score));
+    try std.testing.expectEqual(@as(?f64, null), score);
+    try std.testing.expectEqual(Status.not_found, Default.zsetEntriesPage(&sess, "zr:exp", 0, buf[0..], &page));
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomEntry(&sess, "zr:exp", 1, &picked));
+    if (picked) |_| return error.Unexpected;
+    try std.testing.expectEqual(Status.not_found, Default.zsetRandomDistinct(&sess, "zr:exp", 2, 1, sample[0..], &sample_len));
+    // Replacing an expired destination recreates it as a fresh key without TTL.
+    try std.testing.expectEqual(Status.created, try Default.zsetReplaceEntries(&sess, exp_dest, &z3));
+    try expectLiveZScores(liveZSetMap(&st, exp_dest), &z3);
+    var einfo = KeyInfo{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, exp_dest, &einfo));
+    try std.testing.expectEqual(@as(?i64, null), einfo.expire_at_ms);
+    try std.testing.expectEqual(v_z1, Default.watchVersion(&sess, "zr:z1"));
+    try std.testing.expectEqual(v_z2, Default.watchVersion(&sess, "zr:z2"));
+    try std.testing.expectEqual(v_z3, Default.watchVersion(&sess, "zr:z3"));
+}
+
+test "garnet api zset incremental writes mutate live zsets in place" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try store_mod.Store.init(alloc, 2);
+    defer st.deinit();
+    var locks = striped.ShardLocks.init(io);
+    var g = locks.guard();
+    const keys = [_][]const u8{ "zw:z", "zw:z2", "zw:z3", "zw:dest", "zw:other", "zw:str", "zw:missing", "zw:new", "zw:dup", "zw:exp" };
+    for (keys) |key| g.addKey(key);
+    g.lock();
+    defer g.unlock();
+    var sess = StorageSession.init(&st, 0, 1000);
+
+    // Adding to a missing key creates it without TTL.
+    const seed = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+    };
+    const add_new = try Default.zsetAddEntries(&sess, "zw:z", &seed);
+    try std.testing.expectEqual(ZSetAddStatus.created, add_new.status);
+    try std.testing.expectEqual(@as(usize, 3), add_new.added);
+    try std.testing.expectEqual(@as(usize, 3), add_new.changed);
+    try std.testing.expectEqual(ValueType.zset, Default.valueType(&sess, "zw:z"));
+    var info = KeyInfo{};
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:z", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    const v0 = Default.watchVersion(&sess, "zw:z");
+    const map0 = liveZSetMap(&st, "zw:z");
+    const b_ptr = findZSetMemberPtr(map0, "b").?;
+    const c_ptr = findZSetMemberPtr(map0, "c").?;
+
+    // Re-adding identical scores is a no-op that does not bump the version.
+    const noop = try Default.zsetAddEntries(&sess, "zw:z", &seed);
+    try std.testing.expectEqual(ZSetAddStatus.unchanged, noop.status);
+    try std.testing.expectEqual(@as(usize, 0), noop.added);
+    try std.testing.expectEqual(@as(usize, 0), noop.changed);
+    try std.testing.expectEqual(v0, Default.watchVersion(&sess, "zw:z"));
+
+    // Existing members keep their storage; new members and score changes are
+    // applied in order (duplicates within one call update the stored score).
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zw:z", 5000));
+    const v_ttl = Default.watchVersion(&sess, "zw:z");
+    const upd = [_]ZSetEntry{
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 9 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "d", .score = 5 },
+        .{ .member = "a", .score = 1 },
+    };
+    const add_upd = try Default.zsetAddEntries(&sess, "zw:z", &upd);
+    try std.testing.expectEqual(ZSetAddStatus.updated, add_upd.status);
+    try std.testing.expectEqual(@as(usize, 1), add_upd.added);
+    try std.testing.expectEqual(@as(usize, 3), add_upd.changed);
+    const map1 = liveZSetMap(&st, "zw:z");
+    try expectLiveZScores(map1, &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 9 },
+        .{ .member = "d", .score = 5 },
+    });
+    try std.testing.expect(b_ptr == findZSetMemberPtr(map1, "b").?);
+    try std.testing.expect(c_ptr == findZSetMemberPtr(map1, "c").?);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z") != v_ttl);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:z", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+
+    // Empty input neither creates a key nor bumps an existing version.
+    const v_empty = Default.watchVersion(&sess, "zw:z");
+    const empty_existing = try Default.zsetAddEntries(&sess, "zw:z", &[_]ZSetEntry{});
+    try std.testing.expectEqual(ZSetAddStatus.unchanged, empty_existing.status);
+    try std.testing.expectEqual(v_empty, Default.watchVersion(&sess, "zw:z"));
+    const empty_missing = try Default.zsetAddEntries(&sess, "zw:missing", &[_]ZSetEntry{});
+    try std.testing.expectEqual(ZSetAddStatus.unchanged, empty_missing.status);
+    try std.testing.expect(!Default.exists(&sess, "zw:missing"));
+
+    // Adding to a non-zset key reports wrong_type and leaves the value alone.
+    _ = try Default.upsertString(&sess, "zw:str", .{ .value = "text", .expire_at_ms = 8000 });
+    const add_wrong = try Default.zsetAddEntries(&sess, "zw:str", &seed);
+    try std.testing.expectEqual(ZSetAddStatus.wrong_type, add_wrong.status);
+    try std.testing.expectEqual(@as(usize, 0), add_wrong.added);
+    try std.testing.expectEqual(@as(usize, 0), add_wrong.changed);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "zw:str"));
+    var sout = StringOutput{};
+    try std.testing.expectEqual(Status.found, Default.readString(&sess, "zw:str", &sout));
+    try std.testing.expectEqualStrings("text", sout.value);
+
+    // Member removal reports every outcome and deletes emptied keys.
+    const rm_missing = Default.zsetRemoveMembers(&sess, "zw:missing", &.{"a"});
+    try std.testing.expectEqual(ZSetRemoveStatus.not_found, rm_missing.status);
+    try std.testing.expectEqual(@as(usize, 0), rm_missing.removed);
+    const rm_wrong = Default.zsetRemoveMembers(&sess, "zw:str", &.{"a"});
+    try std.testing.expectEqual(ZSetRemoveStatus.wrong_type, rm_wrong.status);
+    try std.testing.expectEqual(@as(usize, 0), rm_wrong.removed);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "zw:str"));
+    const v_rm0 = Default.watchVersion(&sess, "zw:z");
+    const rm_none = Default.zsetRemoveMembers(&sess, "zw:z", &.{"zz"});
+    try std.testing.expectEqual(ZSetRemoveStatus.unchanged, rm_none.status);
+    try std.testing.expectEqual(@as(usize, 0), rm_none.removed);
+    try std.testing.expectEqual(v_rm0, Default.watchVersion(&sess, "zw:z"));
+    const rm_one = Default.zsetRemoveMembers(&sess, "zw:z", &.{ "b", "zz", "b" });
+    try std.testing.expectEqual(ZSetRemoveStatus.updated, rm_one.status);
+    try std.testing.expectEqual(@as(usize, 1), rm_one.removed);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z") != v_rm0);
+    try expectLiveZScores(liveZSetMap(&st, "zw:z"), &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "c", .score = 9 },
+        .{ .member = "d", .score = 5 },
+    });
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:z", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+    const v_rm_all = Default.watchVersion(&sess, "zw:z");
+    const rm_all = Default.zsetRemoveMembers(&sess, "zw:z", &.{ "a", "c", "d" });
+    try std.testing.expectEqual(ZSetRemoveStatus.deleted, rm_all.status);
+    try std.testing.expectEqual(@as(usize, 3), rm_all.removed);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z") != v_rm_all);
+    try std.testing.expect(st.db(0).entryPtr("zw:z") == null);
+    try std.testing.expectEqual(ValueType.none, Default.valueType(&sess, "zw:z"));
+
+    // Popping min/max returns owned entries in pop order, preserves TTL while
+    // entries remain, and deletes the key when the last member is popped.
+    const pop_seed = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "e", .score = 5 },
+    };
+    const pop_add = try Default.zsetAddEntries(&sess, "zw:z2", &pop_seed);
+    try std.testing.expectEqual(ZSetAddStatus.created, pop_add.status);
+    try std.testing.expectEqual(@as(usize, 5), pop_add.added);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zw:z2", 5000));
+    const vp0 = Default.watchVersion(&sess, "zw:z2");
+    var popped = ZSetOutput{};
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z2", true, 0, &popped));
+    try std.testing.expectEqual(@as(usize, 0), popped.entries.len);
+    popped.deinit(alloc);
+    try std.testing.expectEqual(vp0, Default.watchVersion(&sess, "zw:z2"));
+
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z2", true, 2, &popped));
+    try expectZSetEntries(popped.entries, &.{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+    });
+    popped.deinit(alloc);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z2") != vp0);
+    try expectLiveZScores(liveZSetMap(&st, "zw:z2"), &.{
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "e", .score = 5 },
+    });
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:z2", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+
+    const vp1 = Default.watchVersion(&sess, "zw:z2");
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z2", false, 1, &popped));
+    try expectZSetEntries(popped.entries, &.{.{ .member = "e", .score = 5 }});
+    popped.deinit(alloc);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z2") != vp1);
+    try expectLiveZScores(liveZSetMap(&st, "zw:z2"), &.{
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+    });
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:z2", &info));
+    try std.testing.expectEqual(@as(?i64, 5000), info.expire_at_ms);
+
+    const vp2 = Default.watchVersion(&sess, "zw:z2");
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z2", false, 99, &popped));
+    try expectZSetEntries(popped.entries, &.{
+        .{ .member = "d", .score = 4 },
+        .{ .member = "c", .score = 3 },
+    });
+    try std.testing.expect(st.db(0).entryPtr("zw:z2") == null);
+    try std.testing.expectEqual(ValueType.none, Default.valueType(&sess, "zw:z2"));
+    try std.testing.expect(Default.watchVersion(&sess, "zw:z2") != vp2);
+    popped.deinit(alloc);
+    try std.testing.expectEqual(Status.not_found, try Default.zsetPopMinMax(&sess, alloc, "zw:z2", true, 1, &popped));
+    try std.testing.expectEqual(@as(usize, 0), popped.entries.len);
+    popped.deinit(alloc);
+    try std.testing.expectEqual(Status.wrong_type, try Default.zsetPopMinMax(&sess, alloc, "zw:str", true, 1, &popped));
+    try std.testing.expectEqual(@as(usize, 0), popped.entries.len);
+    popped.deinit(alloc);
+    try std.testing.expectEqual(ValueType.string, Default.valueType(&sess, "zw:str"));
+
+    // Equal scores order by member: min pops ascending, max pops descending.
+    const tie = [_]ZSetEntry{
+        .{ .member = "m2", .score = 1 },
+        .{ .member = "m1", .score = 1 },
+        .{ .member = "m3", .score = 1 },
+    };
+    const tie_add = try Default.zsetAddEntries(&sess, "zw:z3", &tie);
+    try std.testing.expectEqual(ZSetAddStatus.created, tie_add.status);
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z3", true, 1, &popped));
+    try expectZSetEntries(popped.entries, &.{.{ .member = "m1", .score = 1 }});
+    popped.deinit(alloc);
+    try std.testing.expectEqual(Status.found, try Default.zsetPopMinMax(&sess, alloc, "zw:z3", false, 1, &popped));
+    try expectZSetEntries(popped.entries, &.{.{ .member = "m3", .score = 1 }});
+    popped.deinit(alloc);
+    try expectLiveZScores(liveZSetMap(&st, "zw:z3"), &.{.{ .member = "m2", .score = 1 }});
+
+    // Replacement keeps existing member bytes, collapses duplicates with the
+    // last score winning, clears TTL, and bumps the version.
+    const dseed = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+    };
+    const dest_add = try Default.zsetAddEntries(&sess, "zw:dest", &dseed);
+    try std.testing.expectEqual(ZSetAddStatus.created, dest_add.status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zw:dest", 5000));
+    const vd0 = Default.watchVersion(&sess, "zw:dest");
+    const dest_map0 = liveZSetMap(&st, "zw:dest");
+    const d_b_ptr = findZSetMemberPtr(dest_map0, "b").?;
+    const d_c_ptr = findZSetMemberPtr(dest_map0, "c").?;
+    const repl = [_]ZSetEntry{
+        .{ .member = "b", .score = 20 },
+        .{ .member = "b", .score = 25 },
+        .{ .member = "c", .score = 30 },
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 50 },
+    };
+    try std.testing.expectEqual(Status.updated, try Default.zsetReplaceEntries(&sess, "zw:dest", &repl));
+    const dest_map1 = liveZSetMap(&st, "zw:dest");
+    try expectLiveZScores(dest_map1, &.{
+        .{ .member = "b", .score = 25 },
+        .{ .member = "c", .score = 30 },
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 50 },
+    });
+    try std.testing.expect(d_b_ptr == findZSetMemberPtr(dest_map1, "b").?);
+    try std.testing.expect(d_c_ptr == findZSetMemberPtr(dest_map1, "c").?);
+    try std.testing.expect(findZSetMemberPtr(dest_map1, "a") == null);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:dest", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:dest") != vd0);
+
+    const d_e_ptr = findZSetMemberPtr(dest_map1, "e").?;
+    const dup_repl = [_]ZSetEntry{
+        .{ .member = "e", .score = 50 },
+        .{ .member = "e", .score = 55 },
+        .{ .member = "d", .score = 40 },
+    };
+    try std.testing.expectEqual(Status.updated, try Default.zsetReplaceEntries(&sess, "zw:dest", &dup_repl));
+    const dest_map2 = liveZSetMap(&st, "zw:dest");
+    try expectLiveZScores(dest_map2, &.{
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 55 },
+    });
+    try std.testing.expect(d_e_ptr == findZSetMemberPtr(dest_map2, "e").?);
+
+    // dest == source through set operations: retained members keep bytes and
+    // the other source is untouched.
+    const other = [_]ZSetEntry{
+        .{ .member = "e", .score = 5 },
+        .{ .member = "x", .score = 60 },
+    };
+    const other_add = try Default.zsetAddEntries(&sess, "zw:other", &other);
+    try std.testing.expectEqual(ZSetAddStatus.created, other_add.status);
+    const v_other = Default.watchVersion(&sess, "zw:other");
+    const w11 = [_]f64{ 1, 1 };
+    var opres = ZSetOpResult{};
+    try std.testing.expectEqual(Status.found, try Default.zsetOpEntries(&sess, alloc, &.{ "zw:dest", "zw:other" }, .union_, &w11, .sum, &opres));
+    try expectZSetEntries(opres.entries, &.{
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 60 },
+        .{ .member = "x", .score = 60 },
+    });
+    try std.testing.expectEqual(Status.updated, try Default.zsetReplaceEntries(&sess, "zw:dest", opres.entries));
+    opres.deinit(alloc);
+    const dest_map3 = liveZSetMap(&st, "zw:dest");
+    try expectLiveZScores(dest_map3, &.{
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 60 },
+        .{ .member = "x", .score = 60 },
+    });
+    try std.testing.expect(d_e_ptr == findZSetMemberPtr(dest_map3, "e").?);
+    try expectLiveZScores(liveZSetMap(&st, "zw:other"), &other);
+    try std.testing.expectEqual(v_other, Default.watchVersion(&sess, "zw:other"));
+
+    // Empty results delete any destination type and bump the version; missing
+    // destinations report not_found without bumping.
+    const v_dest = Default.watchVersion(&sess, "zw:dest");
+    try std.testing.expectEqual(Status.deleted, try Default.zsetReplaceEntries(&sess, "zw:dest", &[_]ZSetEntry{}));
+    try std.testing.expect(st.db(0).entryPtr("zw:dest") == null);
+    try std.testing.expectEqual(ValueType.none, Default.valueType(&sess, "zw:dest"));
+    try std.testing.expect(Default.watchVersion(&sess, "zw:dest") != v_dest);
+    const v_missing = Default.watchVersion(&sess, "zw:missing");
+    try std.testing.expectEqual(Status.not_found, try Default.zsetReplaceEntries(&sess, "zw:missing", &[_]ZSetEntry{}));
+    try std.testing.expectEqual(v_missing, Default.watchVersion(&sess, "zw:missing"));
+    try std.testing.expect(!Default.exists(&sess, "zw:missing"));
+
+    // Non-empty replacement creates missing keys, overwrites other types, and
+    // collapses duplicate members with the last score winning.
+    const xy = [_]ZSetEntry{
+        .{ .member = "x", .score = 1 },
+        .{ .member = "y", .score = 2 },
+    };
+    try std.testing.expectEqual(Status.created, try Default.zsetReplaceEntries(&sess, "zw:new", &xy));
+    try expectLiveZScores(liveZSetMap(&st, "zw:new"), &xy);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:new", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    const dup_new = [_]ZSetEntry{
+        .{ .member = "m1", .score = 1 },
+        .{ .member = "m2", .score = 2 },
+        .{ .member = "m1", .score = 3 },
+    };
+    try std.testing.expectEqual(Status.created, try Default.zsetReplaceEntries(&sess, "zw:dup", &dup_new));
+    try expectLiveZScores(liveZSetMap(&st, "zw:dup"), &.{
+        .{ .member = "m1", .score = 3 },
+        .{ .member = "m2", .score = 2 },
+    });
+    _ = try Default.upsertString(&sess, "zw:str", .{ .value = "text", .expire_at_ms = 9000 });
+    const v_str = Default.watchVersion(&sess, "zw:str");
+    try std.testing.expectEqual(Status.deleted, try Default.zsetReplaceEntries(&sess, "zw:str", &[_]ZSetEntry{}));
+    try std.testing.expect(st.db(0).entryPtr("zw:str") == null);
+    try std.testing.expectEqual(ValueType.none, Default.valueType(&sess, "zw:str"));
+    try std.testing.expect(Default.watchVersion(&sess, "zw:str") != v_str);
+    _ = try Default.upsertString(&sess, "zw:str", .{ .value = "again", .expire_at_ms = 9000 });
+    const v_str2 = Default.watchVersion(&sess, "zw:str");
+    try std.testing.expectEqual(Status.updated, try Default.zsetReplaceEntries(&sess, "zw:str", &xy));
+    try expectLiveZScores(liveZSetMap(&st, "zw:str"), &xy);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:str", &info));
+    try std.testing.expectEqual(ValueType.zset, info.value_type);
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    try std.testing.expect(Default.watchVersion(&sess, "zw:str") != v_str2);
+
+    // Expired keys are treated as absent by writes and recreated without TTL.
+    const old = [_]ZSetEntry{.{ .member = "old", .score = 1 }};
+    const exp_add = try Default.zsetAddEntries(&sess, "zw:exp", &old);
+    try std.testing.expectEqual(ZSetAddStatus.created, exp_add.status);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zw:exp", 1500));
+    sess.setNow(1600);
+    const exp_rm = Default.zsetRemoveMembers(&sess, "zw:exp", &.{"old"});
+    try std.testing.expectEqual(ZSetRemoveStatus.not_found, exp_rm.status);
+    try std.testing.expectEqual(@as(usize, 0), exp_rm.removed);
+    try std.testing.expectEqual(Status.not_found, try Default.zsetPopMinMax(&sess, alloc, "zw:exp", true, 1, &popped));
+    try std.testing.expectEqual(@as(usize, 0), popped.entries.len);
+    popped.deinit(alloc);
+    const fresh = [_]ZSetEntry{.{ .member = "fresh", .score = 5 }};
+    const exp_add2 = try Default.zsetAddEntries(&sess, "zw:exp", &fresh);
+    try std.testing.expectEqual(ZSetAddStatus.created, exp_add2.status);
+    try std.testing.expectEqual(@as(usize, 1), exp_add2.added);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:exp", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    try expectLiveZScores(liveZSetMap(&st, "zw:exp"), &fresh);
+    try std.testing.expectEqual(Status.updated, Default.setExpireAt(&sess, "zw:exp", 1500));
+    const exp_repl = [_]ZSetEntry{
+        .{ .member = "r1", .score = 1 },
+        .{ .member = "r2", .score = 2 },
+    };
+    try std.testing.expectEqual(Status.created, try Default.zsetReplaceEntries(&sess, "zw:exp", &exp_repl));
+    try expectLiveZScores(liveZSetMap(&st, "zw:exp"), &exp_repl);
+    try std.testing.expectEqual(Status.found, Default.keyInfo(&sess, "zw:exp", &info));
+    try std.testing.expectEqual(@as(?i64, null), info.expire_at_ms);
+    sess.setNow(1000);
+
+    // Allocation failures before commit leave the destination untouched.
+    var saw_add_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        try zsetOomAdd(io, fail_index, &saw_add_oom);
+    }
+    try std.testing.expect(saw_add_oom);
+    var saw_pop_oom = false;
+    fail_index = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        try zsetOomPop(io, fail_index, &saw_pop_oom);
+    }
+    try std.testing.expect(saw_pop_oom);
+    var saw_repl_oom = false;
+    fail_index = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        try zsetOomReplace(io, fail_index, &saw_repl_oom);
+    }
+    try std.testing.expect(saw_repl_oom);
+}
+
+fn zsetOomAdd(io: anytype, fail_index: usize, saw_oom: *bool) !void {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+    const f_alloc = fa.allocator();
+    var st2 = store_mod.Store.init(f_alloc, 2) catch return;
+    defer st2.deinit();
+    var locks2 = striped.ShardLocks.init(io);
+    var g2 = locks2.guard();
+    g2.addKey("oa:z");
+    g2.lock();
+    defer g2.unlock();
+    var sess2 = StorageSession.init(&st2, 0, 1000);
+    const base = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+    };
+    const seeded = Default.zsetAddEntries(&sess2, "oa:z", &base) catch return;
+    if (seeded.status != .created) return;
+    if (Default.setExpireAt(&sess2, "oa:z", 5000) != .updated) return;
+    const v_before = Default.watchVersion(&sess2, "oa:z");
+    const next = [_]ZSetEntry{
+        .{ .member = "b", .score = 20 },
+        .{ .member = "c", .score = 3 },
+        .{ .member = "d", .score = 4 },
+        .{ .member = "e", .score = 5 },
+    };
+    if (Default.zsetAddEntries(&sess2, "oa:z", &next)) |outcome| {
+        try std.testing.expectEqual(ZSetAddStatus.updated, outcome.status);
+        try std.testing.expectEqual(@as(usize, 2), outcome.added);
+        try std.testing.expectEqual(@as(usize, 3), outcome.changed);
+        try expectLiveZScores(liveZSetMap(&st2, "oa:z"), &.{
+            .{ .member = "a", .score = 1 },
+            .{ .member = "b", .score = 20 },
+            .{ .member = "c", .score = 3 },
+            .{ .member = "d", .score = 4 },
+            .{ .member = "e", .score = 5 },
+        });
+        var oinfo = KeyInfo{};
+        try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "oa:z", &oinfo));
+        try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            saw_oom.* = true;
+            try expectLiveZScores(liveZSetMap(&st2, "oa:z"), &base);
+            try std.testing.expectEqual(v_before, Default.watchVersion(&sess2, "oa:z"));
+            var oinfo = KeyInfo{};
+            try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "oa:z", &oinfo));
+            try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+        },
+    }
+}
+
+fn zsetOomPop(io: anytype, fail_index: usize, saw_oom: *bool) !void {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+    const f_alloc = fa.allocator();
+    var st2 = store_mod.Store.init(f_alloc, 2) catch return;
+    defer st2.deinit();
+    var locks2 = striped.ShardLocks.init(io);
+    var g2 = locks2.guard();
+    g2.addKey("op:z");
+    g2.lock();
+    defer g2.unlock();
+    var sess2 = StorageSession.init(&st2, 0, 1000);
+    const base = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+    };
+    const seeded = Default.zsetAddEntries(&sess2, "op:z", &base) catch return;
+    if (seeded.status != .created) return;
+    if (Default.setExpireAt(&sess2, "op:z", 5000) != .updated) return;
+    const v_before = Default.watchVersion(&sess2, "op:z");
+    var popped = ZSetOutput{};
+    if (Default.zsetPopMinMax(&sess2, f_alloc, "op:z", true, 2, &popped)) |status| {
+        defer popped.deinit(f_alloc);
+        try std.testing.expectEqual(Status.found, status);
+        try expectZSetEntries(popped.entries, &.{
+            .{ .member = "a", .score = 1 },
+            .{ .member = "b", .score = 2 },
+        });
+        try expectLiveZScores(liveZSetMap(&st2, "op:z"), &.{.{ .member = "c", .score = 3 }});
+        try std.testing.expect(Default.watchVersion(&sess2, "op:z") != v_before);
+        var oinfo = KeyInfo{};
+        try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "op:z", &oinfo));
+        try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            saw_oom.* = true;
+            try std.testing.expectEqual(@as(usize, 0), popped.entries.len);
+            try expectLiveZScores(liveZSetMap(&st2, "op:z"), &base);
+            try std.testing.expectEqual(v_before, Default.watchVersion(&sess2, "op:z"));
+            var oinfo = KeyInfo{};
+            try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "op:z", &oinfo));
+            try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+        },
+    }
+}
+
+fn zsetOomReplace(io: anytype, fail_index: usize, saw_oom: *bool) !void {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+    const f_alloc = fa.allocator();
+    var st2 = store_mod.Store.init(f_alloc, 2) catch return;
+    defer st2.deinit();
+    var locks2 = striped.ShardLocks.init(io);
+    var g2 = locks2.guard();
+    g2.addKey("or:z");
+    g2.lock();
+    defer g2.unlock();
+    var sess2 = StorageSession.init(&st2, 0, 1000);
+    const base = [_]ZSetEntry{
+        .{ .member = "a", .score = 1 },
+        .{ .member = "b", .score = 2 },
+        .{ .member = "c", .score = 3 },
+    };
+    const seeded = Default.zsetAddEntries(&sess2, "or:z", &base) catch return;
+    if (seeded.status != .created) return;
+    if (Default.setExpireAt(&sess2, "or:z", 5000) != .updated) return;
+    const v_before = Default.watchVersion(&sess2, "or:z");
+    const next = [_]ZSetEntry{
+        .{ .member = "b", .score = 20 },
+        .{ .member = "c", .score = 30 },
+        .{ .member = "d", .score = 40 },
+        .{ .member = "e", .score = 50 },
+    };
+    if (Default.zsetReplaceEntries(&sess2, "or:z", &next)) |status| {
+        try std.testing.expectEqual(Status.updated, status);
+        try expectLiveZScores(liveZSetMap(&st2, "or:z"), &next);
+        var oinfo = KeyInfo{};
+        try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "or:z", &oinfo));
+        try std.testing.expectEqual(@as(?i64, null), oinfo.expire_at_ms);
+        try std.testing.expect(Default.watchVersion(&sess2, "or:z") != v_before);
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            saw_oom.* = true;
+            try expectLiveZScores(liveZSetMap(&st2, "or:z"), &base);
+            try std.testing.expectEqual(v_before, Default.watchVersion(&sess2, "or:z"));
+            var oinfo = KeyInfo{};
+            try std.testing.expectEqual(Status.found, Default.keyInfo(&sess2, "or:z", &oinfo));
+            try std.testing.expectEqual(@as(?i64, 5000), oinfo.expire_at_ms);
+        },
+    }
+}
+
+fn expectZSetEntries(entries: []const ZSetEntry, expected: []const ZSetEntry) !void {
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, 0..) |want, i| {
+        try std.testing.expectEqualStrings(want.member, entries[i].member);
+        try std.testing.expectEqual(want.score, entries[i].score);
+    }
+}
+
+fn liveZSetMap(st: *store_mod.Store, key: []const u8) *std.StringHashMap(f64) {
+    const e = st.db(0).entryPtr(key).?;
+    return switch (e.value) {
+        .zset => |*z| &z.scores,
+        else => unreachable,
+    };
+}
+
+fn expectLiveZScores(map: *std.StringHashMap(f64), expected: []const ZSetEntry) !void {
+    try std.testing.expectEqual(expected.len, map.count());
+    for (expected) |want| {
+        const score = map.get(want.member) orelse return error.Unexpected;
+        try std.testing.expectEqual(want.score, score);
+    }
+}
+
+fn findZSetMemberPtr(map: *std.StringHashMap(f64), member: []const u8) ?[*]const u8 {
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, member)) return kv.key_ptr.*.ptr;
+    }
+    return null;
 }
