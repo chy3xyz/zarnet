@@ -9,7 +9,6 @@ const Server = c.Server;
 const Client = c.Client;
 const Out = c.Out;
 const CommandId = specs.CommandId;
-const ZEntry = c.ZEntry;
 
 const ZRangeFlags = struct {
     by_score: bool,
@@ -66,12 +65,22 @@ fn lexInBounds(member: []const u8, min: LexBound, max: LexBound) bool {
     return hi;
 }
 
+fn entryScoreLess(_: void, a: c.ZSetEntry, b: c.ZSetEntry) bool {
+    if (a.score < b.score) return true;
+    if (a.score > b.score) return false;
+    return std.mem.order(u8, a.member, b.member) == .lt;
+}
+
+fn entryMemberLess(_: void, a: c.ZSetEntry, b: c.ZSetEntry) bool {
+    return std.mem.order(u8, a.member, b.member) == .lt;
+}
+
 fn scoreBulk(out: *Out, score: f64) !void {
     // RESP2: bulk string; RESP3: native double.
     try out.double(score);
 }
 
-fn emitEntries(out: *Out, entries: []const ZEntry, withscores: bool) !void {
+fn emitEntries(out: *Out, entries: []const c.ZSetEntry, withscores: bool) !void {
     if (!withscores) {
         try out.arrayLen(entries.len);
         for (entries) |e| try out.bulk(e.member);
@@ -162,10 +171,38 @@ fn parseZRangeFlags(args: []const []const u8, opt_start: usize, allow_withscores
     return f;
 }
 
+const ZRead = enum { found, missing, wrong_type };
+
+/// Collect all live entries of a sorted set into borrowed pairs via the
+/// page API. Member slices stay valid while the shard lock is held; no
+/// member bytes are copied and the caller only owns the list buffer.
+fn collectZSet(
+    srv: *Server,
+    sess: *const c.StorageSession,
+    key: []const u8,
+    list: *std.ArrayList(c.ZSetEntry),
+) !ZRead {
+    var buf: [64]c.ZSetEntry = undefined;
+    var cur: u64 = 0;
+    while (true) {
+        var page = c.ZSetPage{};
+        switch (c.GarnetApi.zsetEntriesPage(sess, key, cur, buf[0..], &page)) {
+            .found => {},
+            .not_found => return .missing,
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+        for (page.entries) |entry| try list.append(srv.gpa, entry);
+        cur = page.next_cursor;
+        if (cur == 0) break;
+    }
+    return .found;
+}
+
 fn handleZRangeMode(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out, flags: ZRangeFlags) !void {
-    var zout = c.ZSetOutput{};
-    defer zout.deinit(srv.gpa);
-    switch (try readZSetKey(srv, sess, args[1], &zout)) {
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
+    switch (try collectZSet(srv, sess, args[1], &entries)) {
         .missing => {
             try out.arrayLen(0);
             return;
@@ -176,7 +213,7 @@ fn handleZRangeMode(srv: *Server, sess: *const c.StorageSession, args: []const [
         },
         .found => {},
     }
-    const entries = zout.entries;
+    const list = entries.items;
     const rev = flags.rev;
     if (flags.by_score) {
         const min_s = if (rev) args[3] else args[2];
@@ -189,16 +226,15 @@ fn handleZRangeMode(srv: *Server, sess: *const c.StorageSession, args: []const [
             try c.floatErr(out);
             return;
         };
-        const sorted = try snapshotByScore(srv.gpa, entries);
-        defer srv.gpa.free(sorted);
-        var selected: std.ArrayList(ZEntry) = .empty;
+        std.mem.sort(c.ZSetEntry, list, {}, entryScoreLess);
+        var selected: std.ArrayList(c.ZSetEntry) = .empty;
         defer selected.deinit(srv.gpa);
         var seen: i64 = 0;
         var emitted: i64 = 0;
         const cnt = flags.limit_count orelse -1;
         var idx: usize = 0;
-        while (idx < sorted.len) : (idx += 1) {
-            const entry = if (rev) sorted[sorted.len - 1 - idx] else sorted[idx];
+        while (idx < list.len) : (idx += 1) {
+            const entry = if (rev) list[list.len - 1 - idx] else list[idx];
             if (!scoreInBounds(entry.score, min, max)) continue;
             if (seen < flags.limit_offset) {
                 seen += 1;
@@ -223,16 +259,15 @@ fn handleZRangeMode(srv: *Server, sess: *const c.StorageSession, args: []const [
             try out.err("ERR min or max not valid string range item");
             return;
         };
-        // readZSet snapshots are already sorted by member, so BYLEX needs no
-        // extra sort; REV walks the snapshot from the end.
+        std.mem.sort(c.ZSetEntry, list, {}, entryMemberLess);
         var out_members: std.ArrayList([]const u8) = .empty;
         defer out_members.deinit(srv.gpa);
         var seen: i64 = 0;
         var emitted: i64 = 0;
         const cnt = flags.limit_count orelse -1;
         var idx: usize = 0;
-        while (idx < entries.len) : (idx += 1) {
-            const m = if (rev) entries[entries.len - 1 - idx].member else entries[idx].member;
+        while (idx < list.len) : (idx += 1) {
+            const m = if (rev) list[list.len - 1 - idx].member else list[idx].member;
             if (!lexInBounds(m, min, max)) continue;
             if (seen < flags.limit_offset) {
                 seen += 1;
@@ -255,262 +290,14 @@ fn handleZRangeMode(srv: *Server, sess: *const c.StorageSession, args: []const [
         try c.integerErr(out);
         return;
     };
-    const sorted = try snapshotByScore(srv.gpa, entries);
-    defer srv.gpa.free(sorted);
-    if (rev) std.mem.reverse(ZEntry, sorted);
-    const r = util.normalizeRange(start, stop, sorted.len);
+    std.mem.sort(c.ZSetEntry, list, {}, entryScoreLess);
+    if (rev) std.mem.reverse(c.ZSetEntry, list);
+    const r = util.normalizeRange(start, stop, list.len);
     if (r.empty) {
         try out.arrayLen(0);
     } else {
-        try emitEntries(out, sorted[r.start .. r.stop + 1], flags.withscores);
+        try emitEntries(out, list[r.start .. r.stop + 1], flags.withscores);
     }
-}
-
-// ---------------------------------------------------------------------------
-// GarnetApi-backed helpers and pure logic for sorted-set set operations
-// ---------------------------------------------------------------------------
-
-const ReadOutcome = enum { found, missing, wrong_type };
-
-fn readZSetKey(
-    srv: *Server,
-    sess: *const c.StorageSession,
-    key: []const u8,
-    out: *c.ZSetOutput,
-) !ReadOutcome {
-    switch (try c.GarnetApi.readZSet(sess, srv.gpa, key, out)) {
-        .found => return .found,
-        .not_found => return .missing,
-        .wrong_type => return .wrong_type,
-        else => unreachable,
-    }
-}
-
-/// Convert an owned readZSet snapshot (sorted by member) into a scratch
-/// array sorted by (score, member). Members stay borrowed from the snapshot.
-fn snapshotByScore(alloc: std.mem.Allocator, entries: []const c.ZSetEntry) ![]ZEntry {
-    const sorted = try alloc.alloc(ZEntry, entries.len);
-    for (entries, 0..) |e, idx| sorted[idx] = .{ .member = e.member, .score = e.score };
-    std.mem.sort(ZEntry, sorted, {}, zEntryLess);
-    return sorted;
-}
-
-/// Materialize a member->score working map into upsert input. Member slices
-/// stay borrowed from the map keys' owners (snapshots or command args).
-fn mapToEntries(alloc: std.mem.Allocator, scores: *const std.StringHashMap(f64)) ![]c.ZSetEntry {
-    const entries = try alloc.alloc(c.ZSetEntry, scores.count());
-    var idx: usize = 0;
-    var it = scores.iterator();
-    while (it.next()) |kv| : (idx += 1) {
-        entries[idx] = .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* };
-    }
-    return entries;
-}
-
-/// Write a mutation result through GarnetApi. Empty entries delete the key
-/// (bumping its version); non-empty entries replace the zset and preserve the
-/// caller-provided TTL.
-fn writeZSetEntries(
-    sess: *const c.StorageSession,
-    key: []const u8,
-    entries: []const c.ZSetEntry,
-    expire_at_ms: ?i64,
-) !void {
-    _ = try c.GarnetApi.upsertZSet(sess, key, .{
-        .entries = entries,
-        .expire_at_ms = expire_at_ms,
-        .overwrite = false,
-    });
-}
-
-const ZSnap = struct {
-    out: c.ZSetOutput = .{},
-    found: bool = false,
-};
-
-fn loadSnaps(
-    srv: *Server,
-    sess: *const c.StorageSession,
-    keys: []const []const u8,
-    snaps: *std.ArrayList(ZSnap),
-    out: *Out,
-) !bool {
-    for (keys) |key| {
-        var so = c.ZSetOutput{};
-        switch (try readZSetKey(srv, sess, key, &so)) {
-            .found => snaps.append(srv.gpa, .{ .out = so, .found = true }) catch |err| {
-                so.deinit(srv.gpa);
-                return err;
-            },
-            .missing => try snaps.append(srv.gpa, .{ .out = .{}, .found = false }),
-            .wrong_type => {
-                try c.wrongType(out);
-                return false;
-            },
-        }
-    }
-    return true;
-}
-
-fn freeSnaps(alloc: std.mem.Allocator, snaps: *std.ArrayList(ZSnap)) void {
-    for (snaps.items) |*s| {
-        if (s.found) s.out.deinit(alloc);
-    }
-    snaps.deinit(alloc);
-}
-
-/// Binary search a snapshot produced by GarnetApi.readZSet (sorted by member).
-fn findEntryIndex(entries: []const c.ZSetEntry, member: []const u8) ?usize {
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        switch (std.mem.order(u8, entries[mid].member, member)) {
-            .lt => lo = mid + 1,
-            .gt => hi = mid,
-            .eq => return mid,
-        }
-    }
-    return null;
-}
-
-fn findScore(entries: []const c.ZSetEntry, member: []const u8) ?f64 {
-    const idx = findEntryIndex(entries, member) orelse return null;
-    return entries[idx].score;
-}
-
-fn zEntryLess(_: void, a: c.ZEntry, b: c.ZEntry) bool {
-    if (a.score < b.score) return true;
-    if (a.score > b.score) return false;
-    return std.mem.order(u8, a.member, b.member) == .lt;
-}
-
-fn memberLexLess(_: void, a: c.ZEntry, b: c.ZEntry) bool {
-    return std.mem.order(u8, a.member, b.member) == .lt;
-}
-
-const Aggregate = enum { sum, min, max };
-
-fn combineAggregate(agg: Aggregate, acc: f64, weighted: f64) f64 {
-    return switch (agg) {
-        .sum => acc + weighted,
-        .min => @min(acc, weighted),
-        .max => @max(acc, weighted),
-    };
-}
-
-/// ZDIFF core: members of sources[0] absent from every other non-null source.
-/// Missing keys are passed as null. Every non-null source must be sorted by
-/// member (as returned by readZSet). Result is sorted by (score, member).
-fn diffEntries(alloc: std.mem.Allocator, sources: []const ?[]const c.ZSetEntry) ![]c.ZEntry {
-    var list: std.ArrayList(c.ZEntry) = .empty;
-    errdefer list.deinit(alloc);
-    if (sources.len > 0) {
-        if (sources[0]) |first| {
-            outer: for (first) |kv| {
-                var j: usize = 1;
-                while (j < sources.len) : (j += 1) {
-                    const other = sources[j] orelse continue;
-                    if (findScore(other, kv.member) != null) continue :outer;
-                }
-                try list.append(alloc, .{ .member = kv.member, .score = kv.score });
-            }
-        }
-    }
-    const slice = try list.toOwnedSlice(alloc);
-    std.mem.sort(c.ZEntry, slice, {}, zEntryLess);
-    return slice;
-}
-
-/// ZINTER/ZUNION core. For ZINTER any missing (null) source yields an empty
-/// result; for ZUNION missing sources are skipped. Weights must match sources.
-/// Weights are applied per source before aggregating; result is sorted by
-/// (score, member) to stay deterministic.
-fn combineEntries(
-    alloc: std.mem.Allocator,
-    sources: []const ?[]const c.ZSetEntry,
-    is_inter: bool,
-    weights: []const f64,
-    agg: Aggregate,
-) ![]c.ZEntry {
-    var result = std.StringHashMap(f64).init(alloc);
-    defer result.deinit();
-    if (is_inter) {
-        var any_missing = false;
-        for (sources) |s| {
-            if (s == null) {
-                any_missing = true;
-                break;
-            }
-        }
-        if (!any_missing and sources.len > 0) {
-            const base = sources[0].?;
-            outer: for (base) |kv| {
-                var agg_score = kv.score * weights[0];
-                var j: usize = 1;
-                while (j < sources.len) : (j += 1) {
-                    const sc = findScore(sources[j].?, kv.member) orelse continue :outer;
-                    agg_score = combineAggregate(agg, agg_score, sc * weights[j]);
-                }
-                try result.put(kv.member, agg_score);
-            }
-        }
-    } else {
-        for (sources, 0..) |maybe_s, idx| {
-            const s = maybe_s orelse continue;
-            for (s) |kv| {
-                const weighted = kv.score * weights[idx];
-                const gop = try result.getOrPut(kv.member);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = kv.member;
-                    gop.value_ptr.* = weighted;
-                } else {
-                    gop.value_ptr.* = combineAggregate(agg, gop.value_ptr.*, weighted);
-                }
-            }
-        }
-    }
-    var list: std.ArrayList(c.ZEntry) = .empty;
-    errdefer list.deinit(alloc);
-    var it = result.iterator();
-    while (it.next()) |kv| {
-        try list.append(alloc, .{ .member = kv.key_ptr.*, .score = kv.value_ptr.* });
-    }
-    const slice = try list.toOwnedSlice(alloc);
-    std.mem.sort(c.ZEntry, slice, {}, zEntryLess);
-    return slice;
-}
-
-/// ZINTERCARD core: cardinality of the intersection, stopping at limit when
-/// limit > 0 (0 means unlimited). Missing keys yield 0.
-fn interCard(sources: []const ?[]const c.ZSetEntry, limit: usize) usize {
-    var any_missing = false;
-    for (sources) |s| {
-        if (s == null) {
-            any_missing = true;
-            break;
-        }
-    }
-    if (any_missing or sources.len == 0) return 0;
-    var base_idx: usize = 0;
-    for (sources, 0..) |s, idx| {
-        if (s.?.len < sources[base_idx].?.len) base_idx = idx;
-    }
-    var cnt: usize = 0;
-    for (sources[base_idx].?) |kv| {
-        var present = true;
-        for (sources, 0..) |s, idx| {
-            if (idx == base_idx) continue;
-            if (findScore(s.?, kv.member) == null) {
-                present = false;
-                break;
-            }
-        }
-        if (!present) continue;
-        cnt += 1;
-        if (limit > 0 and cnt >= limit) break;
-    }
-    return cnt;
 }
 
 const msg_need_key = "ERR at least 1 input key is needed for ZUNIONSTORE/ZINTERSTORE";
@@ -535,42 +322,29 @@ fn parseNumkeys(
 
 /// Write a result through GarnetApi as destination: empty deletes any
 /// existing destination and returns 0; non-empty overwrites any type and
-/// clears the TTL. Safe when destination aliases a source because callers
-/// hold API-owned snapshots of the sources.
-fn storeResult(
-    srv: *Server,
-    sess: *const c.StorageSession,
-    dest: []const u8,
-    entries: []const c.ZEntry,
-    out: *Out,
-) !void {
+/// clears the TTL. Safe when destination aliases a source because result
+/// members borrow locked live storage and zsetReplaceEntries copies missing
+/// members before removing stale ones.
+fn storeResult(srv: *Server, sess: *const c.StorageSession, dest: []const u8, entries: []const c.ZSetEntry, out: *Out) !void {
+    _ = srv;
     if (entries.len == 0) {
-        _ = try c.GarnetApi.upsertZSet(sess, dest, .{ .entries = &[_]c.ZSetEntry{}, .overwrite = true });
+        _ = try c.GarnetApi.zsetReplaceEntries(sess, dest, &[_]c.ZSetEntry{});
         try out.int(0);
         return;
     }
-    const zentries = try srv.gpa.alloc(c.ZSetEntry, entries.len);
-    defer srv.gpa.free(zentries);
-    for (entries, 0..) |e, idx| {
-        zentries[idx] = .{ .member = e.member, .score = e.score };
-    }
-    _ = try c.GarnetApi.upsertZSet(sess, dest, .{
-        .entries = zentries,
-        .expire_at_ms = null,
-        .overwrite = true,
-    });
+    _ = try c.GarnetApi.zsetReplaceEntries(sess, dest, entries);
     try out.int(@intCast(entries.len));
 }
 
-/// Select members from a source snapshot for ZRANGESTORE, mirroring the
+/// Select members from borrowed live entries for ZRANGESTORE, mirroring the
 /// semantics of handleZRangeMode (BYSCORE / BYLEX / rank, REV, LIMIT).
-fn selectFromSnapshot(
+fn selectRangeEntries(
     srv: *Server,
-    snapshot: []const c.ZSetEntry,
+    entries: []c.ZSetEntry,
     min_arg: []const u8,
     max_arg: []const u8,
     flags: ZRangeFlags,
-    selected: *std.ArrayList(c.ZEntry),
+    selected: *std.ArrayList(c.ZSetEntry),
     out: *Out,
 ) !bool {
     const rev = flags.rev;
@@ -585,16 +359,13 @@ fn selectFromSnapshot(
             try c.floatErr(out);
             return false;
         };
-        const sorted = try srv.gpa.alloc(c.ZEntry, snapshot.len);
-        defer srv.gpa.free(sorted);
-        for (snapshot, 0..) |e, i| sorted[i] = .{ .member = e.member, .score = e.score };
-        std.mem.sort(c.ZEntry, sorted, {}, zEntryLess);
+        std.mem.sort(c.ZSetEntry, entries, {}, entryScoreLess);
         var seen: i64 = 0;
         var emitted: i64 = 0;
         const cnt = flags.limit_count orelse -1;
         var idx: usize = 0;
-        while (idx < sorted.len) : (idx += 1) {
-            const entry = if (rev) sorted[sorted.len - 1 - idx] else sorted[idx];
+        while (idx < entries.len) : (idx += 1) {
+            const entry = if (rev) entries[entries.len - 1 - idx] else entries[idx];
             if (!scoreInBounds(entry.score, min, max)) continue;
             if (seen < flags.limit_offset) {
                 seen += 1;
@@ -618,16 +389,13 @@ fn selectFromSnapshot(
             try out.err("ERR min or max not valid string range item");
             return false;
         };
-        const sorted = try srv.gpa.alloc(c.ZEntry, snapshot.len);
-        defer srv.gpa.free(sorted);
-        for (snapshot, 0..) |e, i| sorted[i] = .{ .member = e.member, .score = e.score };
-        std.mem.sort(c.ZEntry, sorted, {}, memberLexLess);
+        std.mem.sort(c.ZSetEntry, entries, {}, entryMemberLess);
         var seen: i64 = 0;
         var emitted: i64 = 0;
         const cnt = flags.limit_count orelse -1;
         var idx: usize = 0;
-        while (idx < sorted.len) : (idx += 1) {
-            const entry = if (rev) sorted[sorted.len - 1 - idx] else sorted[idx];
+        while (idx < entries.len) : (idx += 1) {
+            const entry = if (rev) entries[entries.len - 1 - idx] else entries[idx];
             if (!lexInBounds(entry.member, min, max)) continue;
             if (seen < flags.limit_offset) {
                 seen += 1;
@@ -649,14 +417,11 @@ fn selectFromSnapshot(
         try c.integerErr(out);
         return false;
     };
-    const sorted = try srv.gpa.alloc(c.ZEntry, snapshot.len);
-    defer srv.gpa.free(sorted);
-    for (snapshot, 0..) |e, i| sorted[i] = .{ .member = e.member, .score = e.score };
-    std.mem.sort(c.ZEntry, sorted, {}, zEntryLess);
-    if (rev) std.mem.reverse(c.ZEntry, sorted);
-    const r = util.normalizeRange(start, stop, sorted.len);
+    std.mem.sort(c.ZSetEntry, entries, {}, entryScoreLess);
+    if (rev) std.mem.reverse(c.ZSetEntry, entries);
+    const r = util.normalizeRange(start, stop, entries.len);
     if (!r.empty) {
-        for (sorted[r.start .. r.stop + 1]) |e| try selected.append(srv.gpa, e);
+        for (entries[r.start .. r.stop + 1]) |e| try selected.append(srv.gpa, e);
     }
     return true;
 }
@@ -689,19 +454,28 @@ fn handleZSetDiff(
             }
         }
     }
-    var snaps: std.ArrayList(ZSnap) = .empty;
-    defer freeSnaps(srv.gpa, &snaps);
-    if (!try loadSnaps(srv, sess, keys, &snaps, out)) return;
-    var sources: std.ArrayList(?[]const c.ZSetEntry) = .empty;
-    defer sources.deinit(srv.gpa);
-    for (snaps.items) |s| try sources.append(srv.gpa, if (s.found) s.out.entries else null);
-    const result = try diffEntries(srv.gpa, sources.items);
-    defer srv.gpa.free(result);
-    if (is_store) {
-        try storeResult(srv, sess, args[1], result, out);
-    } else {
-        try emitEntries(out, result, withscores);
+    var result = c.ZSetOpResult{};
+    defer result.deinit(srv.gpa);
+    switch (try c.GarnetApi.zsetOpEntries(sess, srv.gpa, keys, .diff, &[_]f64{}, .sum, &result)) {
+        .found => {},
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        else => unreachable,
     }
+    if (is_store) {
+        try storeResult(srv, sess, args[1], result.entries, out);
+    } else {
+        try emitEntries(out, result.entries, withscores);
+    }
+}
+
+fn parseCombineAggregate(tok: []const u8) ?c.ZSetAggregate {
+    if (isOption(tok, "SUM")) return .sum;
+    if (isOption(tok, "MIN")) return .min;
+    if (isOption(tok, "MAX")) return .max;
+    return null;
 }
 
 fn handleZSetCombine(
@@ -715,7 +489,7 @@ fn handleZSetCombine(
     const keys = args[2 .. 2 + nk];
     var weights: std.ArrayList(f64) = .empty;
     defer weights.deinit(srv.gpa);
-    var agg: Aggregate = .sum;
+    var agg: c.ZSetAggregate = .sum;
     var withscores = false;
     var weights_given = false;
     var i: usize = 2 + nk;
@@ -742,16 +516,10 @@ fn handleZSetCombine(
                 return;
             }
             i += 1;
-            if (isOption(args[i], "SUM")) {
-                agg = .sum;
-            } else if (isOption(args[i], "MIN")) {
-                agg = .min;
-            } else if (isOption(args[i], "MAX")) {
-                agg = .max;
-            } else {
+            agg = parseCombineAggregate(args[i]) orelse {
                 try c.syntaxErr(out);
                 return;
-            }
+            };
         } else if (isOption(args[i], "WITHSCORES")) {
             withscores = true;
         } else {
@@ -763,21 +531,32 @@ fn handleZSetCombine(
         var j: usize = 0;
         while (j < nk) : (j += 1) try weights.append(srv.gpa, 1.0);
     }
-    var snaps: std.ArrayList(ZSnap) = .empty;
-    defer freeSnaps(srv.gpa, &snaps);
-    if (!try loadSnaps(srv, sess, keys, &snaps, out)) return;
-    var sources: std.ArrayList(?[]const c.ZSetEntry) = .empty;
-    defer sources.deinit(srv.gpa);
-    for (snaps.items) |s| try sources.append(srv.gpa, if (s.found) s.out.entries else null);
-    const result = try combineEntries(srv.gpa, sources.items, is_inter, weights.items, agg);
-    defer srv.gpa.free(result);
-    try emitEntries(out, result, withscores);
+    var result = c.ZSetOpResult{};
+    defer result.deinit(srv.gpa);
+    switch (try c.GarnetApi.zsetOpEntries(
+        sess,
+        srv.gpa,
+        keys,
+        if (is_inter) .inter else .union_,
+        weights.items,
+        agg,
+        &result,
+    )) {
+        .found => {},
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        else => unreachable,
+    }
+    try emitEntries(out, result.entries, withscores);
 }
 
 /// ZUNIONSTORE/ZINTERSTORE: WEIGHTS/AGGREGATE only (WITHSCORES is a syntax
-/// error for the store variants). Sources are read through GarnetApi and the
-/// destination is written through storeResult, which deletes any destination
-/// for an empty result and overwrites/clears the TTL for a non-empty one.
+/// error for the store variants). Sources are computed over live sorted sets
+/// and the destination is written through zsetReplaceEntries, which deletes
+/// any destination for an empty result and overwrites/clears the TTL for a
+/// non-empty one.
 fn handleZSetStoreCombine(
     srv: *Server,
     sess: *const c.StorageSession,
@@ -790,7 +569,7 @@ fn handleZSetStoreCombine(
     const keys = args[3 .. 3 + nk];
     var weights: std.ArrayList(f64) = .empty;
     defer weights.deinit(srv.gpa);
-    var agg: Aggregate = .sum;
+    var agg: c.ZSetAggregate = .sum;
     var weights_given = false;
     var i: usize = 3 + nk;
     while (i < args.len) : (i += 1) {
@@ -816,16 +595,10 @@ fn handleZSetStoreCombine(
                 return;
             }
             i += 1;
-            if (isOption(args[i], "SUM")) {
-                agg = .sum;
-            } else if (isOption(args[i], "MIN")) {
-                agg = .min;
-            } else if (isOption(args[i], "MAX")) {
-                agg = .max;
-            } else {
+            agg = parseCombineAggregate(args[i]) orelse {
                 try c.syntaxErr(out);
                 return;
-            }
+            };
         } else {
             try c.syntaxErr(out);
             return;
@@ -835,15 +608,25 @@ fn handleZSetStoreCombine(
         var j: usize = 0;
         while (j < nk) : (j += 1) try weights.append(srv.gpa, 1.0);
     }
-    var snaps: std.ArrayList(ZSnap) = .empty;
-    defer freeSnaps(srv.gpa, &snaps);
-    if (!try loadSnaps(srv, sess, keys, &snaps, out)) return;
-    var sources: std.ArrayList(?[]const c.ZSetEntry) = .empty;
-    defer sources.deinit(srv.gpa);
-    for (snaps.items) |s| try sources.append(srv.gpa, if (s.found) s.out.entries else null);
-    const result = try combineEntries(srv.gpa, sources.items, is_inter, weights.items, agg);
-    defer srv.gpa.free(result);
-    try storeResult(srv, sess, dest, result, out);
+    var result = c.ZSetOpResult{};
+    defer result.deinit(srv.gpa);
+    switch (try c.GarnetApi.zsetOpEntries(
+        sess,
+        srv.gpa,
+        keys,
+        if (is_inter) .inter else .union_,
+        weights.items,
+        agg,
+        &result,
+    )) {
+        .found => {},
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        else => unreachable,
+    }
+    try storeResult(srv, sess, dest, result.entries, out);
 }
 
 fn handleZInterCard(
@@ -852,6 +635,7 @@ fn handleZInterCard(
     args: []const []const u8,
     out: *Out,
 ) !void {
+    _ = srv;
     const nk = (try parseNumkeys(args, 1, 2, "ERR numkeys should be greater than 0", out)) orelse return;
     const keys = args[2 .. 2 + nk];
     var limit: usize = 0;
@@ -873,13 +657,15 @@ fn handleZInterCard(
             return;
         }
     }
-    var snaps: std.ArrayList(ZSnap) = .empty;
-    defer freeSnaps(srv.gpa, &snaps);
-    if (!try loadSnaps(srv, sess, keys, &snaps, out)) return;
-    var sources: std.ArrayList(?[]const c.ZSetEntry) = .empty;
-    defer sources.deinit(srv.gpa);
-    for (snaps.items) |s| try sources.append(srv.gpa, if (s.found) s.out.entries else null);
-    const n = interCard(sources.items, limit);
+    var n: usize = 0;
+    switch (try c.GarnetApi.zsetInterCard(sess, keys, limit, &n)) {
+        .found => {},
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        else => unreachable,
+    }
     try out.int(@intCast(n));
 }
 
@@ -892,9 +678,10 @@ fn handleZRangeStore(
     const dest = args[1];
     const source = args[2];
     const flags = (try parseZRangeFlags(args, 5, false, out)) orelse return;
-    var zout = c.ZSetOutput{};
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
     var found = false;
-    switch (try readZSetKey(srv, sess, source, &zout)) {
+    switch (try collectZSet(srv, sess, source, &entries)) {
         .missing => {},
         .wrong_type => {
             try c.wrongType(out);
@@ -902,11 +689,10 @@ fn handleZRangeStore(
         },
         .found => found = true,
     }
-    defer if (found) zout.deinit(srv.gpa);
-    var selected: std.ArrayList(c.ZEntry) = .empty;
+    var selected: std.ArrayList(c.ZSetEntry) = .empty;
     defer selected.deinit(srv.gpa);
     if (found) {
-        if (!try selectFromSnapshot(srv, zout.entries, args[3], args[4], flags, &selected, out)) return;
+        if (!try selectRangeEntries(srv, entries.items, args[3], args[4], flags, &selected, out)) return;
     }
     try storeResult(srv, sess, dest, selected.items, out);
 }
@@ -952,41 +738,21 @@ fn handleZMpop(
     }
     for (keys) |key| {
         var zout = c.ZSetOutput{};
-        switch (try readZSetKey(srv, sess, key, &zout)) {
-            .missing => continue,
+        switch (try c.GarnetApi.zsetPopMinMax(sess, srv.gpa, key, pop_min, count, &zout)) {
+            .not_found => continue,
             .wrong_type => {
                 try c.wrongType(out);
                 return;
             },
             .found => {},
+            else => unreachable,
         }
         defer zout.deinit(srv.gpa);
         if (zout.entries.len == 0) continue;
-        const sorted = try srv.gpa.alloc(c.ZEntry, zout.entries.len);
-        defer srv.gpa.free(sorted);
-        for (zout.entries, 0..) |e, idx| sorted[idx] = .{ .member = e.member, .score = e.score };
-        std.mem.sort(c.ZEntry, sorted, {}, zEntryLess);
-        const take = @min(count, sorted.len);
-        var remaining: std.ArrayList(c.ZSetEntry) = .empty;
-        defer remaining.deinit(srv.gpa);
-        if (pop_min) {
-            try remaining.ensureTotalCapacity(srv.gpa, sorted.len - take);
-            for (sorted[take..]) |e| remaining.appendAssumeCapacity(.{ .member = e.member, .score = e.score });
-        } else {
-            try remaining.ensureTotalCapacity(srv.gpa, sorted.len - take);
-            for (sorted[0 .. sorted.len - take]) |e| remaining.appendAssumeCapacity(.{ .member = e.member, .score = e.score });
-        }
-        _ = try c.GarnetApi.upsertZSet(sess, key, .{
-            .entries = remaining.items,
-            .expire_at_ms = zout.expire_at_ms,
-            .overwrite = false,
-        });
         try out.arrayLen(2);
         try out.bulk(key);
-        try out.arrayLen(take);
-        var j: usize = 0;
-        while (j < take) : (j += 1) {
-            const entry = if (pop_min) sorted[j] else sorted[sorted.len - 1 - j];
+        try out.arrayLen(zout.entries.len);
+        for (zout.entries) |entry| {
             try out.arrayLen(2);
             try out.bulk(entry.member);
             try scoreBulk(out, entry.score);
@@ -1030,19 +796,18 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR INCR option supports a single increment-element pair");
                 return true;
             }
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
             var existed_key = false;
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
+            var key_len: usize = 0;
+            switch (c.GarnetApi.zsetLen(&sess, key, &key_len)) {
                 .wrong_type => {
                     try c.wrongType(out);
                     return true;
                 },
-                .missing => {},
+                .not_found => {},
                 .found => existed_key = true,
+                else => unreachable,
             }
-            const Change = struct { member: []const u8, score: f64 };
-            var computed: std.ArrayList(Change) = .empty;
+            var computed: std.ArrayList(c.ZSetEntry) = .empty;
             defer computed.deinit(srv.gpa);
             var j = i;
             while (j < args.len) : (j += 2) {
@@ -1055,9 +820,20 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     try out.err("ERR resulting score is not a number (NaN)");
                     return true;
                 }
-                // Option decisions use the pre-command snapshot, matching the
-                // previous live-store implementation.
-                const existing = findScore(zout.entries, member);
+                var existing: ?f64 = null;
+                if (existed_key) {
+                    switch (c.GarnetApi.zsetScore(&sess, key, member, &existing)) {
+                        .found => {},
+                        .not_found => existing = null,
+                        .wrong_type => {
+                            try c.wrongType(out);
+                            return true;
+                        },
+                        else => unreachable,
+                    }
+                }
+                // Option decisions use the pre-command state, matching the
+                // previous snapshot-based implementation.
                 if (nx and existing != null) continue;
                 if (xx and existing == null) continue;
                 var new_score = raw_score;
@@ -1077,28 +853,16 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             var incr_applied = false;
             var incr_result: f64 = 0;
             if (computed.items.len > 0) {
-                var work = std.StringHashMap(f64).init(srv.gpa);
-                defer work.deinit();
-                for (zout.entries) |e| try work.put(e.member, e.score);
-                for (computed.items) |ch_entry| {
-                    const prior = work.get(ch_entry.member);
-                    try work.put(ch_entry.member, ch_entry.score);
-                    if (prior) |old| {
-                        if (old != ch_entry.score) changed += 1;
-                    } else {
-                        added += 1;
-                        changed += 1;
-                    }
-                    if (incr) {
-                        incr_applied = true;
-                        incr_result = ch_entry.score;
-                    }
+                const outcome = try c.GarnetApi.zsetAddEntries(&sess, key, computed.items);
+                if (outcome.status == .wrong_type) {
+                    try c.wrongType(out);
+                    return true;
                 }
-                // Only write back when a member was actually added or changed.
-                if (added > 0 or changed > 0) {
-                    const new_entries = try mapToEntries(srv.gpa, &work);
-                    defer srv.gpa.free(new_entries);
-                    try writeZSetEntries(&sess, key, new_entries, if (existed_key) zout.expire_at_ms else null);
+                added = @intCast(outcome.added);
+                changed = @intCast(outcome.changed);
+                if (incr) {
+                    incr_applied = true;
+                    incr_result = computed.items[computed.items.len - 1].score;
                 }
             }
             if (incr) {
@@ -1112,12 +876,36 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
         },
 
         .ZREM => {
+            const outcome = c.GarnetApi.zsetRemoveMembers(&sess, args[1], args[2..]);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
+            }
+            try out.int(@intCast(outcome.removed));
+            return true;
+        },
+
+        .ZSCORE => {
+            var score: ?f64 = null;
+            switch (c.GarnetApi.zsetScore(&sess, args[1], args[2], &score)) {
+                .found => {
+                    if (score) |s| try scoreBulk(out, s) else try out.nil();
+                },
+                .not_found => try out.nil(),
+                .wrong_type => try c.wrongType(out),
+                else => unreachable,
+            }
+            return true;
+        },
+
+        .ZMSCORE => {
             const key = args[1];
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
-                .missing => {
-                    try out.int(0);
+            var total: usize = 0;
+            switch (c.GarnetApi.zsetLen(&sess, key, &total)) {
+                .not_found => {
+                    try out.arrayLen(args.len - 2);
+                    var k: usize = 2;
+                    while (k < args.len) : (k += 1) try out.nil();
                     return true;
                 },
                 .wrong_type => {
@@ -1125,67 +913,29 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 },
                 .found => {},
+                else => unreachable,
             }
-            var work = std.StringHashMap(f64).init(srv.gpa);
-            defer work.deinit();
-            for (zout.entries) |e| try work.put(e.member, e.score);
-            var removed: i64 = 0;
-            for (args[2..]) |m| {
-                if (work.remove(m)) removed += 1;
-            }
-            if (removed > 0) {
-                if (work.count() == 0) {
-                    try writeZSetEntries(&sess, key, &[_]c.ZSetEntry{}, zout.expire_at_ms);
-                } else {
-                    const remaining = try mapToEntries(srv.gpa, &work);
-                    defer srv.gpa.free(remaining);
-                    try writeZSetEntries(&sess, key, remaining, zout.expire_at_ms);
+            try out.arrayLen(args.len - 2);
+            for (args[2..]) |member| {
+                var score: ?f64 = null;
+                switch (c.GarnetApi.zsetScore(&sess, key, member, &score)) {
+                    .found => {
+                        if (score) |s| try scoreBulk(out, s) else try out.nil();
+                    },
+                    .not_found, .wrong_type => unreachable,
+                    else => unreachable,
                 }
-            }
-            try out.int(removed);
-            return true;
-        },
-
-        .ZSCORE => {
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => try out.nil(),
-                .wrong_type => try c.wrongType(out),
-                .found => {
-                    if (findScore(zout.entries, args[2])) |s| try scoreBulk(out, s) else try out.nil();
-                },
-            }
-            return true;
-        },
-
-        .ZMSCORE => {
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => {
-                    try out.arrayLen(args.len - 2);
-                    var i: usize = 2;
-                    while (i < args.len) : (i += 1) try out.nil();
-                },
-                .wrong_type => try c.wrongType(out),
-                .found => {
-                    try out.arrayLen(args.len - 2);
-                    for (args[2..]) |m| {
-                        if (findScore(zout.entries, m)) |s| try scoreBulk(out, s) else try out.nil();
-                    }
-                },
             }
             return true;
         },
 
         .ZCARD => {
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => try out.int(0),
+            var total: usize = 0;
+            switch (c.GarnetApi.zsetLen(&sess, args[1], &total)) {
+                .found => try out.int(@intCast(total)),
+                .not_found => try out.int(0),
                 .wrong_type => try c.wrongType(out),
-                .found => try out.int(@intCast(zout.entries.len)),
+                else => unreachable,
             }
             return true;
         },
@@ -1199,19 +949,30 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR min or max is not a float");
                 return true;
             };
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => try out.int(0),
-                .wrong_type => try c.wrongType(out),
-                .found => {
-                    var n: i64 = 0;
-                    for (zout.entries) |e| {
-                        if (scoreInBounds(e.score, min, max)) n += 1;
-                    }
-                    try out.int(n);
-                },
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = 0;
+            var n: i64 = 0;
+            while (true) {
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, args[1], cur, buf[0..], &page)) {
+                    .found => {},
+                    .not_found => {
+                        try out.int(0);
+                        return true;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
+                }
+                for (page.entries) |e| {
+                    if (scoreInBounds(e.score, min, max)) n += 1;
+                }
+                cur = page.next_cursor;
+                if (cur == 0) break;
             }
+            try out.int(n);
             return true;
         },
 
@@ -1222,10 +983,11 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try c.syntaxErr(out);
                 return true;
             }
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => {
+            const key = args[1];
+            const member = args[2];
+            var target: ?f64 = null;
+            switch (c.GarnetApi.zsetScore(&sess, key, member, &target)) {
+                .not_found => {
                     if (withscore) try out.nilArray() else try out.nil();
                     return true;
                 },
@@ -1234,26 +996,38 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 },
                 .found => {},
+                else => unreachable,
             }
-            const sorted = try snapshotByScore(srv.gpa, zout.entries);
-            defer srv.gpa.free(sorted);
-            var found: ?usize = null;
-            for (sorted, 0..) |entry, idx| {
-                if (std.mem.eql(u8, entry.member, args[2])) {
-                    found = idx;
-                    break;
-                }
-            }
-            if (found) |idx| {
-                const rank: i64 = if (rev) @intCast(sorted.len - 1 - idx) else @intCast(idx);
-                if (withscore) {
-                    try out.arrayLen(2);
-                    try out.int(rank);
-                    try scoreBulk(out, sorted[idx].score);
-                } else try out.int(rank);
-            } else {
+            const target_score = target orelse {
                 if (withscore) try out.nilArray() else try out.nil();
+                return true;
+            };
+            var rank: i64 = 0;
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = 0;
+            while (true) {
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, key, cur, buf[0..], &page)) {
+                    .found => {},
+                    .not_found, .wrong_type => unreachable,
+                    else => unreachable,
+                }
+                for (page.entries) |e| {
+                    const cmp = std.mem.order(u8, e.member, member);
+                    if (rev) {
+                        if (e.score > target_score or (e.score == target_score and cmp == .gt)) rank += 1;
+                    } else {
+                        if (e.score < target_score or (e.score == target_score and cmp == .lt)) rank += 1;
+                    }
+                }
+                cur = page.next_cursor;
+                if (cur == 0) break;
             }
+            if (withscore) {
+                try out.arrayLen(2);
+                try out.int(rank);
+                try scoreBulk(out, target_score);
+            } else try out.int(rank);
             return true;
         },
 
@@ -1336,19 +1110,30 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 try out.err("ERR min or max not valid string range item");
                 return true;
             };
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => try out.int(0),
-                .wrong_type => try c.wrongType(out),
-                .found => {
-                    var n: i64 = 0;
-                    for (zout.entries) |e| {
-                        if (lexInBounds(e.member, min, max)) n += 1;
-                    }
-                    try out.int(n);
-                },
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = 0;
+            var n: i64 = 0;
+            while (true) {
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, args[1], cur, buf[0..], &page)) {
+                    .found => {},
+                    .not_found => {
+                        try out.int(0);
+                        return true;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
+                }
+                for (page.entries) |e| {
+                    if (lexInBounds(e.member, min, max)) n += 1;
+                }
+                cur = page.next_cursor;
+                if (cur == 0) break;
             }
+            try out.int(n);
             return true;
         },
 
@@ -1363,34 +1148,29 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
             }
             const key = args[1];
             const member = args[3];
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            var existed_key = false;
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
+            var existing: ?f64 = null;
+            switch (c.GarnetApi.zsetScore(&sess, key, member, &existing)) {
                 .wrong_type => {
                     try c.wrongType(out);
                     return true;
                 },
-                .missing => {},
-                .found => existed_key = true,
+                .not_found => existing = null,
+                .found => {},
+                else => unreachable,
             }
-            const idx = findEntryIndex(zout.entries, member);
-            const old = if (idx) |k| zout.entries[k].score else 0;
+            const old = existing orelse 0;
             const next = old + delta;
             if (!c.isFinite(next)) {
                 try out.err("ERR resulting score is not a number (NaN)");
                 return true;
             }
-            if (idx == null or next != old) {
-                const entries = try srv.gpa.alloc(c.ZSetEntry, zout.entries.len + @as(usize, if (idx == null) 1 else 0));
-                defer srv.gpa.free(entries);
-                @memcpy(entries[0..zout.entries.len], zout.entries);
-                if (idx) |k| {
-                    entries[k].score = next;
-                } else {
-                    entries[zout.entries.len] = .{ .member = member, .score = next };
+            if (existing == null or next != old) {
+                const entries = [_]c.ZSetEntry{.{ .member = member, .score = next }};
+                const outcome = try c.GarnetApi.zsetAddEntries(&sess, key, &entries);
+                if (outcome.status == .wrong_type) {
+                    try c.wrongType(out);
+                    return true;
                 }
-                try writeZSetEntries(&sess, key, entries, if (existed_key) zout.expire_at_ms else null);
             }
             try scoreBulk(out, next);
             return true;
@@ -1414,11 +1194,9 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 }
                 count = @intCast(n);
             }
-            const key = args[1];
             var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
-                .missing => {
+            switch (try c.GarnetApi.zsetPopMinMax(&sess, srv.gpa, args[1], is_min, count, &zout)) {
+                .not_found => {
                     try out.arrayLen(0);
                     return true;
                 },
@@ -1427,24 +1205,16 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 },
                 .found => {},
+                else => unreachable,
             }
-            if (count == 0 or zout.entries.len == 0) {
+            defer zout.deinit(srv.gpa);
+            const take = zout.entries.len;
+            if (take == 0) {
                 try out.arrayLen(0);
                 return true;
             }
-            const sorted = try snapshotByScore(srv.gpa, zout.entries);
-            defer srv.gpa.free(sorted);
-            const take = @min(count, sorted.len);
-            var remaining: std.ArrayList(c.ZSetEntry) = .empty;
-            defer remaining.deinit(srv.gpa);
-            try remaining.ensureTotalCapacity(srv.gpa, sorted.len - take);
-            const keep = if (is_min) sorted[take..] else sorted[0 .. sorted.len - take];
-            for (keep) |e| remaining.appendAssumeCapacity(.{ .member = e.member, .score = e.score });
-            try writeZSetEntries(&sess, key, remaining.items, zout.expire_at_ms);
             if (out.proto >= 3) try out.arrayLen(take) else try out.arrayLen(take * 2);
-            var i: usize = 0;
-            while (i < take) : (i += 1) {
-                const entry = if (is_min) sorted[i] else sorted[sorted.len - 1 - i];
+            for (zout.entries) |entry| {
                 if (out.proto >= 3) try out.arrayLen(2);
                 try out.bulk(entry.member);
                 try scoreBulk(out, entry.score);
@@ -1462,9 +1232,9 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             };
             const key = args[1];
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
+            var entries: std.ArrayList(c.ZSetEntry) = .empty;
+            defer entries.deinit(srv.gpa);
+            switch (try collectZSet(srv, &sess, key, &entries)) {
                 .missing => {
                     try out.int(0);
                     return true;
@@ -1475,21 +1245,22 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 },
                 .found => {},
             }
-            const sorted = try snapshotByScore(srv.gpa, zout.entries);
-            defer srv.gpa.free(sorted);
-            const r = util.normalizeRange(start, stop, sorted.len);
+            std.mem.sort(c.ZSetEntry, entries.items, {}, entryScoreLess);
+            const r = util.normalizeRange(start, stop, entries.items.len);
             if (r.empty) {
                 try out.int(0);
                 return true;
             }
             const removed = r.stop - r.start + 1;
-            var remaining: std.ArrayList(c.ZSetEntry) = .empty;
-            defer remaining.deinit(srv.gpa);
-            try remaining.ensureTotalCapacity(srv.gpa, sorted.len - removed);
-            for (sorted[0..r.start]) |e| remaining.appendAssumeCapacity(.{ .member = e.member, .score = e.score });
-            for (sorted[r.stop + 1 ..]) |e| remaining.appendAssumeCapacity(.{ .member = e.member, .score = e.score });
-            try writeZSetEntries(&sess, key, remaining.items, zout.expire_at_ms);
-            try out.int(@intCast(removed));
+            const members = try srv.gpa.alloc([]const u8, removed);
+            defer srv.gpa.free(members);
+            for (entries.items[r.start .. r.stop + 1], 0..) |e, idx| members[idx] = e.member;
+            const outcome = c.GarnetApi.zsetRemoveMembers(&sess, key, members);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
+            }
+            try out.int(@intCast(outcome.removed));
             return true;
         },
 
@@ -1503,31 +1274,43 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             };
             const key = args[1];
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
-                .missing => {
-                    try out.int(0);
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => {},
+            var matched: std.ArrayList([]const u8) = .empty;
+            defer matched.deinit(srv.gpa);
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = 0;
+            while (true) {
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, key, cur, buf[0..], &page)) {
+                    .found => {},
+                    .not_found => {
+                        if (cur == 0 and matched.items.len == 0) {
+                            try out.int(0);
+                            return true;
+                        }
+                        break;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
+                }
+                for (page.entries) |e| {
+                    if (scoreInBounds(e.score, min, max)) try matched.append(srv.gpa, e.member);
+                }
+                cur = page.next_cursor;
+                if (cur == 0) break;
             }
-            var remaining: std.ArrayList(c.ZSetEntry) = .empty;
-            defer remaining.deinit(srv.gpa);
-            for (zout.entries) |e| {
-                if (!scoreInBounds(e.score, min, max)) try remaining.append(srv.gpa, e);
-            }
-            const removed = zout.entries.len - remaining.items.len;
-            if (removed == 0) {
+            if (matched.items.len == 0) {
                 try out.int(0);
                 return true;
             }
-            try writeZSetEntries(&sess, key, remaining.items, zout.expire_at_ms);
-            try out.int(@intCast(removed));
+            const outcome = c.GarnetApi.zsetRemoveMembers(&sess, key, matched.items);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
+            }
+            try out.int(@intCast(outcome.removed));
             return true;
         },
 
@@ -1541,31 +1324,43 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                 return true;
             };
             const key = args[1];
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, key, &zout)) {
-                .missing => {
-                    try out.int(0);
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => {},
+            var matched: std.ArrayList([]const u8) = .empty;
+            defer matched.deinit(srv.gpa);
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = 0;
+            while (true) {
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, key, cur, buf[0..], &page)) {
+                    .found => {},
+                    .not_found => {
+                        if (cur == 0 and matched.items.len == 0) {
+                            try out.int(0);
+                            return true;
+                        }
+                        break;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
+                }
+                for (page.entries) |e| {
+                    if (lexInBounds(e.member, min, max)) try matched.append(srv.gpa, e.member);
+                }
+                cur = page.next_cursor;
+                if (cur == 0) break;
             }
-            var remaining: std.ArrayList(c.ZSetEntry) = .empty;
-            defer remaining.deinit(srv.gpa);
-            for (zout.entries) |e| {
-                if (!lexInBounds(e.member, min, max)) try remaining.append(srv.gpa, e);
-            }
-            const removed = zout.entries.len - remaining.items.len;
-            if (removed == 0) {
+            if (matched.items.len == 0) {
                 try out.int(0);
                 return true;
             }
-            try writeZSetEntries(&sess, key, remaining.items, zout.expire_at_ms);
-            try out.int(@intCast(removed));
+            const outcome = c.GarnetApi.zsetRemoveMembers(&sess, key, matched.items);
+            if (outcome.status == .wrong_type) {
+                try c.wrongType(out);
+                return true;
+            }
+            try out.int(@intCast(outcome.removed));
             return true;
         },
 
@@ -1592,46 +1387,82 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 };
             }
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => {
-                    if (count != null) try out.arrayLen(0) else try out.nil();
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => {},
-            }
-            if (zout.entries.len == 0) {
-                if (count != null) try out.arrayLen(0) else try out.nil();
-                return true;
-            }
-            const items = try srv.gpa.alloc(ZEntry, zout.entries.len);
-            defer srv.gpa.free(items);
-            for (zout.entries, 0..) |e, idx| items[idx] = .{ .member = e.member, .score = e.score };
+            const key = args[1];
             if (count) |n| {
+                var total: usize = 0;
+                switch (c.GarnetApi.zsetLen(&sess, key, &total)) {
+                    .not_found => {
+                        try out.arrayLen(0);
+                        return true;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    .found => {},
+                    else => unreachable,
+                }
+                if (total == 0) {
+                    try out.arrayLen(0);
+                    return true;
+                }
                 if (n >= 0) {
-                    c.shuffle(srv, ZEntry, items);
-                    const take = @min(@as(usize, @intCast(n)), items.len);
-                    try emitEntries(out, items[0..take], want_scores);
+                    const take = @min(@as(usize, @intCast(n)), total);
+                    if (take == 0) {
+                        try out.arrayLen(0);
+                        return true;
+                    }
+                    const buf = try srv.gpa.alloc(c.ZSetEntry, take);
+                    defer srv.gpa.free(buf);
+                    var got: usize = 0;
+                    switch (c.GarnetApi.zsetRandomDistinct(&sess, key, take, c.randomSeed(srv), buf, &got)) {
+                        .found => try emitEntries(out, buf[0..got], want_scores),
+                        .not_found => try out.arrayLen(0),
+                        .wrong_type => try c.wrongType(out),
+                        else => unreachable,
+                    }
                 } else {
-                    const take: usize = @intCast(-n);
+                    const take: usize = @intCast(@abs(@as(i128, n)));
                     const pairs = want_scores and out.proto >= 3;
-                    if (pairs) try out.arrayLen(take) else try out.arrayLen(if (want_scores) take * 2 else take);
+                    if (pairs) {
+                        try out.arrayLen(take);
+                    } else if (want_scores) {
+                        const expanded: i128 = @as(i128, take) * 2;
+                        if (expanded > @as(i128, std.math.maxInt(usize))) {
+                            try out.err("ERR value is out of range");
+                            return true;
+                        }
+                        try out.arrayLen(@intCast(expanded));
+                    } else {
+                        try out.arrayLen(take);
+                    }
+                    var seed = c.randomSeed(srv);
                     var i: usize = 0;
                     while (i < take) : (i += 1) {
-                        const item = items[c.randomBelow(srv, items.len)];
-                        if (pairs) try out.arrayLen(2);
-                        try out.bulk(item.member);
-                        if (want_scores) try scoreBulk(out, item.score);
+                        var entry: ?c.ZSetEntry = null;
+                        switch (c.GarnetApi.zsetRandomEntry(&sess, key, seed, &entry)) {
+                            .found => {
+                                const e = entry orelse unreachable;
+                                if (pairs) try out.arrayLen(2);
+                                try out.bulk(e.member);
+                                if (want_scores) try scoreBulk(out, e.score);
+                            },
+                            .not_found, .wrong_type => unreachable,
+                            else => unreachable,
+                        }
+                        seed +%= 0x9e3779b97f4a7c15;
                     }
                 }
             } else {
-                const item = items[c.randomBelow(srv, items.len)];
-                try out.bulk(item.member);
+                var entry: ?c.ZSetEntry = null;
+                switch (c.GarnetApi.zsetRandomEntry(&sess, key, c.randomSeed(srv), &entry)) {
+                    .found => {
+                        if (entry) |e| try out.bulk(e.member) else try out.nil();
+                    },
+                    .not_found => try out.nil(),
+                    .wrong_type => try c.wrongType(out),
+                    else => unreachable,
+                }
             }
             return true;
         },
@@ -1660,45 +1491,49 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
                     return true;
                 }
             }
-            var zout = c.ZSetOutput{};
-            defer zout.deinit(srv.gpa);
-            switch (try readZSetKey(srv, &sess, args[1], &zout)) {
-                .missing => {
-                    try out.arrayLen(2);
-                    try out.bulk("0");
-                    try out.arrayLen(0);
-                    return true;
-                },
-                .wrong_type => {
-                    try c.wrongType(out);
-                    return true;
-                },
-                .found => {},
-            }
+            const key = args[1];
             var matched: std.ArrayList(c.ZSetEntry) = .empty;
             defer matched.deinit(srv.gpa);
-            for (zout.entries) |e| {
-                if (pattern.len != 1 or pattern[0] != '*') {
-                    if (!util.globMatch(pattern, e.member)) continue;
+            var buf: [64]c.ZSetEntry = undefined;
+            var cur: u64 = cursor;
+            var first = true;
+            while (true) {
+                const remaining = count - matched.items.len;
+                const limit = @min(remaining, buf.len);
+                var page = c.ZSetPage{};
+                switch (c.GarnetApi.zsetEntriesPage(&sess, key, cur, buf[0..limit], &page)) {
+                    .found => first = false,
+                    .not_found => {
+                        if (first) {
+                            try out.arrayLen(2);
+                            try out.bulk("0");
+                            try out.arrayLen(0);
+                            return true;
+                        }
+                        cur = 0;
+                        break;
+                    },
+                    .wrong_type => {
+                        try c.wrongType(out);
+                        return true;
+                    },
+                    else => unreachable,
                 }
-                try matched.append(srv.gpa, e);
+                for (page.entries) |entry| {
+                    if (pattern.len != 1 or pattern[0] != '*') {
+                        if (!util.globMatch(pattern, entry.member)) continue;
+                    }
+                    try matched.append(srv.gpa, entry);
+                }
+                cur = page.next_cursor;
+                if (cur == 0 or matched.items.len >= count) break;
             }
-            // readZSet snapshots are already sorted by member.
-            const start: usize = @intCast(cursor);
-            if (start >= matched.items.len) {
-                try out.arrayLen(2);
-                try out.bulk("0");
-                try out.arrayLen(0);
-                return true;
-            }
-            const end = @min(matched.items.len, start + count);
-            const next: u64 = if (end >= matched.items.len) 0 else @intCast(end);
             var cbuf: [24]u8 = undefined;
-            const cs = std.fmt.bufPrint(&cbuf, "{d}", .{next}) catch unreachable;
+            const cs = std.fmt.bufPrint(&cbuf, "{d}", .{cur}) catch unreachable;
             try out.arrayLen(2);
             try out.bulk(cs);
-            try out.arrayLen((end - start) * 2);
-            for (matched.items[start..end]) |e| {
+            try out.arrayLen(matched.items.len * 2);
+            for (matched.items) |e| {
                 try out.bulk(e.member);
                 try scoreBulk(out, e.score);
             }
@@ -1744,75 +1579,37 @@ pub fn dispatch(srv: *Server, cl: *Client, id: CommandId, args: []const []const 
     }
 }
 
-test "zset set-operation pure helpers" {
+test "zset range and ordering helpers" {
     const testing = std.testing;
-    const a = [_]c.ZSetEntry{
-        .{ .member = "a", .score = 1.0 },
-        .{ .member = "b", .score = 2.0 },
-        .{ .member = "c", .score = 3.0 },
-    };
-    const b = [_]c.ZSetEntry{
-        .{ .member = "b", .score = 10.0 },
-        .{ .member = "c", .score = 20.0 },
-        .{ .member = "d", .score = 30.0 },
-    };
-    // Snapshots use member-ordered binary search.
-    try testing.expectEqual(@as(?f64, 10.0), findScore(&b, "b"));
-    try testing.expectEqual(@as(?f64, null), findScore(&b, "z"));
-
-    // ZDIFF: members of first key not present in remaining keys.
-    const diff_sources = [_]?[]const c.ZSetEntry{ &a, &b, null };
-    const diff = try diffEntries(testing.allocator, &diff_sources);
-    defer testing.allocator.free(diff);
-    try testing.expectEqual(@as(usize, 1), diff.len);
-    try testing.expectEqualStrings("a", diff[0].member);
-    try testing.expectEqual(@as(f64, 1.0), diff[0].score);
-
-    // ZINTER with weights and SUM aggregation.
-    const inter_sources = [_]?[]const c.ZSetEntry{ &a, &b };
-    const weights = [_]f64{ 2.0, 1.0 };
-    const inter = try combineEntries(testing.allocator, &inter_sources, true, &weights, .sum);
-    defer testing.allocator.free(inter);
-    try testing.expectEqual(@as(usize, 2), inter.len);
-    try testing.expectEqualStrings("b", inter[0].member);
-    try testing.expectEqual(@as(f64, 14.0), inter[0].score);
-    try testing.expectEqualStrings("c", inter[1].member);
-    try testing.expectEqual(@as(f64, 26.0), inter[1].score);
-
-    // ZINTER with a missing key yields an empty result.
-    const missing_sources = [_]?[]const c.ZSetEntry{ &a, null };
-    const inter_missing = try combineEntries(testing.allocator, &missing_sources, true, &weights, .sum);
-    defer testing.allocator.free(inter_missing);
-    try testing.expectEqual(@as(usize, 0), inter_missing.len);
-
-    // ZUNION with weights, missing key skipped, MIN aggregation.
-    const union_sources = [_]?[]const c.ZSetEntry{ &a, null, &b };
-    const union_weights = [_]f64{ 2.0, 5.0, 1.0 };
-    const union_min = try combineEntries(testing.allocator, &union_sources, false, &union_weights, .min);
-    defer testing.allocator.free(union_min);
-    try testing.expectEqual(@as(usize, 4), union_min.len);
-    try testing.expectEqualStrings("a", union_min[0].member);
-    try testing.expectEqual(@as(f64, 2.0), union_min[0].score);
-    try testing.expectEqualStrings("b", union_min[1].member);
-    try testing.expectEqual(@as(f64, 4.0), union_min[1].score);
-    try testing.expectEqualStrings("c", union_min[2].member);
-    try testing.expectEqual(@as(f64, 6.0), union_min[2].score);
-    try testing.expectEqualStrings("d", union_min[3].member);
-    try testing.expectEqual(@as(f64, 30.0), union_min[3].score);
-
-    // ZINTERCARD with and without LIMIT, plus missing-key short circuit.
-    try testing.expectEqual(@as(usize, 2), interCard(&inter_sources, 0));
-    try testing.expectEqual(@as(usize, 1), interCard(&inter_sources, 1));
-    try testing.expectEqual(@as(usize, 0), interCard(&missing_sources, 0));
-
+    // Score bounds inclusive/exclusive.
+    const min: ScoreBound = .{ .value = 1.0, .exclusive = false };
+    const max: ScoreBound = .{ .value = 3.0, .exclusive = true };
+    try testing.expect(scoreInBounds(1.0, min, max));
+    try testing.expect(scoreInBounds(2.5, min, max));
+    try testing.expect(!scoreInBounds(3.0, min, max));
+    try testing.expect(!scoreInBounds(0.5, min, max));
+    // Lex bounds parse and compare.
+    const lo = try parseLexBound("[b");
+    const hi = try parseLexBound("(d");
+    try testing.expect(!lexInBounds("a", lo, hi));
+    try testing.expect(lexInBounds("b", lo, hi));
+    try testing.expect(lexInBounds("c", lo, hi));
+    try testing.expect(!lexInBounds("d", lo, hi));
     // Tie ordering is deterministic by (score, member).
-    var ties = [_]c.ZEntry{
+    var ties = [_]c.ZSetEntry{
         .{ .member = "z", .score = 1.0 },
         .{ .member = "a", .score = 1.0 },
         .{ .member = "m", .score = 0.5 },
     };
-    std.mem.sort(c.ZEntry, &ties, {}, zEntryLess);
+    std.mem.sort(c.ZSetEntry, &ties, {}, entryScoreLess);
     try testing.expectEqualStrings("m", ties[0].member);
     try testing.expectEqualStrings("a", ties[1].member);
     try testing.expectEqualStrings("z", ties[2].member);
+    std.mem.sort(c.ZSetEntry, &ties, {}, entryMemberLess);
+    try testing.expectEqualStrings("a", ties[0].member);
+    try testing.expectEqualStrings("m", ties[1].member);
+    try testing.expectEqualStrings("z", ties[2].member);
+    // Lex range edges.
+    try testing.expect(!lexInBounds("z", .{ .kind = .pos_inf }, .{ .kind = .pos_inf }));
+    try testing.expect(lexInBounds("z", .{ .kind = .neg_inf }, .{ .kind = .pos_inf }));
 }

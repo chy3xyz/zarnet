@@ -230,29 +230,32 @@ fn parseBoxDim(s: []const u8, out: *Out) !?f64 {
 // GarnetApi-backed zset helpers
 // ---------------------------------------------------------------------------
 
-const ReadOutcome = enum { found, missing, wrong_type };
+const ZRead = enum { found, missing, wrong_type };
 
-/// Snapshot a GEO key through GarnetApi. On .found the caller owns out and
-/// must release it with out.deinit(allocator).
-fn readGeoZSet(
+/// Collect all live entries of a GEO sorted set into borrowed pairs via the
+/// page API. Member slices stay valid while the shard lock is held; no
+/// member bytes are copied and the caller only owns the list buffer.
+fn collectGeoEntries(
     srv: *Server,
     sess: *const c.StorageSession,
     key: []const u8,
-    out: *c.ZSetOutput,
-) !ReadOutcome {
-    switch (try c.GarnetApi.readZSet(sess, srv.gpa, key, out)) {
-        .found => return .found,
-        .not_found => return .missing,
-        .wrong_type => return .wrong_type,
-        else => unreachable,
+    list: *std.ArrayList(c.ZSetEntry),
+) !ZRead {
+    var buf: [64]c.ZSetEntry = undefined;
+    var cur: u64 = 0;
+    while (true) {
+        var page = c.ZSetPage{};
+        switch (c.GarnetApi.zsetEntriesPage(sess, key, cur, buf[0..], &page)) {
+            .found => {},
+            .not_found => return .missing,
+            .wrong_type => return .wrong_type,
+            else => unreachable,
+        }
+        for (page.entries) |entry| try list.append(srv.gpa, entry);
+        cur = page.next_cursor;
+        if (cur == 0) break;
     }
-}
-
-fn findScore(entries: []const c.ZSetEntry, member: []const u8) ?f64 {
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.member, member)) return entry.score;
-    }
-    return null;
+    return .found;
 }
 
 // ---------------------------------------------------------------------------
@@ -574,9 +577,9 @@ fn emitSearchResults(out: *Out, items: []const ResultItem, opts: QueryOptions, u
 }
 
 /// Replace destination with a zset built from items through GarnetApi (empty
-/// items delete the destination). Handles dest == source safely because the
-/// source snapshot owns copied member names and upsertZSet copies members
-/// before replacing the destination entry.
+/// items delete the destination). Handles dest == source safely because item
+/// members borrow locked live storage and zsetReplaceEntries copies missing
+/// members before removing stale ones.
 fn writeStoreDestination(
     srv: *Server,
     sess: *const c.StorageSession,
@@ -586,7 +589,7 @@ fn writeStoreDestination(
     unit_m: f64,
 ) !void {
     if (items.len == 0) {
-        _ = try c.GarnetApi.upsertZSet(sess, dest, .{ .entries = &[_]c.ZSetEntry{}, .overwrite = true });
+        _ = try c.GarnetApi.zsetReplaceEntries(sess, dest, &[_]c.ZSetEntry{});
         return;
     }
     const entries = try srv.gpa.alloc(c.ZSetEntry, items.len);
@@ -595,11 +598,7 @@ fn writeStoreDestination(
         const score = if (storedist) item.dist_m / unit_m else item.score;
         entries[idx] = .{ .member = item.member, .score = score };
     }
-    _ = try c.GarnetApi.upsertZSet(sess, dest, .{
-        .entries = entries,
-        .expire_at_ms = null,
-        .overwrite = true,
-    });
+    _ = try c.GarnetApi.zsetReplaceEntries(sess, dest, entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -630,19 +629,19 @@ fn handleGeoAdd(srv: *Server, sess: *const c.StorageSession, args: []const []con
         try c.syntaxErr(out);
         return;
     }
-    // Snapshot through GarnetApi first so WRONGTYPE is reported before any
-    // coordinate validation, matching the previous command ordering.
-    var zout = c.ZSetOutput{};
+    // Check the key type first so WRONGTYPE is reported before coordinate
+    // validation, matching the previous command ordering.
     var existed = false;
-    switch (try readGeoZSet(srv, sess, key, &zout)) {
-        .missing => {},
+    var key_len: usize = 0;
+    switch (c.GarnetApi.zsetLen(sess, key, &key_len)) {
+        .not_found => {},
         .wrong_type => {
             try c.wrongType(out);
             return;
         },
         .found => existed = true,
+        else => unreachable,
     }
-    defer zout.deinit(srv.gpa);
 
     // Validate and compute all coordinates before building the write set.
     const ParsedTriple = struct { member: []const u8, score: f64 };
@@ -655,48 +654,53 @@ fn handleGeoAdd(srv: *Server, sess: *const c.StorageSession, args: []const []con
         try parsed.append(srv.gpa, .{ .member = args[j + 2], .score = @floatFromInt(bits) });
     }
 
-    // Work on a borrowed-member copy of the snapshot, then write back once.
-    var work: std.ArrayList(c.ZSetEntry) = .empty;
-    defer work.deinit(srv.gpa);
-    try work.ensureTotalCapacity(srv.gpa, zout.entries.len + parsed.items.len);
-    for (zout.entries) |entry| work.appendAssumeCapacity(entry);
-
+    // Apply triples in order against the pre-command key plus earlier triples
+    // in this command (matching the previous working-copy semantics).
+    var pending = std.StringHashMap(f64).init(srv.gpa);
+    defer pending.deinit();
+    var computed: std.ArrayList(c.ZSetEntry) = .empty;
+    defer computed.deinit(srv.gpa);
     var added: i64 = 0;
     var changed: i64 = 0;
-    var any_change = false;
     for (parsed.items) |p| {
-        var found_idx: ?usize = null;
-        for (work.items, 0..) |entry, idx| {
-            if (std.mem.eql(u8, entry.member, p.member)) {
-                found_idx = idx;
-                break;
+        var cur: ?f64 = pending.get(p.member);
+        if (cur == null and existed) {
+            switch (c.GarnetApi.zsetScore(sess, key, p.member, &cur)) {
+                .found => {},
+                .not_found => cur = null,
+                .wrong_type => {
+                    try c.wrongType(out);
+                    return;
+                },
+                else => unreachable,
             }
         }
-        if (found_idx) |idx| {
+        if (cur) |old| {
             if (nx) continue;
-            if (work.items[idx].score == p.score) continue;
-            work.items[idx].score = p.score;
+            if (old == p.score) continue;
+            try pending.put(p.member, p.score);
+            try computed.append(srv.gpa, .{ .member = p.member, .score = p.score });
             changed += 1;
-            any_change = true;
         } else {
             if (xx) continue;
-            work.appendAssumeCapacity(.{ .member = p.member, .score = p.score });
+            try pending.put(p.member, p.score);
+            try computed.append(srv.gpa, .{ .member = p.member, .score = p.score });
             added += 1;
             changed += 1;
-            any_change = true;
         }
     }
-    if (any_change) {
-        _ = try c.GarnetApi.upsertZSet(sess, key, .{
-            .entries = work.items,
-            .expire_at_ms = if (existed) zout.expire_at_ms else null,
-            .overwrite = false,
-        });
+    if (computed.items.len > 0) {
+        const outcome = try c.GarnetApi.zsetAddEntries(sess, key, computed.items);
+        if (outcome.status == .wrong_type) {
+            try c.wrongType(out);
+            return;
+        }
     }
     if (ch) try out.int(changed) else try out.int(added);
 }
 
 fn handleGeoDist(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    _ = srv;
     if (args.len > 5) {
         try c.syntaxErr(out);
         return;
@@ -705,9 +709,9 @@ fn handleGeoDist(srv: *Server, sess: *const c.StorageSession, args: []const []co
     if (args.len == 5) {
         unit_m = (try parseUnitArg(args[4], out)) orelse return;
     }
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, args[1], &zout)) {
-        .missing => {
+    var s1_opt: ?f64 = null;
+    switch (c.GarnetApi.zsetScore(sess, args[1], args[2], &s1_opt)) {
+        .not_found => {
             try out.nil();
             return;
         },
@@ -716,13 +720,26 @@ fn handleGeoDist(srv: *Server, sess: *const c.StorageSession, args: []const []co
             return;
         },
         .found => {},
+        else => unreachable,
     }
-    defer zout.deinit(srv.gpa);
-    const s1 = findScore(zout.entries, args[2]) orelse {
+    const s1 = s1_opt orelse {
         try out.nil();
         return;
     };
-    const s2 = findScore(zout.entries, args[3]) orelse {
+    var s2_opt: ?f64 = null;
+    switch (c.GarnetApi.zsetScore(sess, args[1], args[3], &s2_opt)) {
+        .not_found => {
+            try out.nil();
+            return;
+        },
+        .wrong_type => {
+            try c.wrongType(out);
+            return;
+        },
+        .found => {},
+        else => unreachable,
+    }
+    const s2 = s2_opt orelse {
         try out.nil();
         return;
     };
@@ -742,10 +759,12 @@ fn handleGeoDist(srv: *Server, sess: *const c.StorageSession, args: []const []co
 }
 
 fn handleGeoHash(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    _ = srv;
+    const key = args[1];
     const n = args.len - 2;
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, args[1], &zout)) {
-        .missing => {
+    var total: usize = 0;
+    switch (c.GarnetApi.zsetLen(sess, key, &total)) {
+        .not_found => {
             try out.arrayLen(n);
             var k: usize = 0;
             while (k < n) : (k += 1) try out.nil();
@@ -756,12 +775,18 @@ fn handleGeoHash(srv: *Server, sess: *const c.StorageSession, args: []const []co
             return;
         },
         .found => {},
+        else => unreachable,
     }
-    defer zout.deinit(srv.gpa);
     try out.arrayLen(n);
     var buf: [11]u8 = undefined;
     for (args[2..]) |member| {
-        const s = findScore(zout.entries, member) orelse {
+        var s_opt: ?f64 = null;
+        switch (c.GarnetApi.zsetScore(sess, key, member, &s_opt)) {
+            .found => {},
+            .not_found, .wrong_type => unreachable,
+            else => unreachable,
+        }
+        const s = s_opt orelse {
             try out.nil();
             continue;
         };
@@ -776,10 +801,12 @@ fn handleGeoHash(srv: *Server, sess: *const c.StorageSession, args: []const []co
 }
 
 fn handleGeoPos(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
+    _ = srv;
+    const key = args[1];
     const n = args.len - 2;
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, args[1], &zout)) {
-        .missing => {
+    var total: usize = 0;
+    switch (c.GarnetApi.zsetLen(sess, key, &total)) {
+        .not_found => {
             try out.arrayLen(n);
             var k: usize = 0;
             while (k < n) : (k += 1) try out.nil();
@@ -790,12 +817,18 @@ fn handleGeoPos(srv: *Server, sess: *const c.StorageSession, args: []const []con
             return;
         },
         .found => {},
+        else => unreachable,
     }
-    defer zout.deinit(srv.gpa);
     try out.arrayLen(n);
     var buf: [64]u8 = undefined;
     for (args[2..]) |member| {
-        const s = findScore(zout.entries, member) orelse {
+        var s_opt: ?f64 = null;
+        switch (c.GarnetApi.zsetScore(sess, key, member, &s_opt)) {
+            .found => {},
+            .not_found, .wrong_type => unreachable,
+            else => unreachable,
+        }
+        const s = s_opt orelse {
             try out.nil();
             continue;
         };
@@ -812,8 +845,37 @@ fn handleGeoPos(srv: *Server, sess: *const c.StorageSession, args: []const []con
 
 fn handleGeoSearch(srv: *Server, sess: *const c.StorageSession, args: []const []const u8, out: *Out) !void {
     const parsed = (try parseSearchArgs(args, 2, false, out)) orelse return;
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, args[1], &zout)) {
+    const key = args[1];
+    var center: LonLat = undefined;
+    if (parsed.from.kind == .member) {
+        var score_opt: ?f64 = null;
+        switch (c.GarnetApi.zsetScore(sess, key, parsed.from.member, &score_opt)) {
+            .not_found => {
+                try out.arrayLen(0);
+                return;
+            },
+            .wrong_type => {
+                try c.wrongType(out);
+                return;
+            },
+            .found => {},
+            else => unreachable,
+        }
+        const s = score_opt orelse {
+            try out.arrayLen(0);
+            return;
+        };
+        const bits = scoreToBits(s) orelse {
+            try out.arrayLen(0);
+            return;
+        };
+        center = decodeCoord(bits);
+    } else {
+        center = parsed.from.lonlat;
+    }
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
+    switch (try collectGeoEntries(srv, sess, key, &entries)) {
         .missing => {
             try out.arrayLen(0);
             return;
@@ -824,23 +886,7 @@ fn handleGeoSearch(srv: *Server, sess: *const c.StorageSession, args: []const []
         },
         .found => {},
     }
-    defer zout.deinit(srv.gpa);
-    var center: LonLat = undefined;
-    switch (parsed.from.kind) {
-        .lonlat => center = parsed.from.lonlat,
-        .member => {
-            const s = findScore(zout.entries, parsed.from.member) orelse {
-                try out.arrayLen(0);
-                return;
-            };
-            const bits = scoreToBits(s) orelse {
-                try out.arrayLen(0);
-                return;
-            };
-            center = decodeCoord(bits);
-        },
-    }
-    const items = try collectMatches(srv.gpa, zout.entries, center.lon, center.lat, parsed.shape);
+    const items = try collectMatches(srv.gpa, entries.items, center.lon, center.lat, parsed.shape);
     defer srv.gpa.free(items);
     const selected = sortAndLimit(items, parsed.opts);
     try emitSearchResults(out, selected, parsed.opts, parsed.shape.unit_m);
@@ -850,8 +896,39 @@ fn handleGeoSearchStore(srv: *Server, sess: *const c.StorageSession, args: []con
     const dest = args[1];
     const source = args[2];
     const parsed = (try parseSearchArgs(args, 3, true, out)) orelse return;
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, source, &zout)) {
+    var center: LonLat = undefined;
+    if (parsed.from.kind == .member) {
+        var score_opt: ?f64 = null;
+        switch (c.GarnetApi.zsetScore(sess, source, parsed.from.member, &score_opt)) {
+            .not_found => {
+                try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
+                try out.int(0);
+                return;
+            },
+            .wrong_type => {
+                try c.wrongType(out);
+                return;
+            },
+            .found => {},
+            else => unreachable,
+        }
+        const s = score_opt orelse {
+            try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
+            try out.int(0);
+            return;
+        };
+        const bits = scoreToBits(s) orelse {
+            try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
+            try out.int(0);
+            return;
+        };
+        center = decodeCoord(bits);
+    } else {
+        center = parsed.from.lonlat;
+    }
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
+    switch (try collectGeoEntries(srv, sess, source, &entries)) {
         .missing => {
             try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
             try out.int(0);
@@ -863,25 +940,7 @@ fn handleGeoSearchStore(srv: *Server, sess: *const c.StorageSession, args: []con
         },
         .found => {},
     }
-    defer zout.deinit(srv.gpa);
-    var center: LonLat = undefined;
-    switch (parsed.from.kind) {
-        .lonlat => center = parsed.from.lonlat,
-        .member => {
-            const s = findScore(zout.entries, parsed.from.member) orelse {
-                try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
-                try out.int(0);
-                return;
-            };
-            const bits = scoreToBits(s) orelse {
-                try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, parsed.opts.storedist, parsed.shape.unit_m);
-                try out.int(0);
-                return;
-            };
-            center = decodeCoord(bits);
-        },
-    }
-    const items = try collectMatches(srv.gpa, zout.entries, center.lon, center.lat, parsed.shape);
+    const items = try collectMatches(srv.gpa, entries.items, center.lon, center.lat, parsed.shape);
     defer srv.gpa.free(items);
     const selected = sortAndLimit(items, parsed.opts);
     try writeStoreDestination(srv, sess, dest, selected, parsed.opts.storedist, parsed.shape.unit_m);
@@ -902,8 +961,9 @@ fn handleGeoRadius(
     var opts: QueryOptions = .{};
     if (!try parseRadiusOptions(args, 6, allow_store, &opts, out)) return;
     const shape: Shape = .{ .kind = .radius, .radius_m = radius * unit_m, .unit_m = unit_m };
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, key, &zout)) {
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
+    switch (try collectGeoEntries(srv, sess, key, &entries)) {
         .missing => {
             if (opts.store_key) |dest| {
                 try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, opts.storedist, unit_m);
@@ -919,8 +979,7 @@ fn handleGeoRadius(
         },
         .found => {},
     }
-    defer zout.deinit(srv.gpa);
-    const items = try collectMatches(srv.gpa, zout.entries, center.lon, center.lat, shape);
+    const items = try collectMatches(srv.gpa, entries.items, center.lon, center.lat, shape);
     defer srv.gpa.free(items);
     const selected = sortAndLimit(items, opts);
     if (opts.store_key) |dest| {
@@ -945,8 +1004,9 @@ fn handleGeoRadiusByMember(
     var opts: QueryOptions = .{};
     if (!try parseRadiusOptions(args, 5, allow_store, &opts, out)) return;
     const shape: Shape = .{ .kind = .radius, .radius_m = radius * unit_m, .unit_m = unit_m };
-    var zout = c.ZSetOutput{};
-    switch (try readGeoZSet(srv, sess, key, &zout)) {
+    var entries: std.ArrayList(c.ZSetEntry) = .empty;
+    defer entries.deinit(srv.gpa);
+    switch (try collectGeoEntries(srv, sess, key, &entries)) {
         .missing => {
             if (opts.store_key) |dest| {
                 try writeStoreDestination(srv, sess, dest, &[_]ResultItem{}, opts.storedist, unit_m);
@@ -962,8 +1022,13 @@ fn handleGeoRadiusByMember(
         },
         .found => {},
     }
-    defer zout.deinit(srv.gpa);
-    const s = findScore(zout.entries, member) orelse {
+    var s_opt: ?f64 = null;
+    switch (c.GarnetApi.zsetScore(sess, key, member, &s_opt)) {
+        .found => {},
+        .not_found, .wrong_type => unreachable,
+        else => unreachable,
+    }
+    const s = s_opt orelse {
         try out.err("ERR could not decode requested zset member");
         return;
     };
@@ -972,7 +1037,7 @@ fn handleGeoRadiusByMember(
         return;
     };
     const center = decodeCoord(bits);
-    const items = try collectMatches(srv.gpa, zout.entries, center.lon, center.lat, shape);
+    const items = try collectMatches(srv.gpa, entries.items, center.lon, center.lat, shape);
     defer srv.gpa.free(items);
     const selected = sortAndLimit(items, opts);
     if (opts.store_key) |dest| {
