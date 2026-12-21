@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/chy3xyz/zarnet/security
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Contributing guide
+    url: https://github.com/chy3xyz/zarnet/blob/main/CONTRIBUTING.md
+    about: Development setup, code guidelines, and pull request checklist.

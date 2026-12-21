@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">Zarnet logo</title>
+  <defs>
+    <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1a2c"/>
+      <stop offset="100%" stop-color="#07111f"/>
+    </linearGradient>
+    <linearGradient id="logo-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#logo-bg)" stroke="url(#logo-accent)" stroke-width="5"/>
+  <path d="M65 76 H186 L86 180 H193" fill="none" stroke="url(#logo-accent)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="203" cy="61" r="13" fill="#34d399"/>
+  <circle cx="55" cy="195" r="9" fill="#22d3ee" opacity="0.85"/>
+</svg>

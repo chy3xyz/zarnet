@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a reproducible bug in Zarnet
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please do not use this form for security vulnerabilities — see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Zarnet version / commit
+      placeholder: e.g. 0.1.0 @ 30ff55e
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build mode
+      options:
+        - Debug
+        - ReleaseFast
+        - ReleaseSafe
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      placeholder: e.g. macOS 27.2.1 arm64, Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal commands, script, or client code that reproduces the issue.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include exact error replies, logs, or crash traces when available.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Client version, configuration flags, related issues, or suggested fix.
