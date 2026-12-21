@@ -1199,7 +1199,7 @@ def test_zsets(port):
     c.cmd("SET", "zmp:str", "v")
     expect_err(lambda: c.cmd("ZMPOP", "2", "zmp:str", "zmp:ttl", "MIN"), "WRONGTYPE")
     expect_err(lambda: c.cmd("ZMPOP", "1", "zmp:ttl", "MIN", "COUNT", "0"), "count should be greater than 0")
-    # ZDIFFSTORE destination == source is safe through snapshots.
+    # ZDIFFSTORE destination == source is safe through incremental writeback.
     eq(c.cmd("ZADD", "zalias", "1", "a", "2", "b", "3", "c"), 3)
     eq(c.cmd("ZADD", "zalias2", "10", "b"), 1)
     eq(c.cmd("ZDIFFSTORE", "zalias", "2", "zalias", "zalias2"), 2)
@@ -1218,9 +1218,257 @@ def test_zsets(port):
     eq(c.cmd("SET", "zttl:tx", "1"), "QUEUED")
     eq(c.cmd("EXEC"), ["OK"])
     eq(c.cmd("UNWATCH"), "OK")
+    # Incremental ZSET reads: ZSCAN follows hash-slot cursors and reads never
+    # bump a WATCH version.
+    eq(c.cmd("ZADD", "zx:scan", "1", "a", "2", "b", "3", "c"), 3)
+    seen = {}
+    cur = b"0"
+    while True:
+        res = c.cmd("ZSCAN", "zx:scan", cur, "COUNT", "1")
+        cur = res[0]
+        flat = res[1]
+        for i in range(0, len(flat), 2):
+            seen[flat[i]] = flat[i + 1]
+        if s(cur) == "0":
+            break
+    eq(seen, {b"a": b"1", b"b": b"2", b"c": b"3"})
+    res = c.cmd("ZSCAN", "zx:scan", "999999")
+    eq(res[0], b"0")
+    eq(res[1], [])
+    res = c.cmd("ZSCAN", "zx:missing", "0")
+    eq(res[0], b"0")
+    eq(res[1], [])
+    eq(c.cmd("ZADD", "zx:big", *sum(([str(i), "m%03d" % i] for i in range(150)), [])), 150)
+    eq(c.cmd("ZREM", "zx:big", *["m%03d" % i for i in range(130)]), 130)
+    eq(c.cmd("ZCARD", "zx:big"), 20)
+    cur = b"0"
+    found = {}
+    while True:
+        res = c.cmd("ZSCAN", "zx:big", cur, "MATCH", "m13*", "COUNT", "7")
+        cur = res[0]
+        flat = res[1]
+        for i in range(0, len(flat), 2):
+            found[s(flat[i])] = flat[i + 1]
+        if s(cur) == "0":
+            break
+    eq(sorted(found), ["m%03d" % i for i in range(130, 140)])
+    for name, score in found.items():
+        eq(float(score), float(int(name[1:])))
+
+    # ZRANDMEMBER positive/negative counts and RESP2/RESP3 layouts.
+    zr = c.cmd("ZRANDMEMBER", "zx:scan", "2")
+    eq(len(zr), 2)
+    eq(len(set(zr)), 2)
+    for m in zr:
+        assert m in (b"a", b"b", b"c")
+    eq(sorted(c.cmd("ZRANDMEMBER", "zx:scan", "5")), [b"a", b"b", b"c"])
+    eq(c.cmd("ZRANDMEMBER", "zx:scan", "0"), [])
+    eq(c.cmd("ZRANDMEMBER", "zx:scan", "0", "WITHSCORES"), [])
+    eq(c.cmd("ZRANDMEMBER", "zx:missing"), None)
+    eq(c.cmd("ZRANDMEMBER", "zx:missing", "2"), [])
+    eq(c.cmd("ZRANDMEMBER", "zx:missing", "-2"), [])
+    rep = c.cmd("ZRANDMEMBER", "zx:scan", "-5")
+    eq(len(rep), 5)
+    for m in rep:
+        assert m in (b"a", b"b", b"c")
+    rw = c.cmd("ZRANDMEMBER", "zx:scan", "-5", "WITHSCORES")
+    eq(len(rw), 10)
+    for i in range(0, 10, 2):
+        assert rw[i] in (b"a", b"b", b"c")
+        eq(rw[i + 1], c.cmd("ZSCORE", "zx:scan", rw[i]))
+    expect_err(lambda: c.cmd("ZRANDMEMBER", "zx:scan", "-9223372036854775808", "WITHSCORES"), "out of range")
+    c3 = Client(port)
+    eq(c3.cmd("HELLO", "3")["proto"], 3)
+    rp3 = c3.cmd("ZRANDMEMBER", "zx:scan", "2", "WITHSCORES")
+    eq(len(rp3), 2)
+    for pair in rp3:
+        assert isinstance(pair, list) and len(pair) == 2
+        assert pair[0] in (b"a", b"b", b"c")
+        eq(pair[1], float(c3.cmd("ZSCORE", "zx:scan", pair[0])))
+    rn3 = c3.cmd("ZRANDMEMBER", "zx:scan", "-4", "WITHSCORES")
+    eq(len(rn3), 4)
+    for pair in rn3:
+        assert isinstance(pair, list) and len(pair) == 2
+        assert pair[0] in (b"a", b"b", b"c")
+    c3.close()
+
+    # ZPOPMIN/ZPOPMAX count zero preserves TTL and version; ties order by member.
+    eq(c.cmd("ZADD", "zx:pop", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("PEXPIRE", "zx:pop", "100000"), 1)
+    eq(c.cmd("ZPOPMIN", "zx:pop", "0"), [])
+    ttl = c.cmd("PTTL", "zx:pop")
+    assert 90000 <= ttl <= 100000, ttl
+    eq(c.cmd("ZCARD", "zx:pop"), 3)
+    eq(c.cmd("ZPOPMAX", "zx:pop", "0"), [])
+    eq(c.cmd("ZPOPMIN", "dup"), [b"a", b"1"])
+    eq(c.cmd("ZPOPMAX", "dup"), [b"c", b"1"])
+    eq(c.cmd("ZPOPMIN", "dup"), [b"b", b"1"])
+    eq(c.cmd("EXISTS", "dup"), 0)
+    eq(c.cmd("ZMPOP", "1", "zmp:ttl", "MAX"), [b"zmp:ttl", [[b"a", b"1"]]])
+    eq(c.cmd("EXISTS", "zmp:ttl"), 0)
+
+    # ZADD duplicate members and pre-state option decisions keep CH counts.
+    eq(c.cmd("ZADD", "zx:add", "1", "m", "2", "m"), 1)
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"2")
+    eq(c.cmd("ZADD", "zx:add", "CH", "3", "m", "4", "m"), 2)
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"4")
+    eq(c.cmd("ZADD", "zx:add", "CH", "4", "m"), 0)
+    eq(c.cmd("ZADD", "zx:add", "NX", "5", "m", "1", "n"), 1)
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"4")
+    eq(c.cmd("ZSCORE", "zx:add", "n"), b"1")
+    eq(c.cmd("ZADD", "zx:add", "XX", "6", "m", "7", "x"), 0)
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"6")
+    eq(c.cmd("ZSCORE", "zx:add", "x"), None)
+    eq(c.cmd("ZADD", "zx:add", "XX", "CH", "7", "m", "1", "y"), 1)
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"7")
+    eq(c.cmd("ZSCORE", "zx:add", "y"), None)
+    eq(c.cmd("ZINCRBY", "zx:add", "0", "m"), b"7")
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"7")
+    eq(c.cmd("ZINCRBY", "zx:incr:new", "0", "m"), b"0")
+    eq(c.cmd("ZSCORE", "zx:incr:new", "m"), b"0")
+    expect_err(lambda: c.cmd("ZINCRBY", "zx:add", "nan", "m"), "not a valid float")
+    expect_err(lambda: c.cmd("ZINCRBY", "zx:add", "inf", "m"), "not a number")
+    eq(c.cmd("ZSCORE", "zx:add", "m"), b"7")
+    eq(c.cmd("ZMSCORE", "zx:missing", "a", "b"), [None, None])
+
+    # STORE commands write back incrementally: dest == source is safe, existing
+    # destinations overwrite any type and clear TTL, empty results delete them.
+    eq(c.cmd("ZADD", "zx:ua", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "zx:ub", "10", "b", "20", "d"), 2)
+    eq(c.cmd("PEXPIRE", "zx:ua", "100000"), 1)
+    eq(c.cmd("ZUNIONSTORE", "zx:ua", "2", "zx:ua", "zx:ub"), 4)
+    eq(c.cmd("ZRANGE", "zx:ua", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"3", b"b", b"12", b"d", b"20"])
+    eq(c.cmd("TTL", "zx:ua"), -1)
+    eq(c.cmd("ZADD", "zx:ia", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "zx:ib", "10", "b", "20", "c"), 2)
+    eq(c.cmd("ZINTERSTORE", "zx:ia", "2", "zx:ia", "zx:ib"), 2)
+    eq(c.cmd("ZRANGE", "zx:ia", "0", "-1", "WITHSCORES"), [b"b", b"12", b"c", b"23"])
+    eq(c.cmd("ZADD", "zx:da", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZADD", "zx:db", "10", "b"), 1)
+    eq(c.cmd("PEXPIRE", "zx:da", "100000"), 1)
+    eq(c.cmd("ZDIFFSTORE", "zx:da", "2", "zx:da", "zx:db"), 2)
+    eq(c.cmd("ZRANGE", "zx:da", "0", "-1", "WITHSCORES"), [b"a", b"1", b"c", b"3"])
+    eq(c.cmd("TTL", "zx:da"), -1)
+    eq(c.cmd("ZADD", "zx:rs", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("ZRANGESTORE", "zx:rs", "zx:rs", "1", "1"), 1)
+    eq(c.cmd("ZRANGE", "zx:rs", "0", "-1", "WITHSCORES"), [b"b", b"2"])
+    eq(c.cmd("ZRANGESTORE", "zx:rsmiss", "zx:rs", "5", "6", "BYSCORE"), 0)
+    eq(c.cmd("EXISTS", "zx:rsmiss"), 0)
+    c.cmd("SET", "zx:over", "x", "EX", "100")
+    eq(c.cmd("ZUNIONSTORE", "zx:over", "2", "zd1", "zd2"), 4)
+    eq(c.cmd("TYPE", "zx:over"), "zset")
+    eq(c.cmd("TTL", "zx:over"), -1)
+
+    # Expired sorted sets read as missing everywhere and recreate without TTL.
+    eq(c.cmd("ZADD", "zx:exp", "1", "a", "2", "b"), 2)
+    eq(c.cmd("PEXPIRE", "zx:exp", "1"), 1)
+    time.sleep(0.02)
+    eq(c.cmd("ZCARD", "zx:exp"), 0)
+    eq(c.cmd("ZSCORE", "zx:exp", "a"), None)
+    eq(c.cmd("ZMSCORE", "zx:exp", "a", "b"), [None, None])
+    eq(c.cmd("ZRANGE", "zx:exp", "0", "-1"), [])
+    eq(c.cmd("ZRANK", "zx:exp", "a"), None)
+    eq(c.cmd("ZCOUNT", "zx:exp", "-inf", "+inf"), 0)
+    eq(c.cmd("ZRANDMEMBER", "zx:exp"), None)
+    eq(c.cmd("ZRANDMEMBER", "zx:exp", "2"), [])
+    eq(c.cmd("ZPOPMIN", "zx:exp"), [])
+    eq(c.cmd("ZREM", "zx:exp", "a"), 0)
+    eq(c.cmd("ZSCAN", "zx:exp", "0"), [b"0", []])
+    eq(c.cmd("ZUNION", "2", "zx:exp", "zx:scan", "WITHSCORES"), [b"a", b"1", b"b", b"2", b"c", b"3"])
+    eq(c.cmd("ZADD", "zx:exp", "5", "z"), 1)
+    eq(c.cmd("TTL", "zx:exp"), -1)
+
+    # Large sorted sets across multiple pages for range/rank/random/scan/pop.
+    large_pairs = []
+    for i in range(200):
+        large_pairs += [str(i), "m%03d" % i]
+    eq(c.cmd("ZADD", "zx:large", *large_pairs), 200)
+    eq(c.cmd("ZCARD", "zx:large"), 200)
+    eq(len(c.cmd("ZRANGE", "zx:large", "0", "-1")), 200)
+    eq(c.cmd("ZRANGE", "zx:large", "0", "2"), [b"m000", b"m001", b"m002"])
+    eq(c.cmd("ZREVRANGE", "zx:large", "0", "1"), [b"m199", b"m198"])
+    eq(c.cmd("ZRANGEBYSCORE", "zx:large", "100", "109", "LIMIT", "2", "3"), [b"m102", b"m103", b"m104"])
+    eq(c.cmd("ZRANK", "zx:large", "m150"), 150)
+    eq(c.cmd("ZREVRANK", "zx:large", "m150"), 49)
+    eq(c.cmd("ZCOUNT", "zx:large", "-inf", "+inf"), 200)
+    r = c.cmd("ZRANDMEMBER", "zx:large", "5")
+    eq(len(r), 5)
+    eq(len(set(r)), 5)
+    for m in r:
+        assert b"m000" <= m <= b"m199"
+    r = c.cmd("ZRANDMEMBER", "zx:large", "-5")
+    eq(len(r), 5)
+    for m in r:
+        assert b"m000" <= m <= b"m199"
+    eq(len(c.cmd("ZRANDMEMBER", "zx:large", "500")), 200)
+    cur = b"0"
+    huge = {}
+    while True:
+        res = c.cmd("ZSCAN", "zx:large", cur, "MATCH", "m1??", "COUNT", "37")
+        cur = res[0]
+        flat = res[1]
+        for i in range(0, len(flat), 2):
+            huge[s(flat[i])] = flat[i + 1]
+        if s(cur) == "0":
+            break
+    eq(sorted(huge), ["m%03d" % i for i in range(100, 200)])
+    eq(float(huge["m150"]), 150.0)
+    eq(c.cmd("ZPOPMIN", "zx:large", "3"), [b"m000", b"0", b"m001", b"1", b"m002", b"2"])
+    eq(c.cmd("ZPOPMAX", "zx:large", "3"), [b"m199", b"199", b"m198", b"198", b"m197", b"197"])
+    eq(c.cmd("ZCARD", "zx:large"), 194)
+    rest = c.cmd("ZPOPMIN", "zx:large", "500")
+    eq(len(rest), 388)
+    eq(rest[0], b"m003")
+    eq(rest[-2], b"m196")
+    eq(c.cmd("EXISTS", "zx:large"), 0)
+
+    # Read-only commands and no-op writes leave a WATCH version untouched;
+    # modifying removals abort a watched transaction.
+    eq(c.cmd("ZADD", "zx:w", "1", "a", "2", "b", "3", "c"), 3)
+    eq(c.cmd("WATCH", "zx:w"), "OK")
+    eq(c.cmd("ZRANGE", "zx:w", "0", "-1"), [b"a", b"b", b"c"])
+    eq(c.cmd("ZREVRANGE", "zx:w", "0", "-1", "WITHSCORES"), [b"c", b"3", b"b", b"2", b"a", b"1"])
+    eq(c.cmd("ZRANGEBYSCORE", "zx:w", "-inf", "+inf", "LIMIT", "0", "2"), [b"a", b"b"])
+    eq(c.cmd("ZRANK", "zx:w", "b"), 1)
+    eq(c.cmd("ZREVRANK", "zx:w", "b"), 1)
+    eq(c.cmd("ZCOUNT", "zx:w", "1", "3"), 3)
+    eq(c.cmd("ZLEXCOUNT", "zx:w", "-", "+"), 3)
+    assert c.cmd("ZRANDMEMBER", "zx:w") in (b"a", b"b", b"c")
+    eq(len(c.cmd("ZRANDMEMBER", "zx:w", "2")), 2)
+    eq(len(c.cmd("ZRANDMEMBER", "zx:w", "-3")), 3)
+    eq(c.cmd("ZPOPMIN", "zx:w", "0"), [])
+    res = c.cmd("ZSCAN", "zx:w", "0")
+    eq(res[0], b"0")
+    eq(len(res[1]), 6)
+    eq(c.cmd("ZUNION", "2", "zx:w", "zx:missing", "WITHSCORES"), [b"a", b"1", b"b", b"2", b"c", b"3"])
+    eq(c.cmd("ZINTER", "2", "zx:w", "zx:missing"), [])
+    eq(c.cmd("ZDIFF", "2", "zx:w", "zx:missing"), [b"a", b"b", b"c"])
+    eq(c.cmd("ZINTERCARD", "2", "zx:w", "zx:w"), 3)
+    eq(c.cmd("ZREM", "zx:w", "nope"), 0)
+    eq(c.cmd("ZREMRANGEBYRANK", "zx:w", "5", "9"), 0)
+    eq(c.cmd("ZREMRANGEBYSCORE", "zx:w", "10", "20"), 0)
+    eq(c.cmd("ZREMRANGEBYLEX", "zx:w", "[x", "[z"), 0)
+    eq(c.cmd("ZADD", "zx:w", "1", "a"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "zx:w:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("GET", "zx:w:tx"), b"1")
+    eq(c.cmd("WATCH", "zx:w"), "OK")
+    eq(c.cmd("ZREM", "zx:w", "a"), 1)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "zx:w:tx2", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), None)
+    eq(c.cmd("GET", "zx:w:tx2"), None)
     # Wrong type
     c.cmd("SET", "s1", "v")
     expect_err(lambda: c.cmd("ZSCORE", "s1", "a"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZMSCORE", "s1", "a"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZSCAN", "s1", "0"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZRANDMEMBER", "s1", "2"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZRANDMEMBER", "s1", "-2", "WITHSCORES"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZPOPMIN", "s1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZDIFF", "2", "zx:missing", "s1"), "WRONGTYPE")
+    expect_err(lambda: c.cmd("ZINTERCARD", "2", "zx:missing", "s1"), "WRONGTYPE")
     expect_err(lambda: c.cmd("ZDIFF", "2", "zd1", "s1"), "WRONGTYPE")
     expect_err(lambda: c.cmd("ZUNION", "2", "zd1", "s1"), "WRONGTYPE")
     expect_err(lambda: c.cmd("ZRANGESTORE", "zrs:src", "s1", "0", "-1"), "WRONGTYPE")
@@ -1996,7 +2244,7 @@ def test_bitmap_hll_geo(port):
     res = c.cmd("GEORADIUSBYMEMBER", "geo:sicily", "Palermo", "200", "km", "ASC")
     eq(res, [b"Palermo", b"Catania"])
     eq(c.cmd("GEORADIUSBYMEMBER_RO", "geo:sicily", "Palermo", "200", "km", "ASC"), [b"Palermo", b"Catania"])
-    # GEOADD preserves the key TTL through GarnetApi readZSet/upsertZSet.
+    # GEOADD preserves the key TTL through GarnetApi incremental writes.
     eq(c.cmd("GEOADD", "geo:ttl", "13", "38", "t1"), 1)
     eq(c.cmd("EXPIRE", "geo:ttl", "100"), 1)
     eq(c.cmd("GEOADD", "geo:ttl", "14", "39", "t2"), 1)
@@ -2006,10 +2254,41 @@ def test_bitmap_hll_geo(port):
     eq(c.cmd("GEOADD", "geo:mixed", "13", "38", "m"), 1)
     eq(c.cmd("ZSCORE", "geo:mixed", "plain"), b"42")
     eq(c.cmd("ZCARD", "geo:mixed"), 2)
-    # GEOSEARCHSTORE with dest == source is safe (API snapshot owns members).
+    # GEOADD NX/XX decisions and duplicate triples count like ZADD.
+    eq(c.cmd("GEOADD", "geo:sicily", "NX", "10", "40", "NXNew"), 1)
+    eq(c.cmd("GEOADD", "geo:sicily", "XX", "10", "40", "XXNew"), 0)
+    eq(c.cmd("ZSCORE", "geo:sicily", "XXNew"), None)
+    eq(c.cmd("GEOADD", "geo:sicily", "NX", "1", "1", "NXNew"), 0)
+    eq(c.cmd("ZREM", "geo:sicily", "NXNew"), 1)
+    eq(c.cmd("GEOADD", "geo:dup", "13", "38", "a", "13", "38", "a"), 1)
+    eq(c.cmd("ZCARD", "geo:dup"), 1)
+    eq(c.cmd("GEOADD", "geo:dup", "CH", "14", "39", "a"), 1)
+    eq(c.cmd("GEOADD", "geo:dup", "CH", "14", "39", "a"), 0)
+    # No-op GEOADD leaves WATCH untouched; a real update aborts the transaction.
+    eq(c.cmd("GEOADD", "geo:watch", "13", "38", "w1"), 1)
+    eq(c.cmd("WATCH", "geo:watch"), "OK")
+    eq(c.cmd("GEOADD", "geo:watch", "13", "38", "w1"), 0)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "geo:watch:tx", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), ["OK"])
+    eq(c.cmd("GET", "geo:watch:tx"), b"1")
+    eq(c.cmd("WATCH", "geo:watch"), "OK")
+    eq(c.cmd("GEOADD", "geo:watch", "14", "39", "w2"), 1)
+    eq(c.cmd("MULTI"), "OK")
+    eq(c.cmd("SET", "geo:watch:tx2", "1"), "QUEUED")
+    eq(c.cmd("EXEC"), None)
+    eq(c.cmd("GET", "geo:watch:tx2"), None)
+    # GEOSEARCHSTORE with dest == source is safe through incremental writeback,
+    # clears the destination TTL, and deletes itself on an empty result.
     eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
-    eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:copy", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
-    eq(c.cmd("ZCARD", "geo:copy"), 2)
+    eq(c.cmd("EXPIRE", "geo:copy", "100"), 1)
+    eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:copy", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC", "COUNT", "1"), 1)
+    eq(c.cmd("ZCARD", "geo:copy"), 1)
+    assert c.cmd("ZSCORE", "geo:copy", "Catania") is not None
+    eq(c.cmd("ZSCORE", "geo:copy", "Palermo"), None)
+    eq(c.cmd("TTL", "geo:copy"), -1)
+    eq(c.cmd("GEOSEARCHSTORE", "geo:copy", "geo:copy", "FROMLONLAT", "0", "0", "BYRADIUS", "1", "m"), 0)
+    eq(c.cmd("EXISTS", "geo:copy"), 0)
     # STORE overwrites any destination type and clears its TTL.
     eq(c.cmd("SET", "geo:over", "x", "EX", "100"), "OK")
     eq(c.cmd("GEOSEARCHSTORE", "geo:over", "geo:sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC"), 2)
